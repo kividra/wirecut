@@ -1,0 +1,1063 @@
+import { RotateCcw, Rss, Sparkles, X } from 'lucide-react'
+import { useEffect, useState } from 'react'
+import type {
+  DiversityMode,
+  EmbeddingProviderType,
+  EmbeddingTextStrategy,
+  ExplorationMode,
+  RankingFeatureKey,
+  RankingModelState,
+  Topic,
+  UserProfile,
+} from '@shared/types.ts'
+import { api } from '../api.ts'
+import { HelpTip } from './HelpTip.tsx'
+
+const FEATURE_LABELS: Record<RankingFeatureKey, string> = {
+  crossEncoderProb: 'Cross-Encoder Precision',
+  semanticRelevance: 'Bi-Encoder Relevance',
+  positiveTaste: 'Upvoted / Saved Taste',
+  negativeTaste: 'Downvoted Avoidance',
+  antiInterest: 'Anti-Interest Penalty',
+  sourceTrust: 'Source Trust & Pins',
+  freshness: 'Freshness',
+  corroborationHeat: 'Cross-Source & Heat',
+}
+
+interface OnboardingModalProps {
+  topics: Topic[]
+  antiInterestsText: string
+  onComplete: (payload: {
+    antiInterestsText: string
+    topics: Array<{
+      id?: string
+      name: string
+      description: string
+      enabled: boolean
+      weight?: number
+    }>
+  }) => Promise<void>
+}
+
+export function OnboardingModal({
+  topics,
+  antiInterestsText,
+  onComplete,
+}: OnboardingModalProps) {
+  const [draftTopics, setDraftTopics] = useState<
+    Array<{
+      id?: string
+      name: string
+      description: string
+      enabled: boolean
+      weight: number
+    }>
+  >(
+    topics.map((t) => ({
+      id: t.id,
+      name: t.name,
+      description: t.description,
+      enabled: t.enabled,
+      weight: t.weight,
+    }))
+  )
+  const [customName, setCustomName] = useState('')
+  const [customDesc, setCustomDesc] = useState('')
+  const [antiText, setAntiText] = useState(antiInterestsText)
+  const [submitting, setSubmitting] = useState(false)
+
+  const toggleTopic = (idx: number) => {
+    setDraftTopics((prev) =>
+      prev.map((t, i) => (i === idx ? { ...t, enabled: !t.enabled } : t))
+    )
+  }
+
+  const addCustom = () => {
+    if (!customName.trim()) return
+    setDraftTopics((prev) => [
+      ...prev,
+      {
+        id: undefined,
+        name: customName.trim(),
+        description: customDesc.trim() || customName.trim(),
+        enabled: true,
+        weight: 1.15,
+      },
+    ])
+    setCustomName('')
+    setCustomDesc('')
+  }
+
+  const handleFinish = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setSubmitting(true)
+    try {
+      const finalTopics = [...draftTopics]
+      if (customName.trim()) {
+        finalTopics.push({
+          id: undefined,
+          name: customName.trim(),
+          description: customDesc.trim() || customName.trim(),
+          enabled: true,
+          weight: 1.15,
+        })
+      }
+      await onComplete({
+        antiInterestsText: antiText,
+        topics: finalTopics,
+      })
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  return (
+    <div className="modal-backdrop">
+      <div
+        id="onboarding-modal"
+        className="modal-sheet"
+        role="dialog"
+        aria-labelledby="onboarding-heading"
+      >
+        <div className="edition-eyebrow">Welcome to Wirecut</div>
+        <h2
+          id="onboarding-heading"
+          style={{
+            fontFamily: 'var(--font-serif)',
+            fontSize: '1.75rem',
+            fontWeight: 500,
+            margin: '0 0 8px',
+          }}
+        >
+          Shape your personal stream
+        </h2>
+        <p
+          style={{
+            margin: '0 0 20px',
+            fontSize: '0.9rem',
+            color: 'var(--ink-secondary)',
+          }}
+        >
+          Confirm your starter domains (or add custom interests). Wirecut
+          already pulls from clean RSS, Hacker News, Lobsters, Reddit, GitHub,
+          Bluesky, and ArXiv feeds on a trial &amp; auto-decay basis.
+        </p>
+
+        <form onSubmit={handleFinish} className="form-grid">
+          <div>
+            <span className="field-label">Active Interest Domains</span>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {draftTopics.map((t, idx) => (
+                <label
+                  key={t.id ?? t.name}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'flex-start',
+                    gap: 10,
+                    padding: '10px 12px',
+                    borderRadius: 8,
+                    border: '1px solid var(--border-subtle)',
+                    background: t.enabled
+                      ? 'var(--bg-canvas)'
+                      : 'var(--bg-elevated)',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={t.enabled}
+                    onChange={() => toggleTopic(idx)}
+                    style={{ marginTop: 3 }}
+                  />
+                  <div>
+                    <div style={{ fontWeight: 600, fontSize: '0.9rem' }}>
+                      {t.name}
+                    </div>
+                    <div
+                      style={{
+                        fontSize: '0.81rem',
+                        color: 'var(--ink-secondary)',
+                      }}
+                    >
+                      {t.description}
+                    </div>
+                  </div>
+                </label>
+              ))}
+            </div>
+          </div>
+
+          <div
+            style={{
+              padding: '12px 14px',
+              borderRadius: 8,
+              background: 'var(--bg-elevated)',
+            }}
+          >
+            <span className="field-label">
+              Optional: Add another specific interest
+            </span>
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: '1fr 1.3fr auto',
+                gap: 8,
+              }}
+            >
+              <input
+                className="text-input"
+                placeholder="Topic (e.g. Zig & Compilers)"
+                value={customName}
+                onChange={(e) => setCustomName(e.target.value)}
+              />
+              <input
+                className="text-input"
+                placeholder="Keywords or focus description"
+                value={customDesc}
+                onChange={(e) => setCustomDesc(e.target.value)}
+              />
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={addCustom}
+              >
+                Add
+              </button>
+            </div>
+          </div>
+
+          <div>
+            <label htmlFor="onboarding-anti-input" className="field-label">
+              What do you never want in your feed?
+            </label>
+            <textarea
+              id="onboarding-anti-input"
+              className="text-area"
+              style={{ minHeight: 62 }}
+              value={antiText}
+              onChange={(e) => setAntiText(e.target.value)}
+            />
+          </div>
+
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'flex-end',
+              gap: 10,
+              marginTop: 6,
+            }}
+          >
+            <button
+              id="onboarding-complete-btn"
+              type="submit"
+              className="btn btn-primary"
+              disabled={submitting}
+            >
+              <Sparkles size={15} />
+              <span>
+                {submitting ? 'Personalizing…' : 'Launch My Wirecut'}
+              </span>
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  )
+}
+
+interface SettingsModalProps {
+  profile: UserProfile
+  onClose: () => void
+  onSave: (patch: Partial<UserProfile>) => Promise<void>
+}
+
+export function SettingsModal({
+  profile,
+  onClose,
+  onSave,
+}: SettingsModalProps) {
+  const [embProvider, setEmbProvider] = useState<EmbeddingProviderType>(
+    profile.embeddingConfig?.provider || 'local'
+  )
+  const DEFAULT_LOCAL_MODEL = 'onnx-community/embeddinggemma-2-ONNX'
+  const DEFAULT_CROSS_ENCODER = 'Xenova/ms-marco-MiniLM-L-6-v2'
+  const [embModel, setEmbModel] = useState(
+    profile.embeddingConfig?.model || DEFAULT_LOCAL_MODEL
+  )
+  const [savedModels, setSavedModels] = useState<string[]>(
+    profile.embeddingConfig?.savedModels ?? []
+  )
+  const [customModelInput, setCustomModelInput] = useState('')
+  const [verifyingModel, setVerifyingModel] = useState(false)
+  const [verifyFeedback, setVerifyFeedback] = useState<{
+    kind: 'ok' | 'err'
+    text: string
+  } | null>(null)
+
+  const [crossEncoderModel, setCrossEncoderModel] = useState(
+    profile.embeddingConfig?.crossEncoderModel || DEFAULT_CROSS_ENCODER
+  )
+  const [savedCEModels, setSavedCEModels] = useState<string[]>(
+    profile.embeddingConfig?.savedCrossEncoderModels ?? []
+  )
+  const [customCEInput, setCustomCEInput] = useState('')
+  const [verifyingCE, setVerifyingCE] = useState(false)
+  const [ceVerifyFeedback, setCeVerifyFeedback] = useState<{
+    kind: 'ok' | 'err'
+    text: string
+  } | null>(null)
+
+  const [embApiKey, setEmbApiKey] = useState(
+    profile.embeddingConfig?.apiKey || ''
+  )
+  const [embBaseUrl, setEmbBaseUrl] = useState(
+    profile.embeddingConfig?.baseUrl || ''
+  )
+  const [embTextStrategy, setEmbTextStrategy] = useState<EmbeddingTextStrategy>(
+    profile.embeddingConfig?.textStrategy === 'rich' ? 'rich' : 'concise'
+  )
+
+  const [syncMinutes, setSyncMinutes] = useState(
+    profile.briefingSchedule?.syncIntervalMinutes || 30
+  )
+  const [diversityMode, setDiversityMode] = useState<DiversityMode>(
+    profile.uiPrefs?.diversityMode || 'balanced'
+  )
+  const [explorationMode, setExplorationMode] = useState<ExplorationMode>(
+    profile.uiPrefs?.explorationMode || 'low'
+  )
+  const [saving, setSaving] = useState(false)
+  const [rankingModel, setRankingModel] = useState<RankingModelState | null>(
+    null
+  )
+  const [resettingModel, setResettingModel] = useState(false)
+
+  useEffect(() => {
+    void api
+      .fetchRankingModel()
+      .then((res) => setRankingModel(res.rankingModel))
+      .catch(() => {
+        // non-fatal
+      })
+  }, [])
+
+  const handleResetRankingModel = async () => {
+    setResettingModel(true)
+    try {
+      const res = await api.resetRankingModel()
+      setRankingModel(res.rankingModel)
+    } finally {
+      setResettingModel(false)
+    }
+  }
+
+  const handleEmbProviderSelect = (next: EmbeddingProviderType) => {
+    setEmbProvider(next)
+    if (next === 'local') setEmbModel('onnx-community/embeddinggemma-2-ONNX')
+    if (next === 'openrouter') {
+      setEmbModel('openai/text-embedding-3-small')
+      if (!embBaseUrl) setEmbBaseUrl('https://openrouter.ai/api/v1')
+    }
+    if (next === 'ollama') {
+      setEmbModel('nomic-embed-text')
+      if (!embBaseUrl) setEmbBaseUrl('http://127.0.0.1:11434')
+    }
+  }
+
+  const handleVerifyCustomModel = async () => {
+    const candidate = customModelInput.trim()
+    if (!candidate || verifyingModel) return
+    setVerifyingModel(true)
+    setVerifyFeedback(null)
+    try {
+      const res = await api.verifyEmbeddingModel(candidate, 'bi_encoder')
+      const nextSaved = res.profile.embeddingConfig.savedModels ?? []
+      setSavedModels(nextSaved)
+      setEmbModel(res.model)
+      setCustomModelInput('')
+      setVerifyFeedback({
+        kind: 'ok',
+        text: `Verified ${res.model} (${res.dims}d, ${res.dtype}) — saved as an alternative option.`,
+      })
+    } catch (err) {
+      setVerifyFeedback({
+        kind: 'err',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Could not verify this model on Hugging Face.',
+      })
+    } finally {
+      setVerifyingModel(false)
+    }
+  }
+
+  const handleVerifyCustomCE = async () => {
+    const candidate = customCEInput.trim()
+    if (!candidate || verifyingCE) return
+    setVerifyingCE(true)
+    setCeVerifyFeedback(null)
+    try {
+      const res = await api.verifyEmbeddingModel(candidate, 'cross_encoder')
+      const nextSaved = res.profile.embeddingConfig.savedCrossEncoderModels ?? []
+      setSavedCEModels(nextSaved)
+      setCrossEncoderModel(res.model)
+      setCustomCEInput('')
+      setCeVerifyFeedback({
+        kind: 'ok',
+        text: `Verified ${res.model} (${res.dtype}) — saved as an alternative reranker.`,
+      })
+    } catch (err) {
+      setCeVerifyFeedback({
+        kind: 'err',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Could not verify this Cross-Encoder on Hugging Face.',
+      })
+    } finally {
+      setVerifyingCE(false)
+    }
+  }
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setSaving(true)
+    try {
+      await onSave({
+        embeddingConfig: {
+          provider: embProvider,
+          model: embModel.trim(),
+          apiKey: embApiKey.trim(),
+          baseUrl: embBaseUrl.trim(),
+          textStrategy: embTextStrategy,
+          savedModels,
+          crossEncoderModel: crossEncoderModel.trim() || DEFAULT_CROSS_ENCODER,
+          savedCrossEncoderModels: savedCEModels,
+        },
+        briefingSchedule: {
+          ...profile.briefingSchedule,
+          syncIntervalMinutes: Math.max(5, Number(syncMinutes) || 30),
+        },
+        uiPrefs: {
+          ...profile.uiPrefs,
+          diversityMode,
+          explorationMode,
+        },
+      })
+      onClose()
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <div className="modal-backdrop" onClick={onClose}>
+      <div
+        id="settings-modal"
+        className="modal-sheet"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            marginBottom: 16,
+          }}
+        >
+          <h2
+            style={{
+              fontFamily: 'var(--font-serif)',
+              fontSize: '1.5rem',
+              margin: 0,
+            }}
+          >
+            Engine, LLM &amp; Syndication Settings
+          </h2>
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={onClose}
+          >
+            <X size={16} />
+          </button>
+        </div>
+
+        <form onSubmit={handleSubmit} className="form-grid">
+          {rankingModel && (
+            <div
+              className="panel-card"
+              style={{ padding: '14px 16px', marginBottom: 4 }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 10,
+                  marginBottom: 6,
+                }}
+              >
+                <span className="field-label label-with-help" style={{ margin: 0 }}>
+                  <span>Ranking Brain (Learned Weights &amp; Cross-Encoder)</span>
+                  <HelpTip label="About Ranking Brain">
+                    Trained strictly on explicit feedback (upvotes, bookmarks, downvotes). Opens and scrolled-past impressions never alter learned weights.
+                  </HelpTip>
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  disabled={resettingModel}
+                  onClick={() => void handleResetRankingModel()}
+                  title="Reset learned weights back to clean priors"
+                >
+                  <RotateCcw size={12} />
+                  <span>{resettingModel ? 'Resetting…' : 'Reset'}</span>
+                </button>
+              </div>
+              <p
+                style={{
+                  margin: '0 0 12px',
+                  fontSize: '0.78rem',
+                  color: 'var(--ink-muted)',
+                }}
+              >
+                {rankingModel.positiveSamples} upvotes/saves ·{' '}
+                {rankingModel.negativeSamples} downvotes ·{' '}
+                {rankingModel.crossEncoderCachedCount} Cross-Encoder pairs
+                {(rankingModel.interestClusterCount ?? 0) > 0
+                  ? ` · ${rankingModel.interestClusterCount} interest ${
+                      rankingModel.interestClusterCount === 1
+                        ? 'cluster'
+                        : 'clusters'
+                    }`
+                  : ''}
+              </p>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+                {(Object.keys(FEATURE_LABELS) as RankingFeatureKey[]).map(
+                  (key) => {
+                    const val = rankingModel.weights[key] ?? 0
+                    const pct = Math.min(100, Math.round((Math.abs(val) / 2.2) * 100))
+                    const isNeg = val < 0
+                    return (
+                      <div
+                        key={key}
+                        style={{
+                          display: 'grid',
+                          gridTemplateColumns: '155px 1fr 44px',
+                          alignItems: 'center',
+                          gap: 10,
+                          fontSize: '0.78rem',
+                        }}
+                      >
+                        <span style={{ color: 'var(--ink-secondary)' }}>
+                          {FEATURE_LABELS[key]}
+                        </span>
+                        <div
+                          style={{
+                            height: 6,
+                            borderRadius: 999,
+                            background: 'var(--bg-subtle)',
+                            overflow: 'hidden',
+                          }}
+                        >
+                          <div
+                            style={{
+                              width: `${pct}%`,
+                              height: '100%',
+                              borderRadius: 999,
+                              background: isNeg
+                                ? 'var(--signal-danger)'
+                                : 'var(--ink-secondary)',
+                              opacity: 0.72,
+                            }}
+                          />
+                        </div>
+                        <span
+                          style={{
+                            textAlign: 'right',
+                            fontFamily: 'var(--font-mono)',
+                            color: 'var(--ink-muted)',
+                          }}
+                        >
+                          {val >= 0 ? `+${val.toFixed(2)}` : val.toFixed(2)}
+                        </span>
+                      </div>
+                    )
+                  }
+                )}
+              </div>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 12,
+                  marginTop: 14,
+                  paddingTop: 12,
+                  borderTop: '1px solid var(--border-subtle)',
+                }}
+              >
+                <div
+                  className="label-with-help"
+                  style={{
+                    fontSize: '0.8rem',
+                    fontWeight: 600,
+                    color: 'var(--ink-primary)',
+                  }}
+                >
+                  <span>Feed Diversity (Stage 3 MMR)</span>
+                  <HelpTip label="About Feed Diversity">
+                    Interleaves topics, sources, and semantic sub-themes across your Stream using pool-centered MMR.
+                  </HelpTip>
+                </div>
+                <div
+                  className="x-view-toggles"
+                  role="group"
+                  aria-label="Feed diversity mode"
+                >
+                  {(
+                    [
+                      ['off', 'Off'],
+                      ['balanced', 'Balanced'],
+                      ['high', 'High'],
+                    ] as const
+                  ).map(([val, label]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      className={`x-toggle-btn ${
+                        diversityMode === val ? 'active' : ''
+                      }`}
+                      onClick={() => setDiversityMode(val)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 12,
+                  marginTop: 12,
+                  paddingTop: 12,
+                  borderTop: '1px solid var(--border-subtle)',
+                }}
+              >
+                <div
+                  className="label-with-help"
+                  style={{
+                    fontSize: '0.8rem',
+                    fontWeight: 600,
+                    color: 'var(--ink-primary)',
+                  }}
+                >
+                  <span>Exploration (Trial Sources &amp; Novelty)</span>
+                  <HelpTip label="About Exploration">
+                    Deterministic UCB1 &amp; relevance-gated slots so promising trial sources can earn votes without letting low-quality filler into your feed.
+                  </HelpTip>
+                </div>
+                <div
+                  className="x-view-toggles"
+                  role="group"
+                  aria-label="Exploration mode"
+                >
+                  {(
+                    [
+                      ['off', 'Off'],
+                      ['low', 'Low'],
+                      ['balanced', 'Balanced'],
+                      ['high', 'High'],
+                    ] as const
+                  ).map(([val, label]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      className={`x-toggle-btn ${
+                        explorationMode === val ? 'active' : ''
+                      }`}
+                      onClick={() => setExplorationMode(val)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
+          <div className="panel-card" style={{ padding: '14px 16px', marginBottom: 4 }}>
+            <span className="field-label label-with-help" style={{ marginBottom: 10 }}>
+              <span>Semantic Embedding Engine</span>
+              <HelpTip label="About Semantic Embedding Engine">
+                Powers the relevance gate and auto-discovery. Runs locally via quantized ONNX by default (zero API cost), or via CheaperInference API / Ollama embeddings.
+              </HelpTip>
+            </span>
+            <div className="form-grid">
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                <div>
+                  <label htmlFor="emb-provider-select" className="field-label">
+                    Embedding Provider
+                  </label>
+                  <select
+                    id="emb-provider-select"
+                    className="select-input"
+                    value={
+                      embProvider === 'cheaperinference' ||
+                      embProvider === 'gemini' ||
+                      embProvider === 'openai'
+                        ? 'openrouter'
+                        : embProvider
+                    }
+                    onChange={(e) =>
+                      handleEmbProviderSelect(
+                        e.target.value as EmbeddingProviderType
+                      )
+                    }
+                  >
+                    <option value="local">Local ONNX (Zero Key)</option>
+                    <option value="openrouter">
+                      OpenRouter / OpenAI-Compatible API
+                    </option>
+                    <option value="ollama">Local Ollama Embeddings</option>
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="emb-model-input" className="field-label">
+                    Embedding Model
+                  </label>
+                  {embProvider === 'local' ? (
+                    <select
+                      id="emb-model-input"
+                      className="select-input"
+                      value={embModel}
+                      onChange={(e) => setEmbModel(e.target.value)}
+                    >
+                      <option value={DEFAULT_LOCAL_MODEL}>
+                        {DEFAULT_LOCAL_MODEL} (Default)
+                      </option>
+                      {Array.from(
+                        new Set([
+                          ...savedModels,
+                          ...(embModel && embModel !== DEFAULT_LOCAL_MODEL
+                            ? [embModel]
+                            : []),
+                        ])
+                      )
+                        .filter((m) => m !== DEFAULT_LOCAL_MODEL)
+                        .map((m) => (
+                          <option key={m} value={m}>
+                            {m} (Verified)
+                          </option>
+                        ))}
+                    </select>
+                  ) : (
+                    <input
+                      id="emb-model-input"
+                      className="text-input"
+                      placeholder="e.g., gemini-embedding-2 or qwen3-embedding-8b"
+                      value={embModel}
+                      onChange={(e) => setEmbModel(e.target.value)}
+                    />
+                  )}
+                </div>
+              </div>
+
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 12,
+                  paddingTop: 8,
+                  borderTop: '1px solid var(--border-subtle)',
+                }}
+              >
+                <div
+                  className="label-with-help"
+                  style={{
+                    fontSize: '0.8rem',
+                    fontWeight: 600,
+                    color: 'var(--ink-primary)',
+                  }}
+                >
+                  <span>Embedding Text Strategy</span>
+                  <HelpTip label="When to use Concise vs Rich">
+                    <strong>Concise</strong> (default): best for local ONNX &amp; smaller API models — embeds title + snippet so long prose doesn&apos;t dilute signal.
+                    <br />
+                    <br />
+                    <strong>Rich</strong>: best for large long-context API models (e.g. <code>gemini-embedding-2</code>, <code>qwen3-embedding-8b</code>) — includes clean article body text to clarify vague titles.
+                  </HelpTip>
+                </div>
+                <div
+                  className="x-view-toggles"
+                  role="group"
+                  aria-label="Embedding text strategy"
+                >
+                  {(
+                    [
+                      ['concise', 'Concise'],
+                      ['rich', 'Rich'],
+                    ] as const
+                  ).map(([val, label]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      className={`x-toggle-btn ${
+                        embTextStrategy === val ? 'active' : ''
+                      }`}
+                      onClick={() => setEmbTextStrategy(val)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {embProvider === 'local' && (
+                <div>
+                  <label htmlFor="custom-emb-model-input" className="field-label">
+                    Add &amp; Verify Alternative Local ONNX Model
+                  </label>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <input
+                      id="custom-emb-model-input"
+                      className="text-input"
+                      placeholder="owner/model (e.g., Xenova/all-MiniLM-L6-v2)"
+                      value={customModelInput}
+                      onChange={(e) => {
+                        setCustomModelInput(e.target.value)
+                        if (verifyFeedback) setVerifyFeedback(null)
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault()
+                          void handleVerifyCustomModel()
+                        }
+                      }}
+                    />
+                    <button
+                      id="verify-emb-model-btn"
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={verifyingModel || !customModelInput.trim()}
+                      onClick={() => void handleVerifyCustomModel()}
+                      style={{ whiteSpace: 'nowrap' }}
+                    >
+                      {verifyingModel ? 'Verifying…' : 'Verify & Add'}
+                    </button>
+                  </div>
+                  {verifyFeedback && (
+                    <p
+                      style={{
+                        margin: '6px 0 0',
+                        fontSize: '0.78rem',
+                        color:
+                          verifyFeedback.kind === 'ok'
+                            ? 'var(--signal-positive)'
+                            : 'var(--signal-danger)',
+                      }}
+                    >
+                      {verifyFeedback.text}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              <div
+                style={{
+                  borderTop: '1px solid var(--border-subtle)',
+                  paddingTop: 12,
+                  marginTop: 4,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 10,
+                }}
+              >
+                <div>
+                  <label htmlFor="ce-model-select" className="field-label">
+                    Stage 2 Cross-Encoder (Reranker &amp; Relevance Gate)
+                  </label>
+                  <select
+                    id="ce-model-select"
+                    className="select-input"
+                    value={crossEncoderModel}
+                    onChange={(e) => setCrossEncoderModel(e.target.value)}
+                  >
+                    <option value={DEFAULT_CROSS_ENCODER}>
+                      {DEFAULT_CROSS_ENCODER} (Default)
+                    </option>
+                    {Array.from(
+                      new Set([
+                        ...savedCEModels,
+                        ...(crossEncoderModel &&
+                        crossEncoderModel !== DEFAULT_CROSS_ENCODER
+                          ? [crossEncoderModel]
+                          : []),
+                      ])
+                    )
+                      .filter((m) => m !== DEFAULT_CROSS_ENCODER)
+                      .map((m) => (
+                        <option key={m} value={m}>
+                          {m} (Verified)
+                        </option>
+                      ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="custom-ce-model-input" className="field-label">
+                    Add &amp; Verify Alternative Cross-Encoder
+                  </label>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <input
+                      id="custom-ce-model-input"
+                      className="text-input"
+                      placeholder="owner/model (e.g., Xenova/bge-reranker-base)"
+                      value={customCEInput}
+                      onChange={(e) => {
+                        setCustomCEInput(e.target.value)
+                        if (ceVerifyFeedback) setCeVerifyFeedback(null)
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault()
+                          void handleVerifyCustomCE()
+                        }
+                      }}
+                    />
+                    <button
+                      id="verify-ce-model-btn"
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={verifyingCE || !customCEInput.trim()}
+                      onClick={() => void handleVerifyCustomCE()}
+                      style={{ whiteSpace: 'nowrap' }}
+                    >
+                      {verifyingCE ? 'Verifying…' : 'Verify & Add'}
+                    </button>
+                  </div>
+                  {ceVerifyFeedback && (
+                    <p
+                      style={{
+                        margin: '6px 0 0',
+                        fontSize: '0.78rem',
+                        color:
+                          ceVerifyFeedback.kind === 'ok'
+                            ? 'var(--signal-positive)'
+                            : 'var(--signal-danger)',
+                      }}
+                    >
+                      {ceVerifyFeedback.text}
+                    </p>
+                  )}
+                </div>
+              </div>
+              {embProvider !== 'local' && (
+                <div>
+                  <label htmlFor="emb-baseurl-input" className="field-label">
+                    API Base URL
+                  </label>
+                  <input
+                    id="emb-baseurl-input"
+                    className="text-input"
+                    placeholder={
+                      embProvider === 'ollama'
+                        ? 'http://127.0.0.1:11434'
+                        : 'https://openrouter.ai/api/v1'
+                    }
+                    value={embBaseUrl}
+                    onChange={(e) => setEmbBaseUrl(e.target.value)}
+                  />
+                </div>
+              )}
+              {(embProvider === 'openrouter' ||
+                embProvider === 'cheaperinference' ||
+                embProvider === 'gemini' ||
+                embProvider === 'openai') && (
+                <div>
+                  <label htmlFor="emb-apikey-input" className="field-label">
+                    Embedding API Key (stored locally in your SQLite DB)
+                  </label>
+                  <input
+                    id="emb-apikey-input"
+                    type="password"
+                    className="text-input"
+                    placeholder="sk-or-... (or leave blank to use EMBEDDING_API_KEY env)"
+                    value={embApiKey}
+                    onChange={(e) => setEmbApiKey(e.target.value)}
+                  />
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div>
+            <label htmlFor="sync-interval-input" className="field-label">
+              Background Poll Interval (minutes)
+            </label>
+            <input
+              id="sync-interval-input"
+              type="number"
+              min={5}
+              max={720}
+              className="text-input"
+              value={syncMinutes}
+              onChange={(e) => setSyncMinutes(Number(e.target.value))}
+            />
+          </div>
+
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              padding: '10px 14px',
+              borderRadius: 8,
+              background: 'var(--bg-elevated)',
+              fontSize: '0.83rem',
+            }}
+          >
+            <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <Rss size={15} />
+              <span>Personal RSS Syndication Feed:</span>
+            </span>
+            <a
+              href="/feed.xml"
+              target="_blank"
+              rel="noopener noreferrer"
+              style={{ fontFamily: 'var(--font-mono)' }}
+            >
+              /feed.xml ↗
+            </a>
+          </div>
+
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'flex-end',
+              gap: 8,
+              marginTop: 4,
+            }}
+          >
+            <button type="button" className="btn" onClick={onClose}>
+              Cancel
+            </button>
+            <button
+              id="save-settings-btn"
+              type="submit"
+              className="btn btn-primary"
+              disabled={saving}
+            >
+              {saving ? 'Saving…' : 'Save Settings'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  )
+}

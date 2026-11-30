@@ -1,0 +1,401 @@
+import { z } from 'zod'
+import type {
+  BriefingEdition,
+  LlmConfig,
+  StoryCluster,
+  Topic,
+} from '../../shared/types.ts'
+import type { AppDatabase } from '../db/database.ts'
+
+const LlmBriefingResponseSchema = z.object({
+  overview: z.string(),
+  selected: z.array(
+    z.object({
+      id: z.string(),
+      scoreBoost: z.number().min(-30).max(30).optional(),
+      takeaway: z.string(),
+      whyItMatters: z.string(),
+    })
+  ),
+})
+
+export function isLlmConfigured(cfg: LlmConfig): boolean {
+  if (!cfg || cfg.provider === 'none') return false
+  if (cfg.provider === 'ollama') return true
+  return Boolean(cfg.apiKey && cfg.apiKey.trim().length > 5)
+}
+
+export const CHEAPER_INFERENCE_BASE_URL = 'https://api.cheaperinference.com/v1'
+
+export async function callLlmJson(
+  cfg: LlmConfig,
+  systemPrompt: string,
+  userPrompt: string
+): Promise<string> {
+  const timeout = AbortSignal.timeout(28000)
+
+  if (cfg.provider === 'anthropic') {
+    const model = cfg.model || 'claude-3-5-haiku-latest'
+    const res = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': cfg.apiKey,
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify({
+        model,
+        max_tokens: 2500,
+        temperature: 0.2,
+        system: `${systemPrompt}\nRespond ONLY with valid JSON.`,
+        messages: [{ role: 'user', content: userPrompt }],
+      }),
+      signal: timeout,
+    })
+    if (!res.ok) throw new Error(`Anthropic HTTP ${res.status}`)
+    const data = (await res.json()) as {
+      content?: Array<{ text?: string }>
+    }
+    return data.content?.[0]?.text ?? '{}'
+  }
+
+  // CheaperInference (also routes legacy openai/gemini configs), OpenRouter, or Ollama
+  let endpoint = `${CHEAPER_INFERENCE_BASE_URL}/chat/completions`
+  let model = cfg.model || 'gemini-2.5-flash'
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  }
+
+  if (cfg.provider === 'openrouter') {
+    endpoint = 'https://openrouter.ai/api/v1/chat/completions'
+    model = cfg.model || 'google/gemini-2.5-flash'
+    headers.Authorization = `Bearer ${cfg.apiKey}`
+  } else if (cfg.provider === 'ollama') {
+    const base = (cfg.baseUrl || 'http://127.0.0.1:11434').replace(/\/+$/, '')
+    endpoint = `${base}/v1/chat/completions`
+    model = cfg.model || 'llama3.2'
+  } else {
+    const base = (cfg.baseUrl?.trim() || CHEAPER_INFERENCE_BASE_URL).replace(
+      /\/+$/,
+      ''
+    )
+    endpoint = `${base}/chat/completions`
+    headers.Authorization = `Bearer ${cfg.apiKey}`
+  }
+
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      model,
+      temperature: 0.2,
+      response_format: { type: 'json_object' },
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ],
+    }),
+    signal: timeout,
+  })
+  if (!res.ok) throw new Error(`${cfg.provider} HTTP ${res.status}`)
+  const data = (await res.json()) as {
+    choices?: Array<{ message?: { content?: string } }>
+  }
+  return data.choices?.[0]?.message?.content ?? '{}'
+}
+
+function selectBalancedShortlist(
+  candidates: StoryCluster[],
+  topics: Topic[],
+  targetCap: number
+): StoryCluster[] {
+  if (candidates.length <= targetCap) return candidates
+
+  const byTopic = new Map<string, StoryCluster[]>()
+  const untopiced: StoryCluster[] = []
+
+  for (const c of candidates) {
+    if (c.primaryTopicId) {
+      const list = byTopic.get(c.primaryTopicId) ?? []
+      list.push(c)
+      byTopic.set(c.primaryTopicId, list)
+    } else {
+      untopiced.push(c)
+    }
+  }
+
+  // Round-robin pick from active topics in descending weight order with per-source diversity caps
+  const picked: StoryCluster[] = []
+  const seen = new Set<string>()
+  const perSourceCount = new Map<string, number>()
+  const perConnectorCount = new Map<string, number>()
+
+  const canAccept = (c: StoryCluster): boolean => {
+    if (seen.has(c.id)) return false
+    const primarySource = c.sources[0]
+    if (!primarySource) return true
+    if ((perSourceCount.get(primarySource.sourceId) ?? 0) >= 2) return false
+    if (
+      (primarySource.connectorType === 'github' ||
+        primarySource.connectorType === 'arxiv') &&
+      (perConnectorCount.get(primarySource.connectorType) ?? 0) >= 2
+    ) {
+      return false
+    }
+    return true
+  }
+
+  const recordAccepted = (c: StoryCluster) => {
+    seen.add(c.id)
+    picked.push(c)
+    const primarySource = c.sources[0]
+    if (primarySource) {
+      perSourceCount.set(
+        primarySource.sourceId,
+        (perSourceCount.get(primarySource.sourceId) ?? 0) + 1
+      )
+      perConnectorCount.set(
+        primarySource.connectorType,
+        (perConnectorCount.get(primarySource.connectorType) ?? 0) + 1
+      )
+    }
+  }
+
+  const orderedTopics = [...topics]
+    .filter((t) => t.enabled)
+    .sort((a, b) => b.weight - a.weight)
+
+  let progress = true
+  while (picked.length < targetCap && progress) {
+    progress = false
+    for (const t of orderedTopics) {
+      const bucket = byTopic.get(t.id)
+      while (bucket && bucket.length > 0) {
+        const next = bucket.shift()!
+        if (canAccept(next)) {
+          recordAccepted(next)
+          progress = true
+          break
+        }
+      }
+      if (picked.length >= targetCap) break
+    }
+  }
+
+  for (const c of [...candidates, ...untopiced]) {
+    if (picked.length >= targetCap) break
+    if (canAccept(c)) {
+      recordAccepted(c)
+    }
+  }
+
+  return picked
+}
+
+function buildDeterministicWhyItMatters(c: StoryCluster): string {
+  const parts: string[] = []
+  if (c.sourceCount > 1) {
+    parts.push(`Cross-referenced across ${c.sourceCount} clean sources`)
+  } else if (c.sources[0]) {
+    parts.push(`From ${c.sources[0].sourceName}`)
+  }
+  if (c.discussionPoints >= 25) {
+    parts.push(`${c.discussionPoints} community pts`)
+  }
+  if (c.primaryTopicName) {
+    parts.push(`Matched to ${c.primaryTopicName}`)
+  }
+  return parts.join(' · ')
+}
+
+function buildDeterministicTakeaway(c: StoryCluster): string {
+  if (c.summaryTakeaway) return c.summaryTakeaway
+  if (c.snippet && c.snippet.length > 35) {
+    return c.snippet
+  }
+  const host = safeDomain(c.canonicalUrl)
+  const comments =
+    c.commentCount > 0 ? ` with ${c.commentCount} discussion comments` : ''
+  return `Published on ${host}${comments}. Open in the clean reader to inspect full article text and inline threads.`
+}
+
+function safeDomain(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/^www\./, '')
+  } catch {
+    return 'source'
+  }
+}
+
+export async function generateBriefingEdition(
+  appDb: AppDatabase
+): Promise<BriefingEdition> {
+  const profile = appDb.getProfile()
+  const topics = appDb.listTopics().filter((t) => t.enabled)
+  const maxItems = Math.max(
+    5,
+    Math.min(20, profile.briefingSchedule?.maxBriefingItems || 12)
+  )
+
+  const rawPool = appDb.queryClusters({
+    hideDownvoted: true,
+    limit: 60,
+  })
+
+  if (rawPool.length === 0) {
+    return appDb.saveBriefing({
+      title: formatEditionTitle(),
+      usedLlm: false,
+      overviewMarkdown:
+        'No stories collected yet. Trigger a sync to populate your briefing from clean sources.',
+      clusterIds: [],
+    })
+  }
+
+  const shortlist = selectBalancedShortlist(rawPool, topics, Math.max(maxItems * 2, 20))
+
+  // Try Tier-2 LLM synthesis when configured
+  if (isLlmConfigured(profile.llmConfig)) {
+    try {
+      const systemPrompt = `You are a calm, high-signal personal briefing editor.
+Select up to ${maxItems} genuinely substantive stories matching the reader's interests, strictly excluding their anti-interests and clickbait.
+Return JSON matching:
+{
+  "overview": "2 concise sentences synthesizing key themes in this edition.",
+  "selected": [
+    {
+      "id": "<cluster id>",
+      "scoreBoost": <number -20 to 20>,
+      "takeaway": "<1 crisp factual sentence summarizing the core technical/substantive insight>",
+      "whyItMatters": "<short phrase explaining relevance to the reader's topics>"
+    }
+  ]
+}`
+
+      const userPrompt = JSON.stringify({
+        interests: topics.map((t) => ({
+          name: t.name,
+          description: t.description,
+          weight: t.weight,
+        })),
+        antiInterests: profile.antiInterestsText,
+        candidates: shortlist.map((c) => ({
+          id: c.id,
+          title: c.representativeTitle,
+          snippet: c.snippet.slice(0, 240),
+          topic: c.primaryTopicName,
+          sources: c.sources.map((s) => s.sourceName),
+          points: c.discussionPoints,
+        })),
+      })
+
+      const rawJsonText = await callLlmJson(
+        profile.llmConfig,
+        systemPrompt,
+        userPrompt
+      )
+      const cleanedJson = rawJsonText
+        .replace(/^```json\s*/i, '')
+        .replace(/```\s*$/i, '')
+        .trim()
+      const parsed = LlmBriefingResponseSchema.parse(JSON.parse(cleanedJson))
+
+      const validIds = new Set(shortlist.map((s) => s.id))
+      const chosenIds: string[] = []
+
+      appDb.transaction(() => {
+        const updateStmt = appDb.db.prepare(
+          `UPDATE clusters
+           SET summary_takeaway = ?, why_it_matters = ?, final_score = MAX(0, tier1_score + ?)
+           WHERE id = ?`
+        )
+        for (const item of parsed.selected) {
+          if (!validIds.has(item.id)) continue
+          chosenIds.push(item.id)
+          updateStmt.run(
+            item.takeaway,
+            item.whyItMatters,
+            item.scoreBoost ?? 6,
+            item.id
+          )
+        }
+      })
+
+      if (chosenIds.length > 0) {
+        return appDb.saveBriefing({
+          title: formatEditionTitle(),
+          usedLlm: true,
+          overviewMarkdown: parsed.overview,
+          clusterIds: chosenIds.slice(0, maxItems),
+        })
+      }
+    } catch (err) {
+      console.warn('[SignalFeed] LLM synthesis unavailable, using deterministic Tier-1 briefing:', err)
+    }
+  }
+
+  // Deterministic Tier-1 Briefing synthesis (instant, zero API key needed)
+  const selected = selectBalancedShortlist(rawPool, topics, maxItems)
+  const topicCounts = new Map<string, number>()
+
+  appDb.transaction(() => {
+    const stmt = appDb.db.prepare(
+      `UPDATE clusters
+       SET summary_takeaway = COALESCE(summary_takeaway, ?),
+           why_it_matters = COALESCE(why_it_matters, ?)
+       WHERE id = ?`
+    )
+    for (const c of selected) {
+      stmt.run(
+        buildDeterministicTakeaway(c),
+        buildDeterministicWhyItMatters(c),
+        c.id
+      )
+      if (c.primaryTopicName) {
+        topicCounts.set(
+          c.primaryTopicName,
+          (topicCounts.get(c.primaryTopicName) ?? 0) + 1
+        )
+      }
+    }
+  })
+
+  const topThemes = Array.from(topicCounts.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 3)
+    .map(([name, count]) => `${name} (${count})`)
+    .join(', ')
+
+  const multiSourceCount = selected.filter((c) => c.sourceCount > 1).length
+  const overview = `Curated ${selected.length} high-signal stories${
+    topThemes ? ` spanning ${topThemes}` : ''
+  }${
+    multiSourceCount > 0
+      ? `, including ${multiSourceCount} cross-corroborated across multiple independent sources`
+      : ''
+  }. Ranked locally via FTS5 BM25, source trust weights, and your mute rules.`
+
+  return appDb.saveBriefing({
+    title: formatEditionTitle(),
+    usedLlm: false,
+    overviewMarkdown: overview,
+    clusterIds: selected.map((c) => c.id),
+  })
+}
+
+function formatEditionTitle(): string {
+  const now = new Date()
+  const hour = now.getHours()
+  const period =
+    hour < 12
+      ? 'Morning Briefing'
+      : hour < 17
+      ? 'Afternoon Briefing'
+      : 'Evening Briefing'
+  const dateLabel = now.toLocaleDateString('en-US', {
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+  })
+  return `${period} · ${dateLabel}`
+}

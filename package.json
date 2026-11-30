@@ -1,0 +1,35 @@
+{
+  "name": "wirecut",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "web"
+  ],
+  "scripts": {
+    "dev": "concurrently -k -n api,web \"NODE_OPTIONS='--no-warnings=ExperimentalWarning' tsx watch server/index.ts\" \"npm --workspace=web run dev\"",
+    "dev:server": "NODE_OPTIONS='--no-warnings=ExperimentalWarning' tsx watch server/index.ts",
+    "dev:web": "npm --workspace=web run dev",
+    "build": "npm --workspace=web run build && tsc -p tsconfig.json --noEmit",
+    "start": "NODE_ENV=production NODE_OPTIONS='--no-warnings=ExperimentalWarning' tsx server/index.ts",
+    "test": "NODE_OPTIONS='--no-warnings=ExperimentalWarning' vitest run"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.14.0",
+    "@huggingface/transformers": "^4.3.2",
+    "@mozilla/readability": "^0.6.0",
+    "fast-xml-parser": "^5.0.8",
+    "hono": "^4.7.4",
+    "linkedom": "^0.18.9",
+    "sanitize-html": "^2.14.0",
+    "tsx": "^4.19.3",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.9",
+    "@types/sanitize-html": "^2.13.0",
+    "concurrently": "^9.1.2",
+    "typescript": "~5.8.2",
+    "vitest": "^3.0.8"
+  }
+}

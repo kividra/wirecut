@@ -1,0 +1,1039 @@
+import type {
+  ExplorationMode,
+  RankingFeatureKey,
+  RankingModelState,
+  Topic,
+} from '../../shared/types.ts'
+import { type AppDatabase, buildSafeFtsMatchQuery } from '../db/database.ts'
+import {
+  DEFAULT_CROSS_ENCODER_MODEL,
+  scorePairsWithCrossEncoder,
+} from '../embeddings/crossEncoder.ts'
+import {
+  cosineSimilarity,
+  embedTexts,
+  getEmbeddingModelId,
+  hashContent,
+  resolveEffectiveEmbeddingConfig,
+} from '../embeddings/provider.ts'
+import {
+  computeSeriesStats,
+  fitRegularizedLogisticModel,
+  type LabeledRankingSample,
+  PRIOR_WEIGHTS,
+  RANKING_FEATURE_KEYS,
+  scoreWithModel,
+  zNormalize,
+} from './learner.ts'
+import {
+  buildMultiInterestTasteProfile,
+  scoreMaxCentroidAffinity,
+  type TasteFeedbackSample,
+} from './tasteModel.ts'
+
+let crossEncoderInProgress = false
+
+const UCB_SIGMA_SCALE: Record<ExplorationMode, number> = {
+  off: 0,
+  low: 0.25,
+  balanced: 0.5,
+  high: 0.9,
+}
+
+/**
+ * Layer A — Source-Level UCB1 Optimism Bonus (interaction- & score-spread-aware).
+ * Normalizes UCB1 by its theoretical ceiling sqrt(ln(N + e)) -> 1/sqrt(n_s + 1),
+ * multiplied by a smooth confidence ramp ln(N+e)/(ln(N+e)+1) in [0.5, 1),
+ * and scales in units of the corpus ungated score standard deviation `scoreStd`.
+ */
+export function computeSourceUcbBonus(
+  sourceInteractions: number,
+  totalInteractions: number,
+  sourceStatus: 'trial' | 'active' | 'pinned' | 'decayed' | 'muted',
+  mode: ExplorationMode,
+  scoreStd = 8
+): number {
+  const sigmaScale = UCB_SIGMA_SCALE[mode] ?? 0
+  if (sigmaScale <= 0 || scoreStd <= 0) return 0
+  if (sourceStatus === 'decayed' || sourceStatus === 'muted' || sourceStatus === 'pinned') {
+    return 0
+  }
+
+  const n = Math.max(0, sourceInteractions)
+  const N = Math.max(0, totalInteractions)
+  const logN = Math.log(N + Math.E)
+  const confidenceRamp = logN / (logN + 1)
+  const normalizedUncertainty = (1 / Math.sqrt(n + 1)) * confidenceRamp
+  const maxBonus = sigmaScale * scoreStd
+
+  if (sourceStatus === 'trial') {
+    return Number((normalizedUncertainty * maxBonus).toFixed(2))
+  }
+  // Untested active source gets a smaller optimism nudge; once voted on, trust_score takes over
+  if (sourceStatus === 'active' && n === 0) {
+    return Number((normalizedUncertainty * maxBonus * 0.35).toFixed(2))
+  }
+  return 0
+}
+
+export function extractNegativePhrases(
+  antiInterestsText: string,
+  mutedTerms: string[]
+): string[] {
+  const phrases = new Set<string>(
+    mutedTerms.map((t) => t.trim().toLowerCase()).filter((t) => t.length >= 3)
+  )
+
+  const cleaned = antiInterestsText
+    .toLowerCase()
+    .replace(/\b(no|avoid|exclude|hide|without|never|skip)\b/g, ',')
+    .replace(/\b(or|and)\b/g, ',')
+
+  for (const chunk of cleaned.split(/[,.;\n]+/)) {
+    const term = chunk.trim()
+    if (term.length >= 4 && term.length <= 40) {
+      phrases.add(term)
+    }
+  }
+
+  return Array.from(phrases)
+}
+
+function buildTopicEmbeddingText(t: Topic): string {
+  const kw = t.keywords.length > 0 ? ` Keywords: ${t.keywords.join(', ')}.` : ''
+  return `${t.name}. ${t.description}.${kw}`.trim()
+}
+
+/**
+ * Concise natural-language query for MS-MARCO Cross-Encoder (avoids keyword stuffing
+ * which dilutes precision on broad engineering topics).
+ */
+function buildCrossEncoderQuery(t: Topic): string {
+  const desc = t.description.trim().slice(0, 180)
+  return desc && desc.toLowerCase() !== t.name.trim().toLowerCase()
+    ? `${t.name}: ${desc}`
+    : t.name
+}
+
+/**
+ * Score-spread-aware presentation fatigue for unread, unvoted, unsaved stories
+ * scrolled past repeatedly across sessions. Never touches explicit taste learning.
+ */
+export function computeImpressionFatigue(
+  impressionsCount: number,
+  scoreStd: number
+): number {
+  if (impressionsCount <= 1 || scoreStd <= 0) return 0
+  const raw = 0.35 * scoreStd * Math.log(1 + (impressionsCount - 1))
+  return Number(Math.min(1.25 * scoreStd, raw).toFixed(2))
+}
+
+function stripHtmlToPlainText(html: string): string {
+  return html
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+export type EmbeddingTextMode = 'concise' | 'rich'
+
+export function resolveEmbeddingTextMode(
+  userStrategy?: 'concise' | 'rich'
+): EmbeddingTextMode {
+  return userStrategy === 'rich' ? 'rich' : 'concise'
+}
+
+export function buildClusterEmbeddingText(
+  title: string,
+  snippet: string,
+  opts?: {
+    mode?: EmbeddingTextMode
+    articleExcerpt?: string | null
+    cleanHtml?: string | null
+    extractionFallback?: boolean
+  }
+): string {
+  const mode = opts?.mode ?? 'concise'
+  const cleanSnippet = (snippet || '').slice(0, 320).trim()
+  const usableArticle = !opts?.extractionFallback
+  const cleanExcerpt = usableArticle ? (opts?.articleExcerpt || '').trim() : ''
+
+  if (mode === 'rich') {
+    const htmlLead =
+      usableArticle && opts?.cleanHtml
+        ? stripHtmlToPlainText(opts.cleanHtml).slice(0, 1200)
+        : ''
+    let body = cleanSnippet
+    if (cleanExcerpt.length > body.length + 24) {
+      body = cleanExcerpt.slice(0, 600)
+    }
+    if (htmlLead.length > body.length + 40) {
+      body = htmlLead
+    }
+    return body ? `${title}. ${body}` : title
+  }
+
+  // Concise mode (local ONNX bi-encoders & 22M Cross-Encoder):
+  // Preserve dense title + RSS snippet; only use clean reader excerpt as fallback when snippet is missing/terse.
+  let body = cleanSnippet
+  if (body.length < 40 && cleanExcerpt.length > body.length) {
+    body = cleanExcerpt.slice(0, 240)
+  }
+  return body ? `${title}. ${body}` : title
+}
+
+function buildCrossEncoderPairHash(topicQuery: string, clusterText: string): string {
+  return hashContent(`${topicQuery}\n---\n${clusterText}`)
+}
+
+export function getRankingModelState(appDb: AppDatabase): RankingModelState {
+  const profile = appDb.getProfile()
+  const activeCEModel =
+    profile.embeddingConfig.crossEncoderModel || DEFAULT_CROSS_ENCODER_MODEL
+  const row = appDb.getRankingModelRow()
+  const weights: Record<RankingFeatureKey, number> = { ...PRIOR_WEIGHTS }
+  if (row?.weights) {
+    for (const k of RANKING_FEATURE_KEYS) {
+      if (typeof row.weights[k] === 'number' && Number.isFinite(row.weights[k])) {
+        weights[k] = row.weights[k]
+      }
+    }
+  }
+
+  let interestClusterCount = 0
+  const posEntries = appDb.getPositiveFeedbackEntries(120)
+  if (posEntries.length > 0) {
+    const effCfg = resolveEffectiveEmbeddingConfig(
+      profile.embeddingConfig,
+      profile.llmConfig
+    )
+    const vecs = appDb.getEmbeddingsForClusterIds(
+      posEntries.map((e) => e.id),
+      getEmbeddingModelId(effCfg)
+    )
+    const samples: TasteFeedbackSample[] = []
+    for (const entry of posEntries) {
+      const vector = vecs.get(entry.id)
+      if (!vector) continue
+      samples.push({
+        topicId: entry.primaryTopicId,
+        vector,
+        timestampIso: entry.interactionAt,
+        polarity: 1,
+      })
+    }
+    interestClusterCount = buildMultiInterestTasteProfile(samples).clusterCount
+  }
+
+  return {
+    weights,
+    priors: { ...PRIOR_WEIGHTS },
+    bias: row?.bias ?? 0,
+    positiveSamples: row?.positiveSamples ?? 0,
+    negativeSamples: row?.negativeSamples ?? 0,
+    crossEncoderCachedCount: appDb.getCrossEncoderCount(activeCEModel),
+    crossEncoderModel: activeCEModel,
+    interestClusterCount,
+    updatedAt: row?.updatedAt ?? null,
+  }
+}
+
+export async function recomputeAllClusterScores(
+  appDb: AppDatabase
+): Promise<number> {
+  const profile = appDb.getProfile()
+  const topics = appDb.listTopics().filter((t) => t.enabled)
+  const negativePhrases = extractNegativePhrases(
+    profile.antiInterestsText,
+    profile.mutedTerms
+  )
+
+  const rows = appDb.db
+    .prepare(
+      `SELECT
+        c.id,
+        c.representative_title,
+        c.snippet,
+        c.primary_topic_id,
+        c.source_count,
+        c.discussion_points,
+        c.comment_count,
+        c.published_at,
+        c.read_at,
+        c.feedback,
+        c.feedback_at,
+        c.saved_at,
+        c.impressions_count,
+        c.why_it_matters,
+        ac.excerpt AS article_excerpt,
+        ac.clean_html AS article_html,
+        MAX(s.trust_score) AS max_trust,
+        MAX(CASE WHEN s.status = 'pinned' THEN 1 ELSE 0 END) AS has_pinned,
+        GROUP_CONCAT(DISTINCT i.source_id || '|' || s.status) AS source_meta
+       FROM clusters c
+       JOIN items i ON i.cluster_id = c.id
+       JOIN sources s ON s.id = i.source_id
+       LEFT JOIN articles_cache ac
+         ON ac.cluster_id = c.id AND ac.extraction_fallback = 0
+       WHERE s.status != 'muted'
+       GROUP BY c.id`
+    )
+    .all() as Array<Record<string, unknown>>
+
+  if (rows.length === 0) return 0
+
+  const explorationMode: ExplorationMode =
+    profile.uiPrefs.explorationMode ?? 'low'
+  const sourceInteractions = appDb.getSourceInteractionCounts()
+  let totalInteractions = 0
+  for (const count of sourceInteractions.values()) {
+    totalInteractions += count
+  }
+
+  // 1. Ensure bi-encoder embeddings exist for enabled topics, anti-interests, and clusters
+  const effCfg = resolveEffectiveEmbeddingConfig(
+    profile.embeddingConfig,
+    profile.llmConfig
+  )
+  let activeModelId = getEmbeddingModelId(effCfg)
+  const embedTextMode = resolveEmbeddingTextMode(effCfg.textStrategy)
+
+  const topicVectors = new Map<string, Float32Array>()
+  const topicTexts = new Map<string, string>()
+  const clusterVectors = new Map<string, Float32Array>()
+  const clusterTexts = new Map<string, string>()
+  const crossEncoderTexts = new Map<string, string>()
+  let antiVector: Float32Array | null = null
+
+  for (const t of topics) {
+    topicTexts.set(t.id, buildTopicEmbeddingText(t))
+  }
+  for (const r of rows) {
+    const id = String(r.id)
+    const title = String(r.representative_title)
+    const snippet = String(r.snippet ?? '')
+    const articleExcerpt = r.article_excerpt ? String(r.article_excerpt) : null
+    const cleanHtml = r.article_html ? String(r.article_html) : null
+
+    clusterTexts.set(
+      id,
+      buildClusterEmbeddingText(title, snippet, {
+        mode: embedTextMode,
+        articleExcerpt,
+        cleanHtml,
+      })
+    )
+    // Local 22M Cross-Encoder always uses concise dense text (never long HTML prose)
+    crossEncoderTexts.set(
+      id,
+      buildClusterEmbeddingText(title, snippet, {
+        mode: 'concise',
+        articleExcerpt,
+      })
+    )
+  }
+
+  try {
+    const cachedTopics = appDb.getEmbeddingsMap('topic', activeModelId)
+    const missingTopics: Array<{ id: string; text: string; hash: string }> = []
+
+    for (const t of topics) {
+      const text = topicTexts.get(t.id)!
+      const h = hashContent(text)
+      const hit = cachedTopics.get(t.id)
+      if (hit && hit.contentHash === h) {
+        topicVectors.set(t.id, hit.vector)
+      } else {
+        missingTopics.push({ id: t.id, text, hash: h })
+      }
+    }
+
+    if (missingTopics.length > 0) {
+      const res = await embedTexts(
+        missingTopics.map((m) => m.text),
+        profile.embeddingConfig,
+        profile.llmConfig,
+        'query'
+      )
+      activeModelId = res.modelId
+      appDb.saveEmbeddingsBatch(
+        missingTopics.map((m, idx) => ({
+          entityType: 'topic',
+          entityId: m.id,
+          modelId: res.modelId,
+          contentHash: m.hash,
+          vector: res.vectors[idx],
+        }))
+      )
+      missingTopics.forEach((m, idx) => topicVectors.set(m.id, res.vectors[idx]))
+    }
+
+    // Anti-interest embedding
+    if (profile.antiInterestsText.trim().length >= 8) {
+      const antiHash = hashContent(profile.antiInterestsText.trim())
+      const cachedAnti = appDb
+        .getEmbeddingsMap('anti_interest', activeModelId)
+        .get('global')
+      if (cachedAnti && cachedAnti.contentHash === antiHash) {
+        antiVector = cachedAnti.vector
+      } else {
+        const res = await embedTexts(
+          [profile.antiInterestsText.trim()],
+          profile.embeddingConfig,
+          profile.llmConfig,
+          'query'
+        )
+        activeModelId = res.modelId
+        antiVector = res.vectors[0] ?? null
+        if (antiVector) {
+          appDb.saveEmbeddingsBatch([
+            {
+              entityType: 'anti_interest',
+              entityId: 'global',
+              modelId: res.modelId,
+              contentHash: antiHash,
+              vector: antiVector,
+            },
+          ])
+        }
+      }
+    }
+
+    // Cluster embeddings (cached by content hash; newest-first incremental chunks of 64)
+    const cachedClusters = appDb.getEmbeddingsMap('cluster', activeModelId)
+    const missingClusters: Array<{
+      id: string
+      text: string
+      hash: string
+      publishedMs: number
+    }> = []
+
+    for (const r of rows) {
+      const id = String(r.id)
+      const text = clusterTexts.get(id)!
+      const h = hashContent(text)
+      const hit = cachedClusters.get(id)
+      if (hit && hit.contentHash === h) {
+        clusterVectors.set(id, hit.vector)
+      } else {
+        const pubMs = new Date(String(r.published_at)).getTime()
+        missingClusters.push({
+          id,
+          text,
+          hash: h,
+          publishedMs: Number.isNaN(pubMs) ? 0 : pubMs,
+        })
+      }
+    }
+
+    if (missingClusters.length > 0) {
+      missingClusters.sort((a, b) => b.publishedMs - a.publishedMs)
+      const batch = missingClusters.slice(0, 64)
+      const res = await embedTexts(
+        batch.map((m) => m.text),
+        profile.embeddingConfig,
+        profile.llmConfig,
+        'document'
+      )
+      activeModelId = res.modelId
+      appDb.saveEmbeddingsBatch(
+        batch.map((m, idx) => ({
+          entityType: 'cluster',
+          entityId: m.id,
+          modelId: res.modelId,
+          contentHash: m.hash,
+          vector: res.vectors[idx],
+        }))
+      )
+      batch.forEach((m, idx) => clusterVectors.set(m.id, res.vectors[idx]))
+    }
+  } catch (err) {
+    console.warn(
+      '[SignalFeed] Semantic embedding step failed, using BM25 fallback:',
+      err
+    )
+  }
+
+  // 2. Build Recency-Weighted Multi-Interest Taste Profile (strictly explicit feedback)
+  const nowMs = Date.now()
+  const tasteSamples: TasteFeedbackSample[] = []
+  for (const r of rows) {
+    const vec = clusterVectors.get(String(r.id))
+    if (!vec) continue
+    const fb = Number(r.feedback ?? 0)
+    const timestampIso =
+      (r.feedback_at ? String(r.feedback_at) : null) ??
+      (r.saved_at ? String(r.saved_at) : null) ??
+      (r.read_at ? String(r.read_at) : null) ??
+      (r.published_at ? String(r.published_at) : null)
+    const topicId = r.primary_topic_id ? String(r.primary_topic_id) : null
+    if (fb === 1 || r.saved_at) {
+      tasteSamples.push({
+        topicId,
+        vector: vec,
+        timestampIso,
+        polarity: 1,
+      })
+    } else if (fb === -1) {
+      tasteSamples.push({
+        topicId,
+        vector: vec,
+        timestampIso,
+        polarity: -1,
+      })
+    }
+  }
+  const tasteProfile = buildMultiInterestTasteProfile(tasteSamples, nowMs)
+
+  // 3. Phrase-aware FTS5 BM25 auxiliary boost
+  const bm25ByCluster = new Map<string, Map<string, number>>()
+  for (const topic of topics) {
+    const queryBag = [topic.name, ...topic.keywords.slice(0, 6)].join(' ')
+    const ftsQuery = buildSafeFtsMatchQuery(queryBag)
+    if (!ftsQuery) continue
+
+    const matches = appDb.db
+      .prepare(
+        `SELECT cluster_id, bm25(clusters_fts, 2.5, 1.0, 0.5) AS rank_val
+         FROM clusters_fts
+         WHERE clusters_fts MATCH ?
+         LIMIT 400`
+      )
+      .all(ftsQuery) as Array<{ cluster_id: string; rank_val: number }>
+
+    for (const m of matches) {
+      let inner = bm25ByCluster.get(m.cluster_id)
+      if (!inner) {
+        inner = new Map<string, number>()
+        bm25ByCluster.set(m.cluster_id, inner)
+      }
+      inner.set(topic.id, Math.min(1.0, Math.abs(Number(m.rank_val)) / 8))
+    }
+  }
+
+  // 4. Load cached Cross-Encoder scores (#4)
+  const activeCEModel =
+    profile.embeddingConfig.crossEncoderModel || DEFAULT_CROSS_ENCODER_MODEL
+  const crossEncoderCache = appDb.getCrossEncoderScoresMap(activeCEModel)
+
+  // 5. Extract raw per-cluster signals for Distribution-Calibrated Normalization (#1)
+  const hasSemantic = topicVectors.size > 0 && clusterVectors.size > 0
+
+  interface ClusterSignalDraft {
+    id: string
+    bestTopic: Topic | null
+    rawSemantic: number
+    crossEncoderProb: number | null
+    posSim: number
+    negSim: number
+    antiSim: number
+    rawTrust: number
+    rawFreshness: number
+    rawCorroborationHeat: number
+    sourceMetaRaw: string
+    impressionsCount: number
+    read: boolean
+    mutedHit: boolean
+    feedback: number
+    saved: boolean
+    hasWhyItMatters: boolean
+  }
+
+  const drafts: ClusterSignalDraft[] = []
+
+  for (const r of rows) {
+    const id = String(r.id)
+    const title = String(r.representative_title)
+    const snippet = String(r.snippet ?? '')
+    const haystack = `${title} ${snippet}`.toLowerCase()
+    const cVec = clusterVectors.get(id)
+    const cText = crossEncoderTexts.get(id) ?? title
+
+    const antiSim =
+      cVec && antiVector ? Math.max(0, cosineSimilarity(cVec, antiVector)) : 0
+    const posSim = scoreMaxCentroidAffinity(cVec, tasteProfile.positiveWeighted)
+    const negSim = scoreMaxCentroidAffinity(cVec, tasteProfile.negativeWeighted)
+
+    let bestTopic: Topic | null = null
+    let bestSemantic = 0
+    let bestWeighted = -1
+    let bestCrossProb: number | null = null
+
+    if (hasSemantic && cVec) {
+      for (const topic of topics) {
+        const tVec = topicVectors.get(topic.id)
+        if (!tVec) continue
+        const rawSim = cosineSimilarity(cVec, tVec)
+        const bm25Aux = bm25ByCluster.get(id)?.get(topic.id) ?? 0
+        const combinedRel = rawSim + bm25Aux * 0.05
+
+        const ceQuery = buildCrossEncoderQuery(topic)
+        const pairHash = buildCrossEncoderPairHash(ceQuery, cText)
+        const ceHit = crossEncoderCache.get(`${topic.id}|${id}`)
+        const ceProb = ceHit && ceHit.contentHash === pairHash ? ceHit.prob : null
+
+        // If cross-encoder already scored this pair, let it guide best-topic selection too
+        const selectionScore =
+          (ceProb !== null ? ceProb * 0.65 + combinedRel * 0.35 : combinedRel) *
+          topic.weight
+
+        if (selectionScore > bestWeighted) {
+          bestWeighted = selectionScore
+          bestSemantic = combinedRel
+          bestTopic = topic
+          bestCrossProb = ceProb
+        }
+      }
+    } else {
+      const inner = bm25ByCluster.get(id)
+      for (const topic of topics) {
+        const bm = inner?.get(topic.id) ?? 0
+        if (bm * topic.weight > bestWeighted && bm > 0) {
+          bestWeighted = bm * topic.weight
+          bestSemantic = bm
+          bestTopic = topic
+        }
+      }
+    }
+
+    let mutedHit = false
+    for (const neg of negativePhrases) {
+      if (haystack.includes(neg)) {
+        mutedHit = true
+        break
+      }
+    }
+
+    const maxTrust = Number(r.max_trust ?? 0.5)
+    const pinBonus = Number(r.has_pinned) ? 0.25 : 0
+    const rawTrust = maxTrust + pinBonus
+    const sourceMetaRaw = String(r.source_meta ?? '')
+
+    const publishedMs = new Date(String(r.published_at)).getTime()
+    const ageHours = Math.max(
+      0,
+      Number.isNaN(publishedMs) ? 24 : (nowMs - publishedMs) / 3600000
+    )
+    // Smooth log-recency (higher = fresher, no arbitrary cliff)
+    const rawFreshness = -Math.log1p(ageHours)
+
+    const sourceCount = Number(r.source_count ?? 1)
+    const points = Number(r.discussion_points ?? 0)
+    const comments = Number(r.comment_count ?? 0)
+    const rawCorroborationHeat =
+      (sourceCount - 1) * 2.0 + Math.log1p(points + comments * 0.5) * 0.5
+
+    drafts.push({
+      id,
+      bestTopic,
+      rawSemantic: bestSemantic,
+      crossEncoderProb: bestCrossProb,
+      posSim,
+      negSim,
+      antiSim,
+      rawTrust,
+      rawFreshness,
+      rawCorroborationHeat,
+      sourceMetaRaw,
+      impressionsCount: Number(r.impressions_count ?? 0),
+      read: Boolean(r.read_at),
+      mutedHit,
+      feedback: Number(r.feedback ?? 0),
+      saved: Boolean(r.saved_at),
+      hasWhyItMatters: Boolean(r.why_it_matters),
+    })
+  }
+
+  // Compute corpus statistics for Distribution-Calibrated Normalization (#1)
+  const semanticStats = computeSeriesStats(drafts.map((d) => d.rawSemantic))
+  const posStats = computeSeriesStats(drafts.map((d) => d.posSim))
+  const negStats = computeSeriesStats(drafts.map((d) => d.negSim))
+  const antiStats = computeSeriesStats(drafts.map((d) => d.antiSim))
+  const trustStats = computeSeriesStats(drafts.map((d) => d.rawTrust))
+  const freshStats = computeSeriesStats(drafts.map((d) => d.rawFreshness))
+  const heatStats = computeSeriesStats(
+    drafts.map((d) => d.rawCorroborationHeat)
+  )
+
+  const featureVectors = new Map<string, Record<RankingFeatureKey, number>>()
+  const labeledSamples: LabeledRankingSample[] = []
+
+  for (const d of drafts) {
+    const semanticZ = zNormalize(d.rawSemantic, semanticStats)
+    const antiZ = zNormalize(d.antiSim, antiStats)
+    // Center calibrated cross-encoder probability around 0 ([-2, +2]); if not yet
+    // cross-encoded, impute smoothly from semanticZ so unscored items stay comparable
+    const crossFeature =
+      d.crossEncoderProb !== null
+        ? (d.crossEncoderProb - 0.5) * 4
+        : Math.max(-2, Math.min(2, semanticZ * 0.65))
+
+    const features: Record<RankingFeatureKey, number> = {
+      semanticRelevance: semanticZ * (d.bestTopic?.weight ?? 1),
+      crossEncoderProb: crossFeature,
+      positiveTaste:
+        tasteProfile.positiveCentroids.length > 0
+          ? zNormalize(d.posSim, posStats)
+          : 0,
+      negativeTaste:
+        tasteProfile.negativeCentroids.length > 0
+          ? zNormalize(d.negSim, negStats)
+          : 0,
+      // Distribution-aware anti-interest: penalize only above-corpus-mean matches (model-agnostic)
+      antiInterest: antiVector ? Math.max(0, antiZ) : 0,
+      sourceTrust: zNormalize(d.rawTrust, trustStats),
+      freshness: zNormalize(d.rawFreshness, freshStats),
+      corroborationHeat: zNormalize(d.rawCorroborationHeat, heatStats),
+    }
+
+    featureVectors.set(d.id, features)
+
+    // Explicit-only training labels for the Online Regularized Learner (#2)
+    // Upvote or Bookmark => 1, Downvote => 0, Opens/Unread => ignored
+    if (d.feedback === 1 || d.saved) {
+      labeledSamples.push({ features, label: 1 })
+    } else if (d.feedback === -1) {
+      labeledSamples.push({ features, label: 0 })
+    }
+  }
+
+  // 6. Fit MAP L2-regularized Logistic Learner (#2) & persist to SQLite
+  const fittedModel = fitRegularizedLogisticModel(labeledSamples, PRIOR_WEIGHTS)
+  appDb.saveRankingModelRow({
+    weights: fittedModel.weights,
+    bias: fittedModel.bias,
+    positiveSamples: fittedModel.positiveSamples,
+    negativeSamples: fittedModel.negativeSamples,
+  })
+
+  // 7. Apply Strict Cross-Encoder Override Gate + Learned Score + Spread-Aware UCB1 & Persist
+  const useDistributionGate = drafts.length >= 10 && semanticStats.std > 0.01
+  const useAntiDistGate = drafts.length >= 10 && antiStats.std > 0.01
+
+  // Pass 7a: Compute gates and learned scores first so Layer A UCB1 scales with exact corpus scoreStd
+  const evaluated = drafts.map((d) => {
+    const features = featureVectors.get(d.id)!
+    const semanticZ = zNormalize(d.rawSemantic, semanticStats)
+    const antiZ = zNormalize(d.antiSim, antiStats)
+
+    let isGated = 0
+    const strongAntiHit =
+      antiVector !== null &&
+      (useAntiDistGate
+        ? antiZ >= 2.0 && d.antiSim > d.rawSemantic
+        : d.antiSim > d.rawSemantic + 0.04)
+
+    if (topics.length > 0 && d.feedback !== 1 && !d.saved) {
+      if (d.mutedHit || strongAntiHit) {
+        isGated = 1
+      } else if (!d.bestTopic) {
+        isGated = 1
+      } else {
+        const gate = d.bestTopic.adaptiveThreshold ?? 0.34
+        if (d.crossEncoderProb !== null) {
+          // Authoritative Cross-Encoder override: demotes bi-encoder false positives
+          if (d.crossEncoderProb < gate) {
+            isGated = 1
+          }
+        } else if (hasSemantic) {
+          // Distribution-calibrated pre-Cross-Encoder bi-encoder gate (model-agnostic!)
+          if (useDistributionGate) {
+            const gateZ = (gate - 0.34) * 3.5 + 0.2
+            if (semanticZ < gateZ) {
+              isGated = 1
+            }
+          } else {
+            // Small corpus fallback (< 10 clusters): gate by cosine mean or fixed floor
+            const smallFloor = Math.max(gate, semanticStats.mean)
+            if (d.rawSemantic < smallFloor) {
+              isGated = 1
+            }
+          }
+        }
+      }
+    }
+
+    const learnedScore = scoreWithModel(
+      features,
+      fittedModel.weights,
+      fittedModel.bias
+    )
+
+    return { d, isGated, learnedScore }
+  })
+
+  const ungatedLearned = evaluated
+    .filter((e) => e.isGated === 0)
+    .map((e) => e.learnedScore)
+  const scoreStd =
+    ungatedLearned.length >= 5
+      ? Math.max(4, computeSeriesStats(ungatedLearned).std)
+      : 8
+
+  // Pass 7b: Apply spread-aware Layer A UCB1 bonus to ungated unvoted stories & persist
+  appDb.transaction(() => {
+    const updateStmt = appDb.db.prepare(
+      `UPDATE clusters
+       SET primary_topic_id = ?, semantic_score = ?, is_gated = ?, tier1_score = ?, final_score = ?
+       WHERE id = ?`
+    )
+
+    for (const { d, isGated, learnedScore } of evaluated) {
+      let ucbDelta = 0
+      if (
+        isGated === 0 &&
+        d.feedback === 0 &&
+        d.sourceMetaRaw &&
+        explorationMode !== 'off'
+      ) {
+        const entries = d.sourceMetaRaw
+          .split(',')
+          .map((pair) => {
+            const [srcId, status] = pair.split('|')
+            return {
+              srcId: srcId ?? '',
+              status: (status ?? 'active') as
+                | 'trial'
+                | 'active'
+                | 'pinned'
+                | 'decayed'
+                | 'muted',
+            }
+          })
+          .filter((e) => e.srcId)
+
+        const hasEstablished = entries.some(
+          (e) => e.status === 'active' || e.status === 'pinned'
+        )
+        for (const entry of entries) {
+          if (hasEstablished && entry.status === 'trial') continue
+          const nS = sourceInteractions.get(entry.srcId) ?? 0
+          const candidateBonus = computeSourceUcbBonus(
+            nS,
+            totalInteractions,
+            entry.status,
+            explorationMode,
+            scoreStd
+          )
+          if (candidateBonus > ucbDelta) ucbDelta = candidateBonus
+        }
+      }
+
+      const mutedPenalty = d.mutedHit ? 45 : 0
+      const feedbackDelta = d.feedback === 1 ? 18 : d.feedback === -1 ? -80 : 0
+      const fatiguePenalty =
+        isGated === 0 && !d.read && !d.saved && d.feedback === 0
+          ? computeImpressionFatigue(d.impressionsCount, scoreStd)
+          : 0
+      const llmBonus = d.hasWhyItMatters ? 3 : 0
+
+      const tier1 =
+        learnedScore - mutedPenalty + feedbackDelta + ucbDelta - fatiguePenalty
+      const finalScore = Number(Math.max(0, tier1 + llmBonus).toFixed(2))
+      const reportedSemantic =
+        d.crossEncoderProb !== null ? d.crossEncoderProb : d.rawSemantic
+
+      updateStmt.run(
+        isGated === 0 && d.bestTopic ? d.bestTopic.id : null,
+        Number(Math.max(0, reportedSemantic).toFixed(4)),
+        isGated,
+        Number(tier1.toFixed(2)),
+        finalScore,
+        d.id
+      )
+    }
+  })
+
+  return rows.length
+}
+
+/**
+ * Async background Top-K Cross-Encoder pass (#4):
+ * Picks up to `maxPairsPerTopic` top bi-encoder candidates per enabled topic
+ * that lack a fresh content-hashed score in `cross_encoder_scores`, scores them
+ * locally with quantized ONNX `ms-marco-MiniLM-L-6-v2`, caches forever by hash,
+ * and re-runs fast score/gate reconciliation.
+ */
+export async function runCrossEncoderBackgroundPass(
+  appDb: AppDatabase,
+  maxPairsPerTopic = 40
+): Promise<{ scoredPairs: number; modelId: string }> {
+  if (crossEncoderInProgress) {
+    return { scoredPairs: 0, modelId: DEFAULT_CROSS_ENCODER_MODEL }
+  }
+  crossEncoderInProgress = true
+
+  try {
+    const profile = appDb.getProfile()
+    const activeCEModel =
+      profile.embeddingConfig.crossEncoderModel || DEFAULT_CROSS_ENCODER_MODEL
+    const topics = appDb.listTopics().filter((t) => t.enabled)
+    if (topics.length === 0) {
+      return { scoredPairs: 0, modelId: activeCEModel }
+    }
+
+    const effCfg = resolveEffectiveEmbeddingConfig(
+      profile.embeddingConfig,
+      profile.llmConfig
+    )
+    const embedModelId = getEmbeddingModelId(effCfg)
+    const topicVecs = appDb.getEmbeddingsMap('topic', embedModelId)
+    const clusterVecs = appDb.getEmbeddingsMap('cluster', embedModelId)
+    const existingCE = appDb.getCrossEncoderScoresMap(activeCEModel)
+
+    const clusterRows = appDb.db
+      .prepare(
+        `SELECT
+           c.id,
+           c.representative_title,
+           c.snippet,
+           ac.excerpt AS article_excerpt
+         FROM clusters c
+         LEFT JOIN articles_cache ac
+           ON ac.cluster_id = c.id AND ac.extraction_fallback = 0
+         WHERE c.feedback >= 0
+         ORDER BY c.published_at DESC
+         LIMIT 500`
+      )
+      .all() as Array<{
+      id: string
+      representative_title: string
+      snippet: string
+      article_excerpt: string | null
+    }>
+
+    const pending: Array<{
+      topicId: string
+      clusterId: string
+      query: string
+      document: string
+      contentHash: string
+    }> = []
+
+    for (const topic of topics) {
+      const tVec = topicVecs.get(topic.id)?.vector
+      const ceQuery = buildCrossEncoderQuery(topic)
+
+      const candidates: Array<{
+        clusterId: string
+        doc: string
+        hash: string
+        biSim: number
+      }> = []
+
+      for (const r of clusterRows) {
+        const doc = buildClusterEmbeddingText(
+          r.representative_title,
+          r.snippet ?? '',
+          {
+            mode: 'concise',
+            articleExcerpt: r.article_excerpt,
+          }
+        )
+        const pairHash = buildCrossEncoderPairHash(ceQuery, doc)
+        const cached = existingCE.get(`${topic.id}|${r.id}`)
+        if (cached && cached.contentHash === pairHash) continue
+
+        const cVec = clusterVecs.get(r.id)?.vector
+        const biSim = tVec && cVec ? cosineSimilarity(cVec, tVec) : 0
+        candidates.push({ clusterId: r.id, doc, hash: pairHash, biSim })
+      }
+
+      // Rank- & distribution-aware recall: when corpus exceeds maxPairsPerTopic,
+      // skip below-mean bi-encoder candidates instead of using a raw cosine cutoff
+      let shortlist = candidates
+      if (candidates.length > maxPairsPerTopic) {
+        const meanBiSim = computeSeriesStats(candidates.map((c) => c.biSim)).mean
+        shortlist = candidates.filter((c) => c.biSim >= meanBiSim)
+      }
+      shortlist.sort((a, b) => b.biSim - a.biSim)
+      for (const c of shortlist.slice(0, maxPairsPerTopic)) {
+        pending.push({
+          topicId: topic.id,
+          clusterId: c.clusterId,
+          query: ceQuery,
+          document: c.doc,
+          contentHash: c.hash,
+        })
+      }
+    }
+
+    if (pending.length === 0) {
+      return { scoredPairs: 0, modelId: activeCEModel }
+    }
+
+    const probs = await scorePairsWithCrossEncoder(
+      pending.map((p) => ({ query: p.query, document: p.document })),
+      activeCEModel
+    )
+
+    appDb.saveCrossEncoderScoresBatch(
+      pending.map((p, idx) => ({
+        topicId: p.topicId,
+        clusterId: p.clusterId,
+        modelId: activeCEModel,
+        contentHash: p.contentHash,
+        prob: probs[idx] ?? 0,
+      }))
+    )
+
+    // Recompute gates & learned scores immediately with the newly cached Cross-Encoder probabilities
+    await scheduleRecomputeClusterScores(appDb)
+
+    return {
+      scoredPairs: pending.length,
+      modelId: activeCEModel,
+    }
+  } catch (err) {
+    console.warn('[SignalFeed] Cross-Encoder background pass failed:', err)
+    return { scoredPairs: 0, modelId: DEFAULT_CROSS_ENCODER_MODEL }
+  } finally {
+    crossEncoderInProgress = false
+  }
+}
+
+interface RecomputeQueueState {
+  inFlight: Promise<number> | null
+  pending: boolean
+}
+
+const recomputeQueueByDb = new WeakMap<AppDatabase, RecomputeQueueState>()
+
+/**
+ * Single-flight coalescing wrapper around recomputeAllClusterScores(appDb).
+ * Guarantees at most one scoring pass runs at a time per database instance;
+ * concurrent triggers coalesce into at most one follow-up pass.
+ */
+export function scheduleRecomputeClusterScores(
+  appDb: AppDatabase
+): Promise<number> {
+  let state = recomputeQueueByDb.get(appDb)
+  if (!state) {
+    state = { inFlight: null, pending: false }
+    recomputeQueueByDb.set(appDb, state)
+  }
+
+  if (state.inFlight) {
+    state.pending = true
+    return state.inFlight
+  }
+
+  const run = async (): Promise<number> => {
+    let lastCount = 0
+    try {
+      do {
+        state!.pending = false
+        lastCount = await recomputeAllClusterScores(appDb)
+      } while (state!.pending)
+    } finally {
+      state!.inFlight = null
+    }
+    return lastCount
+  }
+
+  state.inFlight = run()
+  return state.inFlight
+}
+

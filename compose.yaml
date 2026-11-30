@@ -1,0 +1,22 @@
+services:
+  wirecut:
+    build: .
+    ports:
+      - "3456:3456"
+    volumes:
+      - wirecut_data:/app/data
+      - wirecut_models:/app/cache
+    environment:
+      - PORT=3456
+      - WIRECUT_DB=/app/data/wirecut.db
+      - HF_HOME=/app/cache
+      # Optional: set a password to lock your VPS / public Wirecut instance:
+      # - WIRECUT_PASSWORD=change-me-to-a-strong-passphrase
+      # Optional: OpenRouter / OpenAI-compatible cloud embeddings (can also be set in Settings):
+      # - EMBEDDING_API_KEY=
+      # - EMBEDDING_API_BASE_URL=https://openrouter.ai/api/v1
+    restart: unless-stopped
+
+volumes:
+  wirecut_data:
+  wirecut_models:

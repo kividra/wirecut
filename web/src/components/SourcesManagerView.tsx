@@ -1,0 +1,639 @@
+import {
+  Compass,
+  Download,
+  Pin,
+  Plus,
+  RotateCcw,
+  Sparkles,
+  Upload,
+  VolumeX,
+} from 'lucide-react'
+import { useRef, useState } from 'react'
+import type {
+  ConnectorType,
+  DiscoveredFeedCandidate,
+  Source,
+  SourceStatus,
+  Topic,
+} from '@shared/types.ts'
+import { api } from '../api.ts'
+import { formatRelativeTime } from './StoryCard.tsx'
+
+interface SourcesManagerViewProps {
+  sources: Source[]
+  topics: Topic[]
+  onSourcesChanged: (sources: Source[]) => void
+}
+
+export function SourcesManagerView({
+  sources,
+  topics,
+  onSourcesChanged,
+}: SourcesManagerViewProps) {
+  const [statusFilter, setStatusFilter] = useState<'all' | SourceStatus>('all')
+  const [discoverUrl, setDiscoverUrl] = useState('')
+  const [discovering, setDiscovering] = useState(false)
+  const [autoDiscovering, setAutoDiscovering] = useState(false)
+  const [autoDiscoverMsg, setAutoDiscoverMsg] = useState<string | null>(null)
+  const [discovered, setDiscovered] = useState<DiscoveredFeedCandidate[]>([])
+  const [discoverError, setDiscoverError] = useState<string | null>(null)
+  const [importingOpml, setImportingOpml] = useState(false)
+  const [opmlStatusMsg, setOpmlStatusMsg] = useState<string | null>(null)
+  const opmlInputRef = useRef<HTMLInputElement | null>(null)
+
+  const [manualConnector, setManualConnector] =
+    useState<ConnectorType>('hackernews')
+  const [manualName, setManualName] = useState('')
+  const [manualQuery, setManualQuery] = useState('')
+  const [manualTopicId, setManualTopicId] = useState<string>('')
+  const [addingSource, setAddingSource] = useState(false)
+
+  const handleAutoDiscoverNow = async () => {
+    setAutoDiscovering(true)
+    setAutoDiscoverMsg(null)
+    try {
+      const res = await api.runAutoDiscovery()
+      onSourcesChanged(res.sources)
+      setAutoDiscoverMsg(
+        res.addedCount > 0
+          ? `Discovered ${res.addedCount} new semantically verified source${
+              res.addedCount === 1 ? '' : 's'
+            } (probed ${res.probedDomains} domains).`
+          : `Probed ${res.probedDomains} domains — no higher-signal new feeds found right now.`
+      )
+    } finally {
+      setAutoDiscovering(false)
+    }
+  }
+
+  const handleDiscover = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!discoverUrl.trim()) return
+    setDiscovering(true)
+    setDiscoverError(null)
+    setDiscovered([])
+    try {
+      const res = await api.discoverSource(discoverUrl.trim())
+      if (res.candidates.length === 0) {
+        setDiscoverError(
+          'No clean RSS/Atom/JSON/Reddit/GitHub feed found at that URL.'
+        )
+      } else {
+        setDiscovered(res.candidates)
+      }
+    } catch (err) {
+      setDiscoverError(
+        err instanceof Error ? err.message : 'Discovery failed'
+      )
+    } finally {
+      setDiscovering(false)
+    }
+  }
+
+  const handleSubscribeCandidate = async (c: DiscoveredFeedCandidate) => {
+    setAddingSource(true)
+    try {
+      const res = await api.addSource({
+        connectorType: c.connectorType,
+        name: c.name,
+        urlOrQuery: c.urlOrQuery,
+        siteUrl: c.siteUrl,
+        status: 'pinned',
+      })
+      onSourcesChanged(res.sources)
+      setDiscovered((prev) =>
+        prev.filter((item) => item.urlOrQuery !== c.urlOrQuery)
+      )
+      setDiscoverUrl('')
+    } finally {
+      setAddingSource(false)
+    }
+  }
+
+  const handleAddProtocolQuery = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!manualName.trim() || !manualQuery.trim()) return
+    setAddingSource(true)
+    try {
+      const res = await api.addSource({
+        connectorType: manualConnector,
+        name: manualName.trim(),
+        urlOrQuery: manualQuery.trim(),
+        topicId: manualTopicId || null,
+        status: 'trial',
+      })
+      onSourcesChanged(res.sources)
+      setManualName('')
+      setManualQuery('')
+    } finally {
+      setAddingSource(false)
+    }
+  }
+
+  const handleStatusChange = async (id: string, status: SourceStatus) => {
+    const res = await api.setSourceStatus(id, status)
+    onSourcesChanged(res.sources)
+  }
+
+  const counts = {
+    all: sources.length,
+    pinned: sources.filter((s) => s.status === 'pinned').length,
+    active: sources.filter((s) => s.status === 'active').length,
+    trial: sources.filter((s) => s.status === 'trial').length,
+    decayed: sources.filter((s) => s.status === 'decayed').length,
+    muted: sources.filter((s) => s.status === 'muted').length,
+  }
+
+  const visibleSources =
+    statusFilter === 'all'
+      ? sources
+      : sources.filter((s) => s.status === statusFilter)
+
+  const handleOpmlFileChange = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0]
+    e.target.value = ''
+    if (!file) return
+    setImportingOpml(true)
+    setOpmlStatusMsg(null)
+    try {
+      const xml = await file.text()
+      const res = await api.importOpml(xml)
+      onSourcesChanged(res.sources)
+      const parts = [
+        `Imported ${res.imported} feed${res.imported === 1 ? '' : 's'}`,
+      ]
+      if (res.skipped > 0) {
+        parts.push(`${res.skipped} duplicate${res.skipped === 1 ? '' : 's'} skipped`)
+      }
+      if (res.invalid > 0) {
+        parts.push(`${res.invalid} blocked/invalid`)
+      }
+      if (res.syncing) {
+        parts.push('fetching stories in background…')
+      }
+      setOpmlStatusMsg(parts.join(' · '))
+    } catch (err) {
+      setOpmlStatusMsg(
+        err instanceof Error ? err.message : 'OPML import failed'
+      )
+    } finally {
+      setImportingOpml(false)
+    }
+  }
+
+  return (
+    <div>
+      <header className="edition-header">
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'flex-start',
+            justifyContent: 'space-between',
+            gap: 12,
+            flexWrap: 'wrap',
+          }}
+        >
+          <div>
+            <div className="edition-eyebrow">Trial &amp; Auto-Decay Registry</div>
+            <h1 className="edition-title">Clean Sources ({sources.length})</h1>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 4 }}>
+            <input
+              ref={opmlInputRef}
+              type="file"
+              accept=".opml,.xml,text/xml,application/xml"
+              style={{ display: 'none' }}
+              onChange={(e) => void handleOpmlFileChange(e)}
+            />
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={importingOpml}
+              onClick={() => opmlInputRef.current?.click()}
+              title="Import RSS/Atom subscriptions from an OPML 2.0 file"
+              style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.82rem' }}
+            >
+              <Upload size={14} />
+              {importingOpml ? 'Importing…' : 'Import OPML'}
+            </button>
+            <a
+              href="/api/sources/opml"
+              download="wirecut-subscriptions.opml"
+              className="btn-secondary"
+              title="Export your RSS subscriptions as an OPML 2.0 file"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                fontSize: '0.82rem',
+                textDecoration: 'none',
+              }}
+            >
+              <Download size={14} />
+              Export OPML
+            </a>
+          </div>
+        </div>
+        <p className="edition-overview">
+          New topic feeds start on <strong>Trial</strong>. Upvoting and saving
+          stories promotes high-signal feeds to <strong>Active</strong>; ignored or
+          downvoted trial feeds automatically decay so noise never accumulates.
+        </p>
+        {opmlStatusMsg && (
+          <div
+            style={{
+              marginTop: 8,
+              fontSize: '0.82rem',
+              color: 'var(--ink-secondary)',
+            }}
+          >
+            {opmlStatusMsg}
+          </div>
+        )}
+      </header>
+
+      <div
+        style={{
+          display: 'flex',
+          flexDirection: 'column',
+          gap: 14,
+          marginBottom: 18,
+        }}
+      >
+        <section className="panel-card" style={{ marginBottom: 0 }}>
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 12,
+              flexWrap: 'wrap',
+            }}
+          >
+            <div>
+              <h2 style={{ margin: '0 0 4px', fontSize: '0.98rem' }}>
+                Autonomous Source Discovery
+              </h2>
+              <p
+                style={{
+                  margin: 0,
+                  fontSize: '0.82rem',
+                  color: 'var(--ink-secondary)',
+                }}
+              >
+                Semantically matches catalog feeds, expands niche ArXiv/HN
+                queries, and probes top link-graph blogs.
+              </p>
+            </div>
+            <button
+              id="run-auto-discover-btn"
+              type="button"
+              className="btn btn-primary btn-sm"
+              disabled={autoDiscovering}
+              onClick={() => void handleAutoDiscoverNow()}
+            >
+              <Sparkles size={13} />
+              <span>{autoDiscovering ? 'Discovering…' : 'Discover Now'}</span>
+            </button>
+          </div>
+          {autoDiscoverMsg && (
+            <p
+              style={{
+                margin: '10px 0 0',
+                fontSize: '0.82rem',
+                color: 'var(--signal-positive)',
+              }}
+            >
+              {autoDiscoverMsg}
+            </p>
+          )}
+        </section>
+
+        <section className="panel-card" style={{ marginBottom: 0 }}>
+          <h2
+            style={{
+              margin: '0 0 8px',
+              fontSize: '0.98rem',
+              display: 'flex',
+              alignItems: 'center',
+              gap: 7,
+            }}
+          >
+            <Compass size={16} />
+            <span>Auto-Discover Feed from Any URL</span>
+          </h2>
+          <p
+            style={{
+              margin: '0 0 12px',
+              fontSize: '0.82rem',
+              color: 'var(--ink-secondary)',
+            }}
+          >
+            Paste any blog, Substack, GitHub repo, YouTube channel, Lobsters tag,
+            or <code>r/subreddit</code>.
+          </p>
+          <form
+            onSubmit={handleDiscover}
+            style={{ display: 'flex', gap: 8 }}
+          >
+            <input
+              id="discover-source-url-input"
+              className="text-input"
+              placeholder="https://overreacted.io or github.com/ggml-org/llama.cpp"
+              value={discoverUrl}
+              onChange={(e) => setDiscoverUrl(e.target.value)}
+            />
+            <button
+              id="discover-source-btn"
+              type="submit"
+              className="btn btn-primary"
+              disabled={discovering}
+            >
+              {discovering ? 'Probing…' : 'Detect'}
+            </button>
+          </form>
+
+          {discoverError && (
+            <p
+              style={{
+                color: 'var(--signal-danger)',
+                fontSize: '0.81rem',
+                marginTop: 10,
+              }}
+            >
+              {discoverError}
+            </p>
+          )}
+
+          {discovered.length > 0 && (
+            <div style={{ marginTop: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {discovered.map((cand) => (
+                <div
+                  key={cand.urlOrQuery}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 10,
+                    padding: '8px 10px',
+                    borderRadius: 6,
+                    background: 'var(--bg-elevated)',
+                  }}
+                >
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontWeight: 600, fontSize: '0.85rem' }}>
+                      {cand.name}
+                    </div>
+                    <div
+                      style={{
+                        fontFamily: 'var(--font-mono)',
+                        fontSize: '0.72rem',
+                        color: 'var(--ink-muted)',
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                      }}
+                    >
+                      {cand.connectorType} · {cand.urlOrQuery}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={addingSource}
+                    onClick={() => handleSubscribeCandidate(cand)}
+                  >
+                    <Plus size={13} />
+                    <span>Pin &amp; Sync</span>
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
+        <section className="panel-card" style={{ marginBottom: 0 }}>
+          <h2 style={{ margin: '0 0 8px', fontSize: '0.98rem' }}>
+            Add Clean Protocol / Topic Stream
+          </h2>
+          <form onSubmit={handleAddProtocolQuery} className="form-grid">
+            <div style={{ display: 'grid', gridTemplateColumns: '130px 1fr', gap: 8 }}>
+              <select
+                id="manual-connector-select"
+                className="select-input"
+                value={manualConnector}
+                onChange={(e) =>
+                  setManualConnector(e.target.value as ConnectorType)
+                }
+              >
+                <option value="hackernews">Hacker News</option>
+                <option value="lobsters">Lobsters</option>
+                <option value="reddit">Reddit</option>
+                <option value="github">GitHub</option>
+                <option value="bluesky">Bluesky</option>
+                <option value="arxiv">ArXiv</option>
+                <option value="rss">RSS URL</option>
+              </select>
+              <input
+                id="manual-source-name"
+                className="text-input"
+                placeholder="Display label (e.g. HN: WebAssembly)"
+                value={manualName}
+                onChange={(e) => setManualName(e.target.value)}
+                required
+              />
+            </div>
+
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 140px', gap: 8 }}>
+              <input
+                id="manual-source-query"
+                className="text-input"
+                placeholder={
+                  manualConnector === 'hackernews'
+                    ? 'search:wasm OR webassembly'
+                    : manualConnector === 'lobsters'
+                    ? 'tag:wasm'
+                    : manualConnector === 'reddit'
+                    ? 'r/rust'
+                    : manualConnector === 'arxiv'
+                    ? 'cat:cs.PL'
+                    : 'Query or feed URL'
+                }
+                value={manualQuery}
+                onChange={(e) => setManualQuery(e.target.value)}
+                required
+              />
+              <select
+                className="select-input"
+                value={manualTopicId}
+                onChange={(e) => setManualTopicId(e.target.value)}
+              >
+                <option value="">Any Topic</option>
+                {topics.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div>
+              <button
+                id="add-protocol-stream-btn"
+                type="submit"
+                className="btn btn-sm"
+                disabled={addingSource}
+              >
+                <Plus size={13} />
+                <span>Add on Trial &amp; Fetch</span>
+              </button>
+            </div>
+          </form>
+        </section>
+      </div>
+
+      <div className="filter-strip">
+        <div className="chip-group">
+          {(
+            [
+              ['all', `All (${counts.all})`],
+              ['pinned', `Pinned (${counts.pinned})`],
+              ['active', `Active (${counts.active})`],
+              ['trial', `Trial (${counts.trial})`],
+              ['decayed', `Decayed (${counts.decayed})`],
+              ['muted', `Muted (${counts.muted})`],
+            ] as const
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              className={`filter-chip ${statusFilter === key ? 'active' : ''}`}
+              onClick={() => setStatusFilter(key)}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        {visibleSources.map((s) => (
+          <div
+            key={s.id}
+            className="panel-card"
+            style={{ padding: '14px 18px', marginBottom: 0 }}
+          >
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 14,
+                flexWrap: 'wrap',
+              }}
+            >
+              <div style={{ minWidth: 220, flex: 1 }}>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    flexWrap: 'wrap',
+                    marginBottom: 4,
+                  }}
+                >
+                  <span className={`status-pill status-${s.status}`}>
+                    {s.status}
+                  </span>
+                  <strong>{s.name}</strong>
+                  <span className="kbd-hint">{s.connectorType}</span>
+                </div>
+                <div
+                  style={{
+                    fontFamily: 'var(--font-mono)',
+                    fontSize: '0.74rem',
+                    color: 'var(--ink-muted)',
+                    wordBreak: 'break-all',
+                  }}
+                >
+                  {s.urlOrQuery}
+                  {s.lastFetchedAt && (
+                    <> · synced {formatRelativeTime(s.lastFetchedAt)}</>
+                  )}
+                  {s.stats.itemsFetched > 0 && (
+                    <> · {s.stats.itemsFetched} items</>
+                  )}
+                  {s.stats.lastError && (
+                    <span style={{ color: 'var(--signal-danger)' }}>
+                      {' '}
+                      · {s.stats.lastError}
+                    </span>
+                  )}
+                </div>
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
+                <div title={`Trust score: ${Math.round(s.trustScore * 100)}%`}>
+                  <div
+                    style={{
+                      fontFamily: 'var(--font-mono)',
+                      fontSize: '0.71rem',
+                      color: 'var(--ink-muted)',
+                      marginBottom: 3,
+                    }}
+                  >
+                    trust {Math.round(s.trustScore * 100)}%
+                  </div>
+                  <div className="trust-meter">
+                    <div
+                      className="trust-fill"
+                      style={{ width: `${Math.round(s.trustScore * 100)}%` }}
+                    />
+                  </div>
+                </div>
+
+                <div style={{ display: 'flex', gap: 6 }}>
+                  {s.status !== 'pinned' && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      title="Pin source permanently"
+                      onClick={() => handleStatusChange(s.id, 'pinned')}
+                    >
+                      <Pin size={13} />
+                      <span>Pin</span>
+                    </button>
+                  )}
+                  {(s.status === 'decayed' ||
+                    s.status === 'muted' ||
+                    s.status === 'pinned') && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => handleStatusChange(s.id, 'trial')}
+                      title="Put source on Trial"
+                    >
+                      <RotateCcw size={13} />
+                      <span>Trial</span>
+                    </button>
+                  )}
+                  {s.status !== 'muted' && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      title="Mute source"
+                      onClick={() => handleStatusChange(s.id, 'muted')}
+                    >
+                      <VolumeX size={14} />
+                    </button>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  )
+}

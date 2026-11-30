@@ -1,0 +1,138 @@
+import path from 'node:path'
+
+export const DEFAULT_CROSS_ENCODER_MODEL = 'Xenova/ms-marco-MiniLM-L-6-v2'
+
+interface CrossEncoderBundle {
+  tokenizer: (
+    queries: string[],
+    options: {
+      text_pair: string[]
+      padding: boolean
+      truncation: boolean
+      max_length: number
+    }
+  ) => Promise<Record<string, unknown>>
+  model: (inputs: Record<string, unknown>) => Promise<{
+    logits: { data: Float32Array | number[] }
+  }>
+}
+
+let bundlePromise: Promise<CrossEncoderBundle> | null = null
+let loadedModelName: string | null = null
+
+async function getCrossEncoder(modelName: string): Promise<CrossEncoderBundle> {
+  if (bundlePromise && loadedModelName === modelName) {
+    return bundlePromise
+  }
+  loadedModelName = modelName
+  bundlePromise = (async () => {
+    const { AutoTokenizer, AutoModelForSequenceClassification, env } =
+      await import('@huggingface/transformers')
+    env.cacheDir = path.resolve(process.cwd(), 'data', 'models')
+    const [tokenizer, model] = await Promise.all([
+      AutoTokenizer.from_pretrained(modelName),
+      AutoModelForSequenceClassification.from_pretrained(modelName, {
+        dtype: 'q8',
+      }),
+    ])
+    return {
+      tokenizer: tokenizer as unknown as CrossEncoderBundle['tokenizer'],
+      model: model as unknown as CrossEncoderBundle['model'],
+    }
+  })()
+  return bundlePromise
+}
+
+/**
+ * Calibrates raw MS-MARCO MiniLM logits (~[-11, +8]) into a clean [0, 1]
+ * relevance probability where ~0 logit maps to ~0.58 and strong negatives (<-4) map <0.15.
+ */
+export function calibrateCrossEncoderLogit(logit: number): number {
+  const z = (logit + 0.8) * 0.45
+  return 1 / (1 + Math.exp(-z))
+}
+
+export async function scorePairsWithCrossEncoder(
+  pairs: Array<{ query: string; document: string }>,
+  modelName = DEFAULT_CROSS_ENCODER_MODEL
+): Promise<number[]> {
+  if (pairs.length === 0) return []
+  const { tokenizer, model } = await getCrossEncoder(modelName)
+  const probs: number[] = []
+  const batchSize = 8
+
+  for (let i = 0; i < pairs.length; i += batchSize) {
+    const slice = pairs.slice(i, i + batchSize)
+    const queries = slice.map((p) => p.query.slice(0, 320))
+    const docs = slice.map((p) => p.document.slice(0, 640))
+    const inputs = await tokenizer(queries, {
+      text_pair: docs,
+      padding: true,
+      truncation: true,
+      max_length: 256,
+    })
+    const out = await model(inputs)
+    const logits = out.logits.data
+    for (let j = 0; j < slice.length; j += 1) {
+      probs.push(calibrateCrossEncoderLogit(Number(logits[j] ?? -5)))
+    }
+    // Yield to event loop between micro-batches so live /api/stream requests stay <5ms
+    if (i + batchSize < pairs.length) {
+      await new Promise<void>((resolve) => setImmediate(resolve))
+    }
+  }
+
+  return probs
+}
+
+export async function verifyCrossEncoderModel(modelName: string): Promise<{
+  model: string
+  dtype: 'q8'
+}> {
+  const clean = modelName.trim()
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(clean)) {
+    throw new Error('Use a valid Hugging Face model ID in "owner/model" format.')
+  }
+
+  const metaRes = await fetch(
+    `https://huggingface.co/api/models/${encodeURIComponent(clean).replace('%2F', '/')}`,
+    { signal: AbortSignal.timeout(12000) }
+  )
+  if (!metaRes.ok) {
+    throw new Error(
+      `Model "${clean}" was not found or is private on Hugging Face (HTTP ${metaRes.status}).`
+    )
+  }
+  const meta = (await metaRes.json()) as {
+    gated?: boolean | string
+    siblings?: Array<{ rfilename?: string }>
+  }
+  if (meta.gated) {
+    throw new Error(
+      `Model "${clean}" is gated on Hugging Face and cannot be downloaded anonymously.`
+    )
+  }
+  const hasOnnx = (meta.siblings ?? []).some((s) =>
+    String(s.rfilename ?? '').endsWith('.onnx')
+  )
+  if (!hasOnnx) {
+    throw new Error(
+      `Model "${clean}" does not contain ONNX weights required for local reranking.`
+    )
+  }
+
+  const probs = await scorePairsWithCrossEncoder(
+    [
+      {
+        query: 'Machine learning systems',
+        document: 'Distributed training and inference optimization for neural networks.',
+      },
+    ],
+    clean
+  )
+  if (!Number.isFinite(probs[0])) {
+    throw new Error(`Model "${clean}" did not return a valid reranker score.`)
+  }
+
+  return { model: clean, dtype: 'q8' }
+}

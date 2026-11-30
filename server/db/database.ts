@@ -1,0 +1,1826 @@
+import crypto from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import type {
+  BriefingEdition,
+  CleanArticleResponse,
+  ClusterSourceBadge,
+  ConnectorType,
+  EmbeddingConfig,
+  FeedbackValue,
+  Source,
+  SourceStats,
+  SourceStatus,
+  StagedSummary,
+  StoryCluster,
+  Topic,
+  UserProfile,
+} from '../../shared/types.ts'
+import { DEFAULT_CROSS_ENCODER_MODEL } from '../embeddings/crossEncoder.ts'
+import {
+  DEFAULT_LOCAL_EMBEDDING_MODEL,
+  deserializeVector,
+  serializeVector,
+} from '../embeddings/provider.ts'
+import {
+  CLEAN_SOURCE_CATALOG,
+  DEFAULT_ANTI_INTERESTS,
+  DEFAULT_MUTED_TERMS,
+  STARTER_TOPICS,
+} from './catalog.ts'
+
+export class AppDatabase {
+  public readonly db: DatabaseSync
+  public syncInProgress = false
+
+  constructor(dbPath?: string) {
+    const legacyDbPath = path.resolve(process.cwd(), 'data', 'signal-feed.db')
+    const defaultDbPath = fs.existsSync(legacyDbPath)
+      ? legacyDbPath
+      : path.resolve(process.cwd(), 'data', 'wirecut.db')
+    const resolved =
+      dbPath ??
+      process.env.WIRECUT_DB ??
+      process.env.SIGNAL_FEED_DB ??
+      defaultDbPath
+
+    if (resolved !== ':memory:') {
+      fs.mkdirSync(path.dirname(resolved), { recursive: true })
+    }
+
+    this.db = new DatabaseSync(resolved)
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA foreign_keys = ON;
+      PRAGMA synchronous = NORMAL;
+      PRAGMA busy_timeout = 5000;
+    `)
+    this.migrate()
+    this.ensureSeeded()
+  }
+
+  public transaction<T>(fn: () => T): T {
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const result = fn()
+      this.db.exec('COMMIT')
+      return result
+    } catch (err) {
+      this.db.exec('ROLLBACK')
+      throw err
+    }
+  }
+
+  private migrate(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS profile (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        onboarding_completed INTEGER NOT NULL DEFAULT 0,
+        anti_interests_text TEXT NOT NULL DEFAULT '',
+        muted_terms_json TEXT NOT NULL DEFAULT '[]',
+        briefing_schedule_json TEXT NOT NULL DEFAULT '{}',
+        llm_config_json TEXT NOT NULL DEFAULT '{}',
+        ui_prefs_json TEXT NOT NULL DEFAULT '{}',
+        last_sync_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS topics (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL,
+        keywords_json TEXT NOT NULL DEFAULT '[]',
+        weight REAL NOT NULL DEFAULT 1.0,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS sources (
+        id TEXT PRIMARY KEY,
+        connector_type TEXT NOT NULL,
+        name TEXT NOT NULL,
+        url_or_query TEXT NOT NULL,
+        site_url TEXT NOT NULL,
+        topic_id TEXT REFERENCES topics(id) ON DELETE SET NULL,
+        status TEXT NOT NULL DEFAULT 'trial',
+        trust_score REAL NOT NULL DEFAULT 0.55,
+        etag TEXT,
+        last_modified TEXT,
+        last_fetched_at TEXT,
+        error_streak INTEGER NOT NULL DEFAULT 0,
+        stats_json TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT NOT NULL,
+        UNIQUE(connector_type, url_or_query)
+      );
+
+      CREATE TABLE IF NOT EXISTS clusters (
+        id TEXT PRIMARY KEY,
+        canonical_url TEXT NOT NULL UNIQUE,
+        representative_title TEXT NOT NULL,
+        author TEXT,
+        snippet TEXT NOT NULL DEFAULT '',
+        summary_takeaway TEXT,
+        why_it_matters TEXT,
+        primary_topic_id TEXT REFERENCES topics(id) ON DELETE SET NULL,
+        tier1_score REAL NOT NULL DEFAULT 0,
+        final_score REAL NOT NULL DEFAULT 0,
+        source_count INTEGER NOT NULL DEFAULT 1,
+        discussion_points INTEGER NOT NULL DEFAULT 0,
+        comment_count INTEGER NOT NULL DEFAULT 0,
+        first_seen_at TEXT NOT NULL,
+        published_at TEXT NOT NULL,
+        read_at TEXT,
+        saved_at TEXT,
+        feedback INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_clusters_final_score ON clusters(final_score DESC);
+      CREATE INDEX IF NOT EXISTS idx_clusters_published_at ON clusters(published_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_clusters_topic ON clusters(primary_topic_id);
+
+      CREATE TABLE IF NOT EXISTS items (
+        id TEXT PRIMARY KEY,
+        cluster_id TEXT NOT NULL REFERENCES clusters(id) ON DELETE CASCADE,
+        source_id TEXT NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+        external_id TEXT NOT NULL,
+        url TEXT NOT NULL,
+        canonical_url TEXT NOT NULL,
+        title TEXT NOT NULL,
+        author TEXT,
+        snippet TEXT NOT NULL DEFAULT '',
+        published_at TEXT NOT NULL,
+        comments_url TEXT,
+        score_points INTEGER NOT NULL DEFAULT 0,
+        comment_count INTEGER NOT NULL DEFAULT 0,
+        raw_meta_json TEXT NOT NULL DEFAULT '{}',
+        UNIQUE(source_id, external_id)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_items_cluster ON items(cluster_id);
+      CREATE INDEX IF NOT EXISTS idx_items_canonical ON items(canonical_url);
+
+      CREATE VIRTUAL TABLE IF NOT EXISTS clusters_fts USING fts5(
+        cluster_id UNINDEXED,
+        title,
+        snippet,
+        author,
+        tokenize = 'porter unicode61'
+      );
+
+      CREATE TABLE IF NOT EXISTS articles_cache (
+        cluster_id TEXT PRIMARY KEY REFERENCES clusters(id) ON DELETE CASCADE,
+        url TEXT NOT NULL,
+        title TEXT NOT NULL,
+        byline TEXT,
+        site_name TEXT,
+        clean_html TEXT NOT NULL,
+        excerpt TEXT,
+        word_count INTEGER NOT NULL DEFAULT 0,
+        extraction_fallback INTEGER NOT NULL DEFAULT 0,
+        discussions_json TEXT NOT NULL DEFAULT '[]',
+        extracted_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS briefings (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        generated_at TEXT NOT NULL,
+        used_llm INTEGER NOT NULL DEFAULT 0,
+        overview_markdown TEXT NOT NULL DEFAULT '',
+        cluster_ids_json TEXT NOT NULL DEFAULT '[]'
+      );
+
+      CREATE TABLE IF NOT EXISTS embeddings (
+        entity_type TEXT NOT NULL,
+        entity_id TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        content_hash TEXT NOT NULL,
+        vector_blob BLOB NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (entity_type, entity_id, model_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS probed_domains (
+        host TEXT PRIMARY KEY,
+        outcome TEXT NOT NULL,
+        probed_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS cross_encoder_scores (
+        topic_id TEXT NOT NULL,
+        cluster_id TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        content_hash TEXT NOT NULL,
+        prob REAL NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (topic_id, cluster_id, model_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS ranking_model (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        weights_json TEXT NOT NULL,
+        bias REAL NOT NULL DEFAULT 0,
+        positive_samples INTEGER NOT NULL DEFAULT 0,
+        negative_samples INTEGER NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+      );
+    `)
+
+    this.ensureColumn('profile', 'embedding_config_json', "TEXT NOT NULL DEFAULT '{}'")
+    this.ensureColumn('topics', 'adaptive_threshold', 'REAL NOT NULL DEFAULT 0.34')
+    this.ensureColumn('topics', 'color', 'TEXT')
+    this.ensureColumn('sources', 'discovery_reason', 'TEXT')
+    this.ensureColumn('sources', 'staged', 'INTEGER NOT NULL DEFAULT 0')
+    this.ensureColumn('clusters', 'semantic_score', 'REAL NOT NULL DEFAULT 0')
+    this.ensureColumn('clusters', 'is_gated', 'INTEGER NOT NULL DEFAULT 0')
+    this.ensureColumn('clusters', 'staged', 'INTEGER NOT NULL DEFAULT 0')
+    this.ensureColumn('clusters', 'feedback_at', 'TEXT')
+    this.ensureColumn('clusters', 'impressions_count', 'INTEGER NOT NULL DEFAULT 0')
+    this.ensureColumn('clusters', 'last_impressed_at', 'TEXT')
+  }
+
+  private ensureColumn(table: string, column: string, definition: string): void {
+    const cols = this.db
+      .prepare(`PRAGMA table_info(${table})`)
+      .all() as Array<{ name: string }>
+    if (!cols.some((c) => c.name === column)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`)
+    }
+  }
+
+  private ensureSeeded(): void {
+    const existing = this.db
+      .prepare('SELECT id FROM profile WHERE id = 1')
+      .get() as { id: number } | undefined
+    if (existing) return
+
+    const envProvider = this.detectEnvLlm()
+
+    this.transaction(() => {
+      this.db
+        .prepare(
+          `INSERT INTO profile (
+            id, onboarding_completed, anti_interests_text, muted_terms_json,
+            briefing_schedule_json, llm_config_json, ui_prefs_json, last_sync_at
+          ) VALUES (1, 0, ?, ?, ?, ?, ?, NULL)`
+        )
+        .run(
+          DEFAULT_ANTI_INTERESTS,
+          JSON.stringify(DEFAULT_MUTED_TERMS),
+          JSON.stringify({
+            syncIntervalMinutes: 30,
+            briefingTimes: ['08:00', '18:00'],
+            maxBriefingItems: 12,
+          }),
+          JSON.stringify(envProvider),
+          JSON.stringify({
+            density: 'comfortable',
+            theme: 'dark',
+          })
+        )
+
+      const now = new Date().toISOString()
+      const insertedTopics: Topic[] = []
+
+      for (const starter of STARTER_TOPICS) {
+        const id = crypto.randomUUID()
+        this.db
+          .prepare(
+            `INSERT INTO topics (id, name, description, keywords_json, weight, enabled, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            id,
+            starter.name,
+            starter.description,
+            JSON.stringify(starter.keywords),
+            starter.weight,
+            starter.defaultEnabled ? 1 : 0,
+            now
+          )
+
+        if (starter.defaultEnabled) {
+          insertedTopics.push({
+            id,
+            name: starter.name,
+            description: starter.description,
+            keywords: starter.keywords,
+            weight: starter.weight,
+            adaptiveThreshold: 0.34,
+            color: null,
+            enabled: true,
+            createdAt: now,
+          })
+        }
+      }
+
+      this.provisionCatalogForTopics(insertedTopics)
+    })
+  }
+
+  private detectEnvLlm() {
+    if (process.env.GEMINI_API_KEY) {
+      return {
+        provider: 'gemini',
+        apiKey: process.env.GEMINI_API_KEY,
+        model: process.env.GEMINI_MODEL ?? 'gemini-2.5-flash',
+      }
+    }
+    if (process.env.OPENAI_API_KEY) {
+      return {
+        provider: 'openai',
+        apiKey: process.env.OPENAI_API_KEY,
+        model: process.env.OPENAI_MODEL ?? 'gpt-4o-mini',
+      }
+    }
+    if (process.env.ANTHROPIC_API_KEY) {
+      return {
+        provider: 'anthropic',
+        apiKey: process.env.ANTHROPIC_API_KEY,
+        model: process.env.ANTHROPIC_MODEL ?? 'claude-3-5-haiku-latest',
+      }
+    }
+    if (process.env.OPENROUTER_API_KEY) {
+      return {
+        provider: 'openrouter',
+        apiKey: process.env.OPENROUTER_API_KEY,
+        model: process.env.OPENROUTER_MODEL ?? 'google/gemini-2.5-flash',
+      }
+    }
+    return {
+      provider: 'none',
+      apiKey: '',
+      model: 'gemini-2.5-flash',
+      baseUrl: '',
+    }
+  }
+
+  public provisionCatalogForTopics(topics: Topic[]): Source[] {
+    const activeTopics = topics.filter((t) => t.enabled)
+    if (activeTopics.length === 0) return []
+
+    const created: Source[] = []
+    const now = new Date().toISOString()
+
+    for (const entry of CLEAN_SOURCE_CATALOG) {
+      let bestTopic: Topic | null = null
+      let bestOverlap = 0
+
+      for (const topic of activeTopics) {
+        const needleBag = `${topic.name} ${topic.description} ${topic.keywords.join(' ')}`.toLowerCase()
+        let overlap = 0
+        for (const tag of entry.tags) {
+          if (needleBag.includes(tag.toLowerCase())) {
+            overlap += 1
+          }
+        }
+        if (overlap > bestOverlap) {
+          bestOverlap = overlap
+          bestTopic = topic
+        }
+      }
+
+      if (bestOverlap === 0) continue
+
+      const existing = this.db
+        .prepare(
+          'SELECT id FROM sources WHERE connector_type = ? AND url_or_query = ?'
+        )
+        .get(entry.connectorType, entry.urlOrQuery) as { id: string } | undefined
+
+      if (existing) continue
+
+      const id = crypto.randomUUID()
+      const status: SourceStatus = entry.recommendedStatus ?? 'trial'
+      const trust = status === 'active' ? 0.72 : 0.55
+      const initialStats: SourceStats = {
+        itemsFetched: 0,
+        upvotes: 0,
+        downvotes: 0,
+        saves: 0,
+        opens: 0,
+        emptySyncs: 0,
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO sources (
+            id, connector_type, name, url_or_query, site_url, topic_id,
+            status, trust_score, stats_json, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          id,
+          entry.connectorType,
+          entry.name,
+          entry.urlOrQuery,
+          entry.siteUrl,
+          bestTopic?.id ?? null,
+          status,
+          trust,
+          JSON.stringify(initialStats),
+          now
+        )
+
+      const added = this.getSourceById(id)
+      if (added) created.push(added)
+    }
+
+    // Also auto-provision focused HN Algolia search queries for custom user topics
+    // that didn't match at least 2 catalog feeds
+    for (const topic of activeTopics) {
+      const linkedCount = (
+        this.db
+          .prepare('SELECT COUNT(*) as c FROM sources WHERE topic_id = ?')
+          .get(topic.id) as { c: number }
+      ).c
+
+      if (linkedCount < 2) {
+        const topTerms =
+          topic.keywords.length > 0
+            ? topic.keywords.slice(0, 3).join(' OR ')
+            : topic.name
+        const query = `search:${topTerms}`
+        const exists = this.db
+          .prepare(
+            'SELECT id FROM sources WHERE connector_type = ? AND url_or_query = ?'
+          )
+          .get('hackernews', query)
+
+        if (!exists) {
+          const added = this.upsertSource({
+            connectorType: 'hackernews',
+            name: `HN Search: ${topic.name}`,
+            urlOrQuery: query,
+            siteUrl: 'https://hn.algolia.com',
+            topicId: topic.id,
+            status: 'trial',
+            trustScore: 0.55,
+          })
+          created.push(added)
+        }
+      }
+    }
+
+    return created
+  }
+
+  public getProfile(): UserProfile {
+    const row = this.db
+      .prepare('SELECT * FROM profile WHERE id = 1')
+      .get() as Record<string, unknown>
+
+    const parsedPrefs = JSON.parse(String(row.ui_prefs_json ?? '{}')) as {
+      density?: 'comfortable' | 'compact'
+      theme?: 'light' | 'dark'
+      diversityMode?: 'off' | 'balanced' | 'high'
+      explorationMode?: 'off' | 'low' | 'balanced' | 'high'
+    }
+    const parsedEmb = JSON.parse(
+      String(row.embedding_config_json ?? '{}')
+    ) as Partial<EmbeddingConfig>
+
+    return {
+      onboardingCompleted: Boolean(row.onboarding_completed),
+      antiInterestsText: String(row.anti_interests_text ?? ''),
+      mutedTerms: JSON.parse(String(row.muted_terms_json ?? '[]')),
+      briefingSchedule: JSON.parse(String(row.briefing_schedule_json ?? '{}')),
+      llmConfig: JSON.parse(String(row.llm_config_json ?? '{}')),
+      embeddingConfig: {
+        provider: parsedEmb.provider ?? 'local',
+        model: parsedEmb.model ?? DEFAULT_LOCAL_EMBEDDING_MODEL,
+        apiKey: parsedEmb.apiKey ?? '',
+        baseUrl: parsedEmb.baseUrl ?? '',
+        textStrategy: parsedEmb.textStrategy === 'rich' ? 'rich' : 'concise',
+        savedModels: Array.isArray(parsedEmb.savedModels)
+          ? parsedEmb.savedModels.filter((m): m is string => typeof m === 'string' && m.trim().length > 0)
+          : [],
+        crossEncoderModel:
+          parsedEmb.crossEncoderModel || DEFAULT_CROSS_ENCODER_MODEL,
+        savedCrossEncoderModels: Array.isArray(parsedEmb.savedCrossEncoderModels)
+          ? parsedEmb.savedCrossEncoderModels.filter(
+              (m): m is string => typeof m === 'string' && m.trim().length > 0
+            )
+          : [],
+      },
+      uiPrefs: {
+        density: parsedPrefs.density ?? 'comfortable',
+        theme: parsedPrefs.theme ?? 'dark',
+        diversityMode: parsedPrefs.diversityMode ?? 'balanced',
+        explorationMode: parsedPrefs.explorationMode ?? 'low',
+      },
+      lastSyncAt: row.last_sync_at ? String(row.last_sync_at) : null,
+      syncInProgress: this.syncInProgress,
+    }
+  }
+
+  /**
+   * Records viewport impressions for unread, unvoted, unsaved clusters with a per-cluster
+   * cooldown so scrolling back and forth within a single session never double-counts.
+   */
+  public recordImpressions(
+    clusterIds: string[],
+    cooldownMinutes = 10
+  ): { incremented: number; fatigued: number } {
+    const unique = Array.from(
+      new Set(clusterIds.map((id) => id.trim()).filter(Boolean))
+    ).slice(0, 40)
+    if (unique.length === 0) return { incremented: 0, fatigued: 0 }
+
+    const nowMs = Date.now()
+    const nowIso = new Date(nowMs).toISOString()
+    const cutoffIso = new Date(
+      nowMs - Math.max(0, cooldownMinutes) * 60 * 1000
+    ).toISOString()
+
+    let incremented = 0
+    let fatigued = 0
+
+    const selectStmt = this.db.prepare(
+      `SELECT id, impressions_count, last_impressed_at, read_at, saved_at, feedback
+       FROM clusters WHERE id = ?`
+    )
+    const updateStmt = this.db.prepare(
+      `UPDATE clusters
+       SET impressions_count = ?, last_impressed_at = ?
+       WHERE id = ?`
+    )
+
+    this.transaction(() => {
+      for (const id of unique) {
+        const row = selectStmt.get(id) as
+          | {
+              id: string
+              impressions_count: number
+              last_impressed_at: string | null
+              read_at: string | null
+              saved_at: string | null
+              feedback: number
+            }
+          | undefined
+        if (!row) continue
+        // Never fatigue read, bookmarked, or explicitly voted stories
+        if (row.read_at || row.saved_at || Number(row.feedback ?? 0) !== 0) {
+          continue
+        }
+        if (row.last_impressed_at && row.last_impressed_at > cutoffIso) {
+          continue
+        }
+        const nextCount = Number(row.impressions_count ?? 0) + 1
+        updateStmt.run(nextCount, nowIso, id)
+        incremented += 1
+        if (nextCount >= 2) fatigued += 1
+      }
+    })
+
+    return { incremented, fatigued }
+  }
+
+  /**
+   * Returns explicit interaction counts (upvotes + saves + downvotes) per sourceId
+   * for UCB1 exploration-exploitation uncertainty calculations.
+   */
+  public getSourceInteractionCounts(): Map<string, number> {
+    const rows = this.db
+      .prepare('SELECT id, stats_json FROM sources')
+      .all() as Array<{ id: string; stats_json: string | null }>
+
+    const counts = new Map<string, number>()
+    for (const r of rows) {
+      try {
+        const stats = JSON.parse(r.stats_json ?? '{}') as Partial<SourceStats>
+        const n =
+          Number(stats.upvotes ?? 0) +
+          Number(stats.saves ?? 0) +
+          Number(stats.downvotes ?? 0)
+        counts.set(r.id, Math.max(0, n))
+      } catch {
+        counts.set(r.id, 0)
+      }
+    }
+    return counts
+  }
+
+  /**
+   * Returns explicit positive feedback entries (upvoted or saved) with topic ID
+   * and interaction timestamp for recency-weighted multi-interest taste clustering.
+   */
+  public getPositiveFeedbackEntries(limit = 200): Array<{
+    id: string
+    primaryTopicId: string | null
+    interactionAt: string | null
+  }> {
+    const rows = this.db
+      .prepare(
+        `SELECT
+           id,
+           primary_topic_id,
+           COALESCE(feedback_at, saved_at, read_at, published_at) AS interaction_at
+         FROM clusters
+         WHERE feedback = 1 OR saved_at IS NOT NULL
+         ORDER BY interaction_at DESC
+         LIMIT ?`
+      )
+      .all(limit) as Array<{
+      id: string
+      primary_topic_id: string | null
+      interaction_at: string | null
+    }>
+    return rows.map((r) => ({
+      id: r.id,
+      primaryTopicId: r.primary_topic_id ?? null,
+      interactionAt: r.interaction_at ?? null,
+    }))
+  }
+
+  public updateProfile(patch: Partial<Omit<UserProfile, 'syncInProgress'>>): UserProfile {
+    const current = this.getProfile()
+    const next = {
+      onboardingCompleted:
+        patch.onboardingCompleted ?? current.onboardingCompleted,
+      antiInterestsText: patch.antiInterestsText ?? current.antiInterestsText,
+      mutedTerms: patch.mutedTerms ?? current.mutedTerms,
+      briefingSchedule: {
+        ...current.briefingSchedule,
+        ...(patch.briefingSchedule ?? {}),
+      },
+      llmConfig: {
+        ...current.llmConfig,
+        ...(patch.llmConfig ?? {}),
+      },
+      embeddingConfig: {
+        ...current.embeddingConfig,
+        ...(patch.embeddingConfig ?? {}),
+      },
+      uiPrefs: {
+        ...current.uiPrefs,
+        ...(patch.uiPrefs ?? {}),
+      },
+      lastSyncAt:
+        patch.lastSyncAt !== undefined ? patch.lastSyncAt : current.lastSyncAt,
+    }
+
+    this.db
+      .prepare(
+        `UPDATE profile SET
+          onboarding_completed = ?,
+          anti_interests_text = ?,
+          muted_terms_json = ?,
+          briefing_schedule_json = ?,
+          llm_config_json = ?,
+          embedding_config_json = ?,
+          ui_prefs_json = ?,
+          last_sync_at = ?
+        WHERE id = 1`
+      )
+      .run(
+        next.onboardingCompleted ? 1 : 0,
+        next.antiInterestsText,
+        JSON.stringify(next.mutedTerms),
+        JSON.stringify(next.briefingSchedule),
+        JSON.stringify(next.llmConfig),
+        JSON.stringify(next.embeddingConfig),
+        JSON.stringify(next.uiPrefs),
+        next.lastSyncAt
+      )
+
+    return this.getProfile()
+  }
+
+  public listTopics(): Topic[] {
+    const rows = this.db
+      .prepare('SELECT * FROM topics ORDER BY weight DESC, created_at ASC')
+      .all() as Record<string, unknown>[]
+
+    return rows.map((r) => ({
+      id: String(r.id),
+      name: String(r.name),
+      description: String(r.description),
+      keywords: JSON.parse(String(r.keywords_json ?? '[]')),
+      weight: Number(r.weight),
+      adaptiveThreshold: Number(r.adaptive_threshold ?? 0.34),
+      color: r.color ? String(r.color) : null,
+      enabled: Boolean(r.enabled),
+      createdAt: String(r.created_at),
+    }))
+  }
+
+  public upsertTopic(input: {
+    id?: string
+    name: string
+    description: string
+    keywords?: string[]
+    weight?: number
+    color?: string | null
+    enabled?: boolean
+  }): Topic {
+    const id = input.id ?? crypto.randomUUID()
+    const existing = this.db
+      .prepare('SELECT * FROM topics WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined
+
+    const keywords =
+      input.keywords && input.keywords.length > 0
+        ? input.keywords
+        : extractKeywordsFromText(`${input.name} ${input.description}`)
+
+    const nextColor =
+      input.color !== undefined
+        ? input.color
+        : existing?.color
+        ? String(existing.color)
+        : null
+
+    if (existing) {
+      this.db
+        .prepare(
+          `UPDATE topics SET
+            name = ?, description = ?, keywords_json = ?, weight = ?, color = ?, enabled = ?
+           WHERE id = ?`
+        )
+        .run(
+          input.name,
+          input.description,
+          JSON.stringify(keywords),
+          input.weight ?? Number(existing.weight),
+          nextColor,
+          (input.enabled ?? Boolean(existing.enabled)) ? 1 : 0,
+          id
+        )
+    } else {
+      this.db
+        .prepare(
+          `INSERT INTO topics (id, name, description, keywords_json, weight, color, enabled, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          id,
+          input.name,
+          input.description,
+          JSON.stringify(keywords),
+          input.weight ?? 1.0,
+          nextColor,
+          (input.enabled ?? true) ? 1 : 0,
+          new Date().toISOString()
+        )
+    }
+
+    const updated = this.listTopics().find((t) => t.id === id)!
+    if (updated.enabled) {
+      this.provisionCatalogForTopics([updated])
+    }
+    return updated
+  }
+
+  public updateTopicColor(id: string, color: string | null): Topic | null {
+    this.db
+      .prepare('UPDATE topics SET color = ? WHERE id = ?')
+      .run(color, id)
+    return this.listTopics().find((t) => t.id === id) ?? null
+  }
+
+  public deleteTopic(id: string): void {
+    this.db.prepare('DELETE FROM topics WHERE id = ?').run(id)
+  }
+
+  public listSources(): Source[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM sources
+         ORDER BY
+           CASE status
+             WHEN 'pinned' THEN 1
+             WHEN 'active' THEN 2
+             WHEN 'trial' THEN 3
+             WHEN 'decayed' THEN 4
+             WHEN 'muted' THEN 5
+             ELSE 6
+           END,
+           trust_score DESC,
+           name ASC`
+      )
+      .all() as Record<string, unknown>[]
+
+    return rows.map((r) => this.mapSourceRow(r))
+  }
+
+  public getSourceById(id: string): Source | null {
+    const row = this.db
+      .prepare('SELECT * FROM sources WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined
+    return row ? this.mapSourceRow(row) : null
+  }
+
+  public getFetchableSources(): Source[] {
+    return this.listSources().filter(
+      (s) => s.status === 'pinned' || s.status === 'active' || s.status === 'trial'
+    )
+  }
+
+  public upsertSource(input: {
+    id?: string
+    connectorType: ConnectorType
+    name: string
+    urlOrQuery: string
+    siteUrl: string
+    topicId?: string | null
+    status?: SourceStatus
+    trustScore?: number
+    discoveryReason?: string | null
+    staged?: boolean
+  }): Source {
+    const existing = this.db
+      .prepare(
+        'SELECT * FROM sources WHERE connector_type = ? AND url_or_query = ?'
+      )
+      .get(input.connectorType, input.urlOrQuery) as
+      | Record<string, unknown>
+      | undefined
+
+    if (existing) {
+      const id = String(existing.id)
+      this.db
+        .prepare(
+          `UPDATE sources SET
+            name = ?, site_url = ?, topic_id = COALESCE(?, topic_id),
+            status = COALESCE(?, status), trust_score = COALESCE(?, trust_score),
+            discovery_reason = COALESCE(?, discovery_reason)
+           WHERE id = ?`
+        )
+        .run(
+          input.name,
+          input.siteUrl,
+          input.topicId ?? null,
+          input.status ?? null,
+          input.trustScore ?? null,
+          input.discoveryReason ?? null,
+          id
+        )
+      return this.getSourceById(id)!
+    }
+
+    const id = input.id ?? crypto.randomUUID()
+    const status = input.status ?? 'pinned'
+    const trustScore =
+      input.trustScore ??
+      (status === 'pinned' ? 0.9 : status === 'active' ? 0.72 : 0.55)
+    const initialStats: SourceStats = {
+      itemsFetched: 0,
+      upvotes: 0,
+      downvotes: 0,
+      saves: 0,
+      opens: 0,
+      emptySyncs: 0,
+    }
+
+    this.db
+      .prepare(
+        `INSERT INTO sources (
+          id, connector_type, name, url_or_query, site_url, topic_id,
+          status, trust_score, discovery_reason, staged, stats_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.connectorType,
+        input.name,
+        input.urlOrQuery,
+        input.siteUrl,
+        input.topicId ?? null,
+        status,
+        trustScore,
+        input.discoveryReason ?? null,
+        input.staged ? 1 : 0,
+        JSON.stringify(initialStats),
+        new Date().toISOString()
+      )
+
+    return this.getSourceById(id)!
+  }
+
+  public updateSourceStatus(id: string, status: SourceStatus): Source | null {
+    const current = this.getSourceById(id)
+    if (!current) return null
+
+    let nextTrust = current.trustScore
+    if (status === 'pinned' && nextTrust < 0.85) nextTrust = 0.9
+    if (status === 'active' && nextTrust < 0.6) nextTrust = 0.68
+    if (status === 'trial' && nextTrust < 0.45) nextTrust = 0.55
+    if (status === 'muted') nextTrust = 0.1
+
+    this.db
+      .prepare('UPDATE sources SET status = ?, trust_score = ?, error_streak = 0 WHERE id = ?')
+      .run(status, nextTrust, id)
+
+    return this.getSourceById(id)
+  }
+
+  public deleteSource(id: string): void {
+    this.db.prepare('DELETE FROM sources WHERE id = ?').run(id)
+  }
+
+  public recordSourceSyncResult(
+    id: string,
+    result: {
+      ok: boolean
+      newItemsCount: number
+      etag?: string | null
+      lastModified?: string | null
+      latencyMs?: number
+      error?: string
+    }
+  ): void {
+    const source = this.getSourceById(id)
+    if (!source) return
+
+    const stats: SourceStats = { ...source.stats }
+    stats.lastLatencyMs = result.latencyMs
+
+    let errorStreak = source.errorStreak
+    let status = source.status
+    let trust = source.trustScore
+
+    if (result.ok) {
+      errorStreak = 0
+      stats.lastError = undefined
+      stats.itemsFetched += result.newItemsCount
+      if (result.newItemsCount === 0) {
+        stats.emptySyncs += 1
+      } else {
+        stats.emptySyncs = 0
+      }
+      // Gentle auto-decay on trial sources that repeatedly produce zero engagement
+      if (
+        status === 'trial' &&
+        stats.itemsFetched >= 25 &&
+        stats.upvotes === 0 &&
+        stats.saves === 0 &&
+        stats.opens === 0
+      ) {
+        trust = Math.max(0.15, trust - 0.04)
+        if (trust < 0.25) {
+          status = 'decayed'
+        }
+      }
+    } else {
+      errorStreak += 1
+      stats.lastError = result.error ?? 'Fetch failed'
+      if (status === 'trial' && errorStreak >= 4) {
+        status = 'decayed'
+        trust = Math.min(trust, 0.2)
+      }
+    }
+
+    this.db
+      .prepare(
+        `UPDATE sources SET
+          etag = COALESCE(?, etag),
+          last_modified = COALESCE(?, last_modified),
+          last_fetched_at = ?,
+          error_streak = ?,
+          status = ?,
+          trust_score = ?,
+          stats_json = ?
+         WHERE id = ?`
+      )
+      .run(
+        result.etag ?? null,
+        result.lastModified ?? null,
+        new Date().toISOString(),
+        errorStreak,
+        status,
+        Number(trust.toFixed(4)),
+        JSON.stringify(stats),
+        id
+      )
+  }
+
+  public queryClusters(opts: {
+    topicId?: string
+    connectorType?: ConnectorType
+    sourceId?: string
+    savedOnly?: boolean
+    unreadOnly?: boolean
+    hideDownvoted?: boolean
+    includeGated?: boolean
+    includeStaged?: boolean
+    searchQuery?: string
+    minScore?: number
+    limit?: number
+    offset?: number
+    clusterIds?: string[]
+  }): StoryCluster[] {
+    const where: string[] = ['1 = 1']
+    const params: (string | number)[] = []
+
+    if (opts.clusterIds) {
+      if (opts.clusterIds.length === 0) return []
+      const placeholders = opts.clusterIds.map(() => '?').join(', ')
+      where.push(`c.id IN (${placeholders})`)
+      params.push(...opts.clusterIds)
+    }
+
+    if (!opts.includeStaged && !opts.savedOnly && !opts.clusterIds) {
+      where.push('c.staged = 0')
+    }
+
+    if (
+      !opts.includeGated &&
+      !opts.savedOnly &&
+      !opts.clusterIds &&
+      !(opts.searchQuery && opts.searchQuery.trim().length > 0)
+    ) {
+      where.push('c.is_gated = 0')
+    }
+
+    if (opts.hideDownvoted !== false && !opts.savedOnly) {
+      where.push('c.feedback >= 0')
+    }
+
+    if (opts.topicId) {
+      where.push('c.primary_topic_id = ?')
+      params.push(opts.topicId)
+    }
+
+    if (opts.savedOnly) {
+      where.push('c.saved_at IS NOT NULL')
+    }
+
+    if (opts.unreadOnly) {
+      where.push('c.read_at IS NULL')
+    }
+
+    if (opts.minScore !== undefined) {
+      where.push('c.final_score >= ?')
+      params.push(opts.minScore)
+    }
+
+    if (opts.connectorType) {
+      where.push(
+        `EXISTS (
+          SELECT 1 FROM items i
+          JOIN sources s ON s.id = i.source_id
+          WHERE i.cluster_id = c.id AND s.connector_type = ?
+        )`
+      )
+      params.push(opts.connectorType)
+    }
+
+    if (opts.sourceId) {
+      where.push(
+        `EXISTS (
+          SELECT 1 FROM items i
+          WHERE i.cluster_id = c.id AND i.source_id = ?
+        )`
+      )
+      params.push(opts.sourceId)
+    }
+
+    // Exclude clusters whose ONLY sources are muted
+    where.push(
+      `EXISTS (
+        SELECT 1 FROM items i
+        JOIN sources s ON s.id = i.source_id
+        WHERE i.cluster_id = c.id AND s.status != 'muted'
+      )`
+    )
+
+    let joinFts = ''
+    let orderClause = 'c.final_score DESC, c.published_at DESC'
+
+    if (opts.searchQuery && opts.searchQuery.trim().length > 0) {
+      const ftsQuery = buildSafeFtsMatchQuery(opts.searchQuery)
+      if (ftsQuery) {
+        joinFts = 'JOIN clusters_fts fts ON fts.cluster_id = c.id'
+        where.push('clusters_fts MATCH ?')
+        params.push(ftsQuery)
+        orderClause = 'bm25(clusters_fts) ASC, c.final_score DESC'
+      }
+    }
+
+    const limit = opts.limit ?? 60
+    const offset = opts.offset ?? 0
+
+    const sql = `
+      SELECT c.*, t.name AS primary_topic_name
+      FROM clusters c
+      LEFT JOIN topics t ON t.id = c.primary_topic_id
+      ${joinFts}
+      WHERE ${where.join(' AND ')}
+      ORDER BY ${orderClause}
+      LIMIT ? OFFSET ?
+    `
+
+    const rows = this.db
+      .prepare(sql)
+      .all(...params, limit, offset) as Record<string, unknown>[]
+
+    if (rows.length === 0) return []
+
+    const clusterIds = rows.map((r) => String(r.id))
+    const badgesByCluster = this.loadClusterBadges(clusterIds)
+
+    const mapped = rows.map((r) =>
+      this.mapClusterRow(r, badgesByCluster.get(String(r.id)) ?? [])
+    )
+
+    if (opts.clusterIds) {
+      const orderMap = new Map(opts.clusterIds.map((id, idx) => [id, idx]))
+      mapped.sort((a, b) => (orderMap.get(a.id) ?? 0) - (orderMap.get(b.id) ?? 0))
+    }
+
+    return mapped
+  }
+
+  public getClusterById(id: string): StoryCluster | null {
+    const row = this.db
+      .prepare(
+        `SELECT c.*, t.name AS primary_topic_name
+         FROM clusters c
+         LEFT JOIN topics t ON t.id = c.primary_topic_id
+         WHERE c.id = ?`
+      )
+      .get(id) as Record<string, unknown> | undefined
+
+    if (!row) return null
+    const badges = this.loadClusterBadges([id]).get(id) ?? []
+    return this.mapClusterRow(row, badges)
+  }
+
+  private loadClusterBadges(clusterIds: string[]): Map<string, ClusterSourceBadge[]> {
+    const map = new Map<string, ClusterSourceBadge[]>()
+    if (clusterIds.length === 0) return map
+
+    const placeholders = clusterIds.map(() => '?').join(', ')
+    const rows = this.db
+      .prepare(
+        `SELECT
+          i.id AS item_id,
+          i.cluster_id,
+          i.source_id,
+          i.url,
+          i.comments_url,
+          i.score_points,
+          i.comment_count,
+          s.name AS source_name,
+          s.connector_type,
+          s.status AS source_status
+         FROM items i
+         JOIN sources s ON s.id = i.source_id
+         WHERE i.cluster_id IN (${placeholders}) AND s.status != 'muted'
+         ORDER BY i.score_points DESC, i.published_at ASC`
+      )
+      .all(...clusterIds) as Record<string, unknown>[]
+
+    for (const r of rows) {
+      const cid = String(r.cluster_id)
+      const list = map.get(cid) ?? []
+      list.push({
+        itemId: String(r.item_id),
+        sourceId: String(r.source_id),
+        sourceName: String(r.source_name),
+        connectorType: String(r.connector_type) as ConnectorType,
+        sourceStatus: String(r.source_status) as SourceStatus,
+        url: String(r.url),
+        commentsUrl: r.comments_url ? String(r.comments_url) : null,
+        scorePoints: Number(r.score_points ?? 0),
+        commentCount: Number(r.comment_count ?? 0),
+      })
+      map.set(cid, list)
+    }
+
+    return map
+  }
+
+  public recordClusterInteraction(
+    clusterId: string,
+    action: {
+      markRead?: boolean
+      toggleSaved?: boolean
+      saved?: boolean
+      feedback?: FeedbackValue
+    }
+  ): StoryCluster | null {
+    const current = this.getClusterById(clusterId)
+    if (!current) return null
+
+    const now = new Date().toISOString()
+    let readAt = current.readAt
+    if (action.markRead && !readAt) {
+      readAt = now
+    }
+
+    let savedAt = current.savedAt
+    if (action.toggleSaved) {
+      savedAt = savedAt ? null : now
+    } else if (action.saved !== undefined) {
+      savedAt = action.saved ? savedAt ?? now : null
+    }
+
+    const prevFeedback = current.feedback
+    const nextFeedback =
+      action.feedback !== undefined ? action.feedback : current.feedback
+    const feedbackChanged = nextFeedback !== prevFeedback
+
+    this.transaction(() => {
+      if (feedbackChanged) {
+        this.db
+          .prepare(
+            `UPDATE clusters
+             SET read_at = ?, saved_at = ?, feedback = ?, feedback_at = ?
+             WHERE id = ?`
+          )
+          .run(
+            readAt,
+            savedAt,
+            nextFeedback,
+            nextFeedback === 0 ? null : now,
+            clusterId
+          )
+      } else {
+        this.db
+          .prepare(
+            `UPDATE clusters
+             SET read_at = ?, saved_at = ?, feedback = ?
+             WHERE id = ?`
+          )
+          .run(readAt, savedAt, nextFeedback, clusterId)
+      }
+
+      // Propagate signals to contributing sources (Trial & Auto-Decay loop!)
+      for (const badge of current.sources) {
+        const source = this.getSourceById(badge.sourceId)
+        if (!source) continue
+
+        const stats: SourceStats = { ...source.stats }
+        let trustDelta = 0
+
+        if (action.markRead && !current.readAt) {
+          stats.opens += 1
+          trustDelta += 0.015
+        }
+
+        if (savedAt && !current.savedAt) {
+          stats.saves += 1
+          trustDelta += 0.06
+        }
+
+        if (nextFeedback !== prevFeedback) {
+          if (nextFeedback === 1) {
+            stats.upvotes += 1
+            trustDelta += 0.08
+          } else if (nextFeedback === -1) {
+            stats.downvotes += 1
+            trustDelta -= 0.12
+          }
+        }
+
+        if (trustDelta !== 0 || action.markRead || action.toggleSaved) {
+          const nextTrust = Math.max(
+            0.05,
+            Math.min(1.0, source.trustScore + trustDelta)
+          )
+          let nextStatus = source.status
+
+          // Promote high-performing trial sources to active
+          if (
+            source.status === 'trial' &&
+            nextTrust >= 0.72 &&
+            stats.upvotes + stats.saves >= 2
+          ) {
+            nextStatus = 'active'
+          }
+          // Auto-decay disliked trial sources
+          if (source.status === 'trial' && nextTrust < 0.25) {
+            nextStatus = 'decayed'
+          }
+
+          this.db
+            .prepare(
+              `UPDATE sources
+               SET trust_score = ?, status = ?, stats_json = ?
+               WHERE id = ?`
+            )
+            .run(
+              Number(nextTrust.toFixed(4)),
+              nextStatus,
+              JSON.stringify(stats),
+              source.id
+            )
+        }
+      }
+
+      // Boost or penalize topic weight AND adapt per-topic relevance gate based on user history
+      if (current.primaryTopicId) {
+        const topicRow = this.db
+          .prepare('SELECT adaptive_threshold FROM topics WHERE id = ?')
+          .get(current.primaryTopicId) as
+          | { adaptive_threshold: number }
+          | undefined
+
+        if (topicRow) {
+          let nextGate = Number(topicRow.adaptive_threshold ?? 0.34)
+          let topicWeightDelta = 0
+
+          if (nextFeedback !== prevFeedback) {
+            if (nextFeedback === 1) {
+              topicWeightDelta = 0.04
+              // If user liked a borderline story, gently relax gate toward its semantic score
+              if (current.semanticScore > 0 && current.semanticScore < nextGate + 0.05) {
+                nextGate = nextGate - 0.015
+              } else {
+                nextGate = nextGate - 0.005
+              }
+            } else if (nextFeedback === -1) {
+              topicWeightDelta = -0.03
+              // User rejected this story -> tighten relevance gate so borderline noise gets filtered
+              nextGate = nextGate + 0.018
+            }
+          } else if (savedAt && !current.savedAt) {
+            if (current.semanticScore > 0 && current.semanticScore < nextGate + 0.04) {
+              nextGate = nextGate - 0.01
+            }
+          }
+
+          nextGate = Number(Math.max(0.24, Math.min(0.52, nextGate)).toFixed(4))
+
+          this.db
+            .prepare(
+              `UPDATE topics
+               SET weight = MAX(0.3, MIN(2.5, weight + ?)),
+                   adaptive_threshold = ?
+               WHERE id = ?`
+            )
+            .run(topicWeightDelta, nextGate, current.primaryTopicId)
+        }
+      }
+    })
+
+    return this.getClusterById(clusterId)
+  }
+
+  public getCachedArticle(clusterId: string): CleanArticleResponse | null {
+    const row = this.db
+      .prepare('SELECT * FROM articles_cache WHERE cluster_id = ?')
+      .get(clusterId) as Record<string, unknown> | undefined
+    if (!row) return null
+
+    const wordCount = Number(row.word_count ?? 0)
+    return {
+      clusterId: String(row.cluster_id),
+      url: String(row.url),
+      title: String(row.title),
+      byline: row.byline ? String(row.byline) : null,
+      siteName: row.site_name ? String(row.site_name) : null,
+      cleanHtml: String(row.clean_html),
+      excerpt: row.excerpt ? String(row.excerpt) : null,
+      wordCount,
+      readingTimeMinutes: Math.max(1, Math.round(wordCount / 220)),
+      extractedAt: String(row.extracted_at),
+      extractionFallback: Boolean(row.extraction_fallback),
+      discussions: JSON.parse(String(row.discussions_json ?? '[]')),
+    }
+  }
+
+  public saveCachedArticle(article: CleanArticleResponse): void {
+    this.db
+      .prepare(
+        `INSERT INTO articles_cache (
+          cluster_id, url, title, byline, site_name, clean_html,
+          excerpt, word_count, extraction_fallback, discussions_json, extracted_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(cluster_id) DO UPDATE SET
+          clean_html = excluded.clean_html,
+          byline = excluded.byline,
+          site_name = excluded.site_name,
+          excerpt = excluded.excerpt,
+          word_count = excluded.word_count,
+          extraction_fallback = excluded.extraction_fallback,
+          discussions_json = excluded.discussions_json,
+          extracted_at = excluded.extracted_at`
+      )
+      .run(
+        article.clusterId,
+        article.url,
+        article.title,
+        article.byline,
+        article.siteName,
+        article.cleanHtml,
+        article.excerpt,
+        article.wordCount,
+        article.extractionFallback ? 1 : 0,
+        JSON.stringify(article.discussions),
+        article.extractedAt
+      )
+  }
+
+  public saveBriefing(input: {
+    title: string
+    usedLlm: boolean
+    overviewMarkdown: string
+    clusterIds: string[]
+  }): BriefingEdition {
+    const id = crypto.randomUUID()
+    const generatedAt = new Date().toISOString()
+
+    this.db
+      .prepare(
+        `INSERT INTO briefings (id, title, generated_at, used_llm, overview_markdown, cluster_ids_json)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        id,
+        input.title,
+        generatedAt,
+        input.usedLlm ? 1 : 0,
+        input.overviewMarkdown,
+        JSON.stringify(input.clusterIds)
+      )
+
+    return {
+      id,
+      title: input.title,
+      generatedAt,
+      usedLlm: input.usedLlm,
+      overviewMarkdown: input.overviewMarkdown,
+      clusters: this.queryClusters({
+        clusterIds: input.clusterIds,
+        hideDownvoted: true,
+      }),
+    }
+  }
+
+  public getLatestBriefing(): BriefingEdition | null {
+    const row = this.db
+      .prepare('SELECT * FROM briefings ORDER BY generated_at DESC LIMIT 1')
+      .get() as Record<string, unknown> | undefined
+
+    if (!row) return null
+    const clusterIds: string[] = JSON.parse(String(row.cluster_ids_json ?? '[]'))
+
+    return {
+      id: String(row.id),
+      title: String(row.title),
+      generatedAt: String(row.generated_at),
+      usedLlm: Boolean(row.used_llm),
+      overviewMarkdown: String(row.overview_markdown ?? ''),
+      clusters: this.queryClusters({
+        clusterIds,
+        hideDownvoted: true,
+      }),
+    }
+  }
+
+  public getEmbeddingsMap(
+    entityType: 'topic' | 'cluster' | 'anti_interest' | 'catalog',
+    modelId: string
+  ): Map<string, { contentHash: string; vector: Float32Array }> {
+    const rows = this.db
+      .prepare(
+        `SELECT entity_id, content_hash, vector_blob
+         FROM embeddings
+         WHERE entity_type = ? AND model_id = ?`
+      )
+      .all(entityType, modelId) as Array<{
+      entity_id: string
+      content_hash: string
+      vector_blob: Uint8Array
+    }>
+
+    const map = new Map<string, { contentHash: string; vector: Float32Array }>()
+    for (const r of rows) {
+      map.set(r.entity_id, {
+        contentHash: r.content_hash,
+        vector: deserializeVector(r.vector_blob),
+      })
+    }
+    return map
+  }
+
+  public saveEmbeddingsBatch(
+    entries: Array<{
+      entityType: 'topic' | 'cluster' | 'anti_interest' | 'catalog'
+      entityId: string
+      modelId: string
+      contentHash: string
+      vector: Float32Array
+    }>
+  ): void {
+    if (entries.length === 0) return
+    const now = new Date().toISOString()
+    this.transaction(() => {
+      const stmt = this.db.prepare(
+        `INSERT INTO embeddings (
+          entity_type, entity_id, model_id, content_hash, vector_blob, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(entity_type, entity_id, model_id) DO UPDATE SET
+          content_hash = excluded.content_hash,
+          vector_blob = excluded.vector_blob,
+          updated_at = excluded.updated_at`
+      )
+      for (const e of entries) {
+        stmt.run(
+          e.entityType,
+          e.entityId,
+          e.modelId,
+          e.contentHash,
+          serializeVector(e.vector),
+          now
+        )
+      }
+    })
+  }
+
+  public getEmbeddingsForClusterIds(
+    clusterIds: string[],
+    modelId: string
+  ): Map<string, Float32Array> {
+    const map = new Map<string, Float32Array>()
+    if (clusterIds.length === 0) return map
+    const placeholders = clusterIds.map(() => '?').join(', ')
+    const rows = this.db
+      .prepare(
+        `SELECT entity_id, vector_blob
+         FROM embeddings
+         WHERE entity_type = 'cluster' AND model_id = ? AND entity_id IN (${placeholders})`
+      )
+      .all(modelId, ...clusterIds) as Array<{
+      entity_id: string
+      vector_blob: Uint8Array
+    }>
+    for (const r of rows) {
+      map.set(String(r.entity_id), deserializeVector(r.vector_blob))
+    }
+    return map
+  }
+
+  public getCrossEncoderScoresMap(
+    modelId: string
+  ): Map<string, { contentHash: string; prob: number }> {
+    const rows = this.db
+      .prepare(
+        `SELECT topic_id, cluster_id, content_hash, prob
+         FROM cross_encoder_scores
+         WHERE model_id = ?`
+      )
+      .all(modelId) as Array<{
+      topic_id: string
+      cluster_id: string
+      content_hash: string
+      prob: number
+    }>
+    const map = new Map<string, { contentHash: string; prob: number }>()
+    for (const r of rows) {
+      map.set(`${r.topic_id}|${r.cluster_id}`, {
+        contentHash: String(r.content_hash),
+        prob: Number(r.prob),
+      })
+    }
+    return map
+  }
+
+  public saveCrossEncoderScoresBatch(
+    entries: Array<{
+      topicId: string
+      clusterId: string
+      modelId: string
+      contentHash: string
+      prob: number
+    }>
+  ): void {
+    if (entries.length === 0) return
+    const now = new Date().toISOString()
+    this.transaction(() => {
+      const stmt = this.db.prepare(
+        `INSERT INTO cross_encoder_scores (
+          topic_id, cluster_id, model_id, content_hash, prob, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(topic_id, cluster_id, model_id) DO UPDATE SET
+          content_hash = excluded.content_hash,
+          prob = excluded.prob,
+          updated_at = excluded.updated_at`
+      )
+      for (const e of entries) {
+        stmt.run(e.topicId, e.clusterId, e.modelId, e.contentHash, e.prob, now)
+      }
+    })
+  }
+
+  public getCrossEncoderCount(modelId: string): number {
+    const row = this.db
+      .prepare('SELECT COUNT(*) AS c FROM cross_encoder_scores WHERE model_id = ?')
+      .get(modelId) as { c: number }
+    return Number(row?.c ?? 0)
+  }
+
+  public getRankingModelRow(): {
+    weights: Record<string, number>
+    bias: number
+    positiveSamples: number
+    negativeSamples: number
+    updatedAt: string
+  } | null {
+    const row = this.db
+      .prepare('SELECT * FROM ranking_model WHERE id = 1')
+      .get() as Record<string, unknown> | undefined
+    if (!row) return null
+    try {
+      return {
+        weights: JSON.parse(String(row.weights_json ?? '{}')),
+        bias: Number(row.bias ?? 0),
+        positiveSamples: Number(row.positive_samples ?? 0),
+        negativeSamples: Number(row.negative_samples ?? 0),
+        updatedAt: String(row.updated_at),
+      }
+    } catch {
+      return null
+    }
+  }
+
+  public saveRankingModelRow(input: {
+    weights: Record<string, number>
+    bias: number
+    positiveSamples: number
+    negativeSamples: number
+  }): void {
+    const now = new Date().toISOString()
+    this.db
+      .prepare(
+        `INSERT INTO ranking_model (id, weights_json, bias, positive_samples, negative_samples, updated_at)
+         VALUES (1, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET
+           weights_json = excluded.weights_json,
+           bias = excluded.bias,
+           positive_samples = excluded.positive_samples,
+           negative_samples = excluded.negative_samples,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        JSON.stringify(input.weights),
+        input.bias,
+        input.positiveSamples,
+        input.negativeSamples,
+        now
+      )
+  }
+
+  public resetRankingModel(): void {
+    this.db.prepare('DELETE FROM ranking_model WHERE id = 1').run()
+  }
+
+  public getStagedSummary(): StagedSummary {
+    const clustersRow = this.db
+      .prepare(
+        `SELECT COUNT(*) AS c FROM clusters
+         WHERE staged = 1 AND is_gated = 0 AND feedback >= 0`
+      )
+      .get() as { c: number }
+    const sourcesRow = this.db
+      .prepare("SELECT COUNT(*) AS c FROM sources WHERE staged = 1 AND status != 'muted'")
+      .get() as { c: number }
+
+    return {
+      stagedClustersCount: Number(clustersRow?.c ?? 0),
+      stagedSourcesCount: Number(sourcesRow?.c ?? 0),
+    }
+  }
+
+  public flushStagedContent(): StagedSummary {
+    const before = this.getStagedSummary()
+    this.transaction(() => {
+      this.db.prepare('UPDATE sources SET staged = 0 WHERE staged = 1').run()
+      this.db.prepare('UPDATE clusters SET staged = 0 WHERE staged = 1').run()
+    })
+    return before
+  }
+
+  public getRecentlyProbedDomains(ttlDays = 7): Set<string> {
+    const cutoff = new Date(
+      Date.now() - ttlDays * 24 * 3600 * 1000
+    ).toISOString()
+    const rows = this.db
+      .prepare('SELECT host FROM probed_domains WHERE probed_at >= ?')
+      .all(cutoff) as Array<{ host: string }>
+    return new Set(rows.map((r) => r.host.toLowerCase()))
+  }
+
+  public recordProbedDomain(host: string, outcome: string): void {
+    this.db
+      .prepare(
+        `INSERT INTO probed_domains (host, outcome, probed_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(host) DO UPDATE SET
+           outcome = excluded.outcome,
+           probed_at = excluded.probed_at`
+      )
+      .run(host.toLowerCase(), outcome, new Date().toISOString())
+  }
+
+  private mapSourceRow(r: Record<string, unknown>): Source {
+    return {
+      id: String(r.id),
+      connectorType: String(r.connector_type) as ConnectorType,
+      name: String(r.name),
+      urlOrQuery: String(r.url_or_query),
+      siteUrl: String(r.site_url),
+      topicId: r.topic_id ? String(r.topic_id) : null,
+      status: String(r.status) as SourceStatus,
+      trustScore: Number(r.trust_score),
+      discoveryReason: r.discovery_reason ? String(r.discovery_reason) : null,
+      staged: Boolean(r.staged),
+      etag: r.etag ? String(r.etag) : null,
+      lastModified: r.last_modified ? String(r.last_modified) : null,
+      lastFetchedAt: r.last_fetched_at ? String(r.last_fetched_at) : null,
+      errorStreak: Number(r.error_streak ?? 0),
+      stats: JSON.parse(String(r.stats_json ?? '{}')),
+      createdAt: String(r.created_at),
+    }
+  }
+
+  private mapClusterRow(
+    r: Record<string, unknown>,
+    sources: ClusterSourceBadge[]
+  ): StoryCluster {
+    return {
+      id: String(r.id),
+      canonicalUrl: String(r.canonical_url),
+      representativeTitle: String(r.representative_title),
+      author: r.author ? String(r.author) : null,
+      snippet: String(r.snippet ?? ''),
+      summaryTakeaway: r.summary_takeaway ? String(r.summary_takeaway) : null,
+      whyItMatters: r.why_it_matters ? String(r.why_it_matters) : null,
+      primaryTopicId: r.primary_topic_id ? String(r.primary_topic_id) : null,
+      primaryTopicName: r.primary_topic_name
+        ? String(r.primary_topic_name)
+        : null,
+      semanticScore: Number(r.semantic_score ?? 0),
+      isGated: Boolean(r.is_gated),
+      staged: Boolean(r.staged),
+      tier1Score: Number(r.tier1_score ?? 0),
+      finalScore: Number(r.final_score ?? 0),
+      sourceCount: Number(r.source_count ?? sources.length ?? 1),
+      discussionPoints: Number(r.discussion_points ?? 0),
+      commentCount: Number(r.comment_count ?? 0),
+      firstSeenAt: String(r.first_seen_at),
+      publishedAt: String(r.published_at),
+      readAt: r.read_at ? String(r.read_at) : null,
+      savedAt: r.saved_at ? String(r.saved_at) : null,
+      feedback: Number(r.feedback ?? 0) as FeedbackValue,
+      sources,
+    }
+  }
+}
+
+const STOP_WORDS = new Set([
+  'the',
+  'and',
+  'for',
+  'with',
+  'that',
+  'this',
+  'from',
+  'into',
+  'about',
+  'your',
+  'what',
+  'when',
+  'where',
+  'which',
+  'their',
+  'there',
+  'have',
+  'will',
+  'more',
+  'less',
+  'like',
+  'deep',
+  'dive',
+  'practical',
+  'notable',
+  'major',
+  'other',
+  'using',
+])
+
+export function extractKeywordsFromText(text: string): string[] {
+  const tokens = text
+    .toLowerCase()
+    .replace(/[^a-z0-9+#.\-\s]/g, ' ')
+    .split(/\s+/)
+    .map((t) => t.replace(/^[.\-]+|[.\-]+$/g, ''))
+    .filter((t) => t.length >= 3 && !STOP_WORDS.has(t))
+
+  return Array.from(new Set(tokens)).slice(0, 14)
+}
+
+export function buildSafeFtsMatchQuery(raw: string): string {
+  const tokens = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .split(/\s+/)
+    .filter((t) => t.length >= 2)
+    .slice(0, 10)
+
+  if (tokens.length === 0) return ''
+  return tokens.map((t) => `${t}*`).join(' OR ')
+}

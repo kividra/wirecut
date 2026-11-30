@@ -1,0 +1,113 @@
+export interface RawFetchedItem {
+  externalId: string
+  url: string
+  title: string
+  author?: string | null
+  snippet?: string
+  publishedAt: string
+  commentsUrl?: string | null
+  scorePoints?: number
+  commentCount?: number
+  rawMeta?: Record<string, unknown>
+}
+
+export interface FetchSourceResponse {
+  notModified?: boolean
+  etag?: string | null
+  lastModified?: string | null
+  items: RawFetchedItem[]
+}
+
+import { assertSafeOutboundUrl } from '../security.ts'
+
+export const CLEAN_USER_AGENT =
+  'Wirecut/1.0 (+https://github.com/kividra/wirecut; Local-First Feed Reader)'
+
+const MAX_REDIRECT_HOPS = 5
+
+export async function cleanHttpFetch(
+  url: string,
+  opts: {
+    etag?: string | null
+    lastModified?: string | null
+    accept?: string
+    timeoutMs?: number
+  } = {}
+): Promise<Response> {
+  const headers: Record<string, string> = {
+    'User-Agent': CLEAN_USER_AGENT,
+    Accept:
+      opts.accept ??
+      'application/feed+json, application/atom+xml, application/rss+xml, application/xml, text/xml, application/json, text/html;q=0.8, */*;q=0.5',
+  }
+
+  if (opts.etag) {
+    headers['If-None-Match'] = opts.etag
+  }
+  if (opts.lastModified) {
+    headers['If-Modified-Since'] = opts.lastModified
+  }
+
+  const timeoutMs = opts.timeoutMs ?? 12000
+  let currentUrl = (await assertSafeOutboundUrl(url)).toString()
+
+  for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
+    const res = await fetch(currentUrl, {
+      headers,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+
+    if (
+      res.status >= 300 &&
+      res.status < 400 &&
+      res.headers.get('location')
+    ) {
+      if (hop === MAX_REDIRECT_HOPS) {
+        throw new Error('Too many redirects while fetching outbound URL.')
+      }
+      const nextRaw = new URL(res.headers.get('location')!, currentUrl).toString()
+      currentUrl = (await assertSafeOutboundUrl(nextRaw)).toString()
+      // Cancel body stream to avoid leaking sockets on redirect
+      await res.body?.cancel().catch(() => {})
+      continue
+    }
+
+    return res
+  }
+
+  throw new Error('Too many redirects while fetching outbound URL.')
+}
+
+export function stripHtmlToSnippet(htmlOrText: unknown, maxLen = 320): string {
+  if (!htmlOrText) return ''
+  const raw = String(htmlOrText)
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) =>
+      String.fromCodePoint(parseInt(hex, 16))
+    )
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
+    .replace(/\s+/g, ' ')
+    .trim()
+
+  if (raw.length <= maxLen) return raw
+  return `${raw.slice(0, maxLen - 1).trimEnd()}…`
+}
+
+export function safeIsoDate(input: unknown): string {
+  if (!input) return new Date().toISOString()
+  const parsed = new Date(String(input))
+  if (Number.isNaN(parsed.getTime())) return new Date().toISOString()
+  // Guard against future timestamps > 24h ahead
+  const maxAllowed = Date.now() + 24 * 60 * 60 * 1000
+  if (parsed.getTime() > maxAllowed) return new Date().toISOString()
+  return parsed.toISOString()
+}

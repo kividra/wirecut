@@ -1,0 +1,1148 @@
+import { describe, expect, it } from 'vitest'
+import { parseFeedPayload } from '../server/connectors/rss.ts'
+import { AppDatabase } from '../server/db/database.ts'
+import { createServerApp } from '../server/index.ts'
+import {
+  canonicalizeUrl,
+  ingestSourceItems,
+  titleJaccardSimilarity,
+} from '../server/pipeline/clusterer.ts'
+import { diversifyClusters } from '../server/pipeline/diversifier.ts'
+import {
+  fitRegularizedLogisticModel,
+  PRIOR_WEIGHTS,
+  scoreWithModel,
+} from '../server/pipeline/learner.ts'
+import {
+  cosineSimilarity,
+  l2Normalize,
+  OPENROUTER_BASE_URL,
+  resolveEffectiveEmbeddingConfig,
+} from '../server/embeddings/provider.ts'
+import {
+  buildClusterEmbeddingText,
+  computeImpressionFatigue,
+  computeSourceUcbBonus,
+  getRankingModelState,
+  recomputeAllClusterScores,
+  resolveEmbeddingTextMode,
+  runCrossEncoderBackgroundPass,
+  scheduleRecomputeClusterScores,
+} from '../server/pipeline/ranker.ts'
+import {
+  buildMultiInterestTasteProfile,
+  clusterWeightedVectors,
+  computeRecencyWeight,
+  scoreMaxCentroidAffinity,
+} from '../server/pipeline/tasteModel.ts'
+import { sanitizeCleanHtml } from '../server/reader/extractor.ts'
+import { buildOpmlXml, parseOpmlFeeds } from '../server/routes/opml.ts'
+import {
+  assertSafeOutboundUrl,
+  assertSafeOutboundUrlSync,
+  createSessionToken,
+  getFeedToken,
+  isPrivateOrReservedIp,
+  verifySessionToken,
+} from '../server/security.ts'
+
+describe('SignalFeed Core Pipeline & API', () => {
+  it('canonicalizes tracking params, domains, and ArXiv PDF links', () => {
+    expect(
+      canonicalizeUrl(
+        'http://www.simonwillison.net/2026/Nov/sqlite-wal/?utm_source=hn&ref=123/'
+      )
+    ).toBe('https://simonwillison.net/2026/Nov/sqlite-wal')
+
+    expect(canonicalizeUrl('https://arxiv.org/pdf/2501.12345v2.pdf')).toBe(
+      'https://arxiv.org/abs/2501.12345'
+    )
+  })
+
+  it('parses RSS 2.0, Atom 1.0, and JSON Feed 1.1 cleanly', () => {
+    const atom = `<?xml version="1.0" encoding="utf-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <title>Systems Notes</title>
+        <link href="https://example.org/"/>
+        <entry>
+          <title>Zero-Copy SQLite Page Cache</title>
+          <link href="https://example.org/posts/sqlite-cache"/>
+          <id>tag:example.org,2026:1</id>
+          <updated>2026-11-26T12:00:00Z</updated>
+          <summary>Deep dive into mmap and WAL concurrency.</summary>
+        </entry>
+      </feed>`
+
+    const parsedAtom = parseFeedPayload(atom, 'https://example.org/atom.xml')
+    expect(parsedAtom.feedTitle).toBe('Systems Notes')
+    expect(parsedAtom.items).toHaveLength(1)
+    expect(parsedAtom.items[0].url).toBe('https://example.org/posts/sqlite-cache')
+
+    const jsonFeed = JSON.stringify({
+      version: 'https://jsonfeed.org/version/1.1',
+      title: 'JSON Tech Feed',
+      home_page_url: 'https://json.example.com',
+      items: [
+        {
+          id: 'item-1',
+          url: 'https://json.example.com/llm-inference',
+          title: 'Speculative Decoding in Production',
+          summary: 'Reducing tail latency by 2.4x.',
+        },
+      ],
+    })
+    const parsedJson = parseFeedPayload(jsonFeed, 'https://json.example.com/feed.json')
+    expect(parsedJson.items).toHaveLength(1)
+    expect(parsedJson.items[0].title).toBe('Speculative Decoding in Production')
+  })
+
+  it('merges cross-posted stories into one cluster, ranks with BM25 + anti-interests, and runs trial auto-decay', async () => {
+    const appDb = new AppDatabase(':memory:')
+    expect(appDb.getProfile().uiPrefs.theme).toBe('dark')
+    const sources = appDb.listSources()
+    const hnSource = sources.find((s) => s.connectorType === 'hackernews')!
+    const lobSource = sources.find((s) => s.connectorType === 'lobsters')!
+
+    const noisyTrialSource = appDb.upsertSource({
+      connectorType: 'rss',
+      name: 'Noisy Trial Blog',
+      urlOrQuery: 'https://noisy.example.com/rss',
+      siteUrl: 'https://noisy.example.com',
+      status: 'trial',
+      trustScore: 0.32,
+    })
+
+    const nowIso = new Date().toISOString()
+
+    // Same story posted on HN (with tracking param) and Lobsters
+    ingestSourceItems(appDb, hnSource, [
+      {
+        externalId: 'hn-1001',
+        url: 'https://blog.example.dev/sqlite-btree?utm_source=hackernews',
+        title: 'Inside SQLite B-Tree Locking and Distributed Replication',
+        snippet: 'Analyzing WAL frames and page-level concurrency in SQLite.',
+        publishedAt: nowIso,
+        commentsUrl: 'https://news.ycombinator.com/item?id=1001',
+        scorePoints: 280,
+        commentCount: 95,
+      },
+    ])
+
+    ingestSourceItems(appDb, lobSource, [
+      {
+        externalId: 'lob-abc',
+        url: 'https://blog.example.dev/sqlite-btree/',
+        title: 'Inside SQLite B-Tree Locking and Distributed Replication',
+        snippet: '',
+        publishedAt: nowIso,
+        commentsUrl: 'https://lobste.rs/s/abc',
+        scorePoints: 52,
+        commentCount: 18,
+      },
+    ])
+
+    // Noise item hitting muted terms / anti-interests
+    ingestSourceItems(appDb, noisyTrialSource, [
+      {
+        externalId: 'noise-1',
+        url: 'https://noisy.example.com/memecoin-airdrop',
+        title: 'Top 10 Memecoin Airdrop Price Prediction Listicle',
+        snippet: 'Crypto price speculation and sponsored post.',
+        publishedAt: nowIso,
+      },
+    ])
+
+    await recomputeAllClusterScores(appDb)
+    const ranked = appDb.queryClusters({ hideDownvoted: true, includeGated: true })
+
+    expect(ranked).toHaveLength(2)
+    // Cross-posted SQLite story must rank #1 with merged badges and summed points
+    expect(ranked[0].representativeTitle).toContain('SQLite B-Tree')
+    expect(ranked[0].sourceCount).toBe(2)
+    expect(ranked[0].discussionPoints).toBe(332)
+    expect(ranked[0].commentCount).toBe(113)
+    expect(ranked[0].isGated).toBe(false)
+    expect(ranked[1].isGated).toBe(true)
+    expect(ranked[0].finalScore).toBeGreaterThan(ranked[1].finalScore + 30)
+
+    // Downvoting the noisy item should auto-decay the low-trust trial source!
+    appDb.recordClusterInteraction(ranked[1].id, { feedback: -1 })
+    const updatedNoisySource = appDb.getSourceById(noisyTrialSource.id)!
+    expect(updatedNoisySource.status).toBe('decayed')
+
+    // Test Hono API & /feed.xml syndication
+    const { app } = createServerApp(appDb)
+    const briefingRes = await app.request('/api/briefing/generate', {
+      method: 'POST',
+    })
+    expect(briefingRes.status).toBe(200)
+    const briefingJson = (await briefingRes.json()) as {
+      briefing: { clusters: unknown[] }
+    }
+    expect(briefingJson.briefing.clusters.length).toBeGreaterThanOrEqual(1)
+
+    const rssRes = await app.request('http://localhost:3456/feed.xml')
+    expect(rssRes.status).toBe(200)
+    const rssText = await rssRes.text()
+    expect(rssText).toContain('<rss version="2.0">')
+    expect(rssText).toContain('Inside SQLite B-Tree Locking')
+  }, 30000)
+
+  it('enforces semantic gating, adapts per-topic threshold from history, and stages background items until flush', async () => {
+    const appDb = new AppDatabase(':memory:')
+    // Disable default topics and create only "Recursive Self Improvement"
+    for (const t of appDb.listTopics()) {
+      appDb.upsertTopic({ ...t, enabled: false })
+    }
+    const rsiTopic = appDb.upsertTopic({
+      name: 'Recursive Self Improvement',
+      description:
+        'Autonomous AI self-improvement, self-play, automated algorithm discovery, and recursive capability amplification.',
+      weight: 1.2,
+      enabled: true,
+    })
+
+    const hnSource = appDb
+      .listSources()
+      .find((s) => s.connectorType === 'hackernews')!
+    const nowIso = new Date().toISOString()
+
+    ingestSourceItems(appDb, hnSource, [
+      {
+        externalId: 'rsi-good',
+        url: 'https://research.example.org/alphaevolve',
+        title:
+          'AlphaEvolve: Coding agent for recursive self-improvement and algorithm discovery',
+        snippet:
+          'Autonomous evolutionary coding agents improving their own training kernels and algorithms.',
+        publishedAt: nowIso,
+        scorePoints: 180,
+      },
+      {
+        externalId: 'rsi-false-pos',
+        url: 'https://janlukas.example.blog/self-hosting',
+        title: 'Running self-hosted Docker containers on a Raspberry Pi at home',
+        snippet:
+          'Setting up homelab DNS, reverse proxies, and self-hosting backups.',
+        publishedAt: nowIso,
+        scorePoints: 300,
+      },
+    ])
+
+    // Ingest a staged story in the background
+    ingestSourceItems(
+      appDb,
+      hnSource,
+      [
+        {
+          externalId: 'rsi-staged',
+          url: 'https://research.example.org/self-play-theorem-proving',
+          title: 'Iterative self-play and recursive self-improvement in formal math',
+          snippet: 'Neural provers bootstrapping harder theorems autonomously.',
+          publishedAt: nowIso,
+        },
+      ],
+      { staged: true }
+    )
+
+    await recomputeAllClusterScores(appDb)
+
+    // Live query excludes both gated false-positive and staged background item
+    const live = appDb.queryClusters({})
+    expect(live.map((c) => c.representativeTitle)).toEqual([
+      'AlphaEvolve: Coding agent for recursive self-improvement and algorithm discovery',
+    ])
+    expect(appDb.getStagedSummary().stagedClustersCount).toBe(1)
+
+    // Downvoting a story tightens the topic's adaptive relevance threshold
+    const beforeGate = appDb
+      .listTopics()
+      .find((t) => t.id === rsiTopic.id)!.adaptiveThreshold
+    appDb.recordClusterInteraction(live[0].id, { feedback: -1 })
+    const afterDownvoteGate = appDb
+      .listTopics()
+      .find((t) => t.id === rsiTopic.id)!.adaptiveThreshold
+    expect(afterDownvoteGate).toBeGreaterThan(beforeGate)
+
+    // Flushing staged content reveals the staged item in live queries
+    appDb.flushStagedContent()
+    expect(appDb.getStagedSummary().stagedClustersCount).toBe(0)
+    const afterFlush = appDb.queryClusters({ hideDownvoted: true })
+    expect(afterFlush.some((c) => c.representativeTitle.includes('Iterative self-play'))).toBe(
+      true
+    )
+
+    // Probed domain cache prevents re-probing rejected/checked hosts
+    appDb.recordProbedDomain('noisy-blog.example.com', 'no_feed')
+    expect(appDb.getRecentlyProbedDomains(7).has('noisy-blog.example.com')).toBe(
+      true
+    )
+  }, 30000)
+
+  it('computes fuzzy title Jaccard similarity accurately', () => {
+    const sim = titleJaccardSimilarity(
+      'Show HN: Building a Fast Distributed SQLite Storage Engine in Rust',
+      'Building a Fast Distributed SQLite Storage Engine in Rust'
+    )
+    expect(sim).toBeGreaterThan(0.85)
+  })
+
+  it('trains the online regularized learner (#1 + #2) strictly on explicit feedback and respects cold-start priors', () => {
+    const cold = fitRegularizedLogisticModel([])
+    expect(cold.weights).toEqual(PRIOR_WEIGHTS)
+    expect(cold.positiveSamples).toBe(0)
+    expect(cold.negativeSamples).toBe(0)
+
+    const base = {
+      semanticRelevance: 0.5,
+      crossEncoderProb: 0.6,
+      positiveTaste: 0,
+      negativeTaste: 0,
+      antiInterest: 0,
+      sourceTrust: 0,
+      freshness: 0,
+      corroborationHeat: 0,
+    }
+
+    // User consistently upvotes fresh, high-trust stories and downvotes stale, low-trust stories
+    const samples = [
+      ...Array.from({ length: 8 }, () => ({
+        features: { ...base, freshness: 1.8, sourceTrust: 1.6 },
+        label: 1 as const,
+      })),
+      ...Array.from({ length: 8 }, () => ({
+        features: { ...base, freshness: -1.8, sourceTrust: -1.6 },
+        label: 0 as const,
+      })),
+    ]
+
+    const fitted = fitRegularizedLogisticModel(samples)
+    expect(fitted.positiveSamples).toBe(8)
+    expect(fitted.negativeSamples).toBe(8)
+    expect(fitted.weights.freshness).toBeGreaterThan(PRIOR_WEIGHTS.freshness)
+    expect(fitted.weights.sourceTrust).toBeGreaterThan(PRIOR_WEIGHTS.sourceTrust)
+  })
+
+  it('runs local ONNX Cross-Encoder (#4), caches pair scores, and strictly demotes subtle false positives', async () => {
+    const appDb = new AppDatabase(':memory:')
+    for (const t of appDb.listTopics()) {
+      appDb.upsertTopic({ ...t, enabled: false })
+    }
+    appDb.upsertTopic({
+      name: 'Recursive Self Improvement',
+      description:
+        'Autonomous AI research papers where agents iteratively improve their own code, training loops, or architectures.',
+      weight: 1.5,
+      enabled: true,
+    })
+
+    const hnSource = appDb
+      .listSources()
+      .find((s) => s.connectorType === 'hackernews')!
+    const nowIso = new Date().toISOString()
+
+    ingestSourceItems(appDb, hnSource, [
+      {
+        externalId: 'ce-paper',
+        url: 'https://arxiv.org/abs/2611.99901',
+        title:
+          'Recursive Self-Improvement in Coding Agents via Iterative Kernel Optimization',
+        snippet:
+          'We present an autonomous AI system that iteratively rewrites its own training harness and improves benchmark accuracy.',
+        publishedAt: nowIso,
+      },
+      {
+        externalId: 'ce-subtle-noise',
+        url: 'https://lifestyle.example.com/5am-habits',
+        title: 'My 5am morning routine for personal self-improvement and journaling',
+        snippet:
+          'Waking up early, cold showers, and gratitude habits changed my daily productivity.',
+        publishedAt: nowIso,
+      },
+    ])
+
+    await recomputeAllClusterScores(appDb)
+    const ceRes = await runCrossEncoderBackgroundPass(appDb, 20)
+    expect(ceRes.scoredPairs).toBeGreaterThanOrEqual(1)
+
+    const modelState = getRankingModelState(appDb)
+    expect(modelState.crossEncoderCachedCount).toBeGreaterThanOrEqual(1)
+
+    const live = appDb.queryClusters({})
+    expect(
+      live.some((c) => c.representativeTitle.includes('Iterative Kernel Optimization'))
+    ).toBe(true)
+    expect(
+      live.some((c) => c.representativeTitle.includes('5am morning routine'))
+    ).toBe(false)
+  }, 60000)
+
+  it('applies Stage 3 Diversity Reranking (MMR + topic interleaving + source fatigue) while keeping #1 on top', () => {
+    const makeCluster = (
+      id: string,
+      topicId: string,
+      sourceId: string,
+      connectorType: 'arxiv' | 'hackernews' | 'rss',
+      finalScore: number
+    ) => ({
+      id,
+      canonicalUrl: `https://example.com/${id}`,
+      representativeTitle: `Story ${id}`,
+      author: null,
+      snippet: '',
+      summaryTakeaway: null,
+      whyItMatters: null,
+      primaryTopicId: topicId,
+      primaryTopicName: topicId,
+      semanticScore: 0.8,
+      isGated: false,
+      staged: false,
+      tier1Score: finalScore,
+      finalScore,
+      sourceCount: 1,
+      discussionPoints: 10,
+      commentCount: 5,
+      firstSeenAt: '2026-11-28T00:00:00Z',
+      publishedAt: '2026-11-28T00:00:00Z',
+      readAt: null,
+      savedAt: null,
+      feedback: 0 as const,
+      sources: [
+        {
+          itemId: `item-${id}`,
+          sourceId,
+          sourceName: sourceId,
+          connectorType,
+          sourceStatus: 'active' as const,
+          url: `https://example.com/${id}`,
+          commentsUrl: null,
+          scorePoints: 10,
+          commentCount: 5,
+        },
+      ],
+    })
+
+    // 6 high-scoring Topic A stories (5 from same ArXiv source) + 3 strong Topic B stories
+    const candidates = [
+      makeCluster('a1', 'topic-a', 'blog-1', 'rss', 97),
+      makeCluster('a2', 'topic-a', 'arxiv-1', 'arxiv', 95),
+      makeCluster('a3', 'topic-a', 'arxiv-1', 'arxiv', 95),
+      makeCluster('a4', 'topic-a', 'arxiv-1', 'arxiv', 95),
+      makeCluster('a5', 'topic-a', 'arxiv-1', 'arxiv', 95),
+      makeCluster('a6', 'topic-a', 'arxiv-1', 'arxiv', 95),
+      makeCluster('b1', 'topic-b', 'hn-1', 'hackernews', 91),
+      makeCluster('b2', 'topic-b', 'blog-2', 'rss', 90),
+      makeCluster('b3', 'topic-b', 'hn-1', 'hackernews', 89),
+    ]
+
+    // Simulate tight EmbeddingGemma-style vectors where a2 & a3 are near-duplicates
+    const vectors = new Map<string, Float32Array>([
+      ['a1', new Float32Array([1, 0, 0, 0])],
+      ['a2', new Float32Array([0.99, 0.14, 0, 0])],
+      ['a3', new Float32Array([0.99, 0.14, 0, 0])],
+      ['a4', new Float32Array([0.6, 0.8, 0, 0])],
+      ['b1', new Float32Array([0, 0, 1, 0])],
+      ['b2', new Float32Array([0, 0, 0, 1])],
+    ])
+
+    // 1. mode='off' & explorationMode='off' preserves raw finalScore order exactly
+    const offRes = diversifyClusters(candidates, vectors, {
+      limit: 6,
+      mode: 'off',
+      explorationMode: 'off',
+    })
+    expect(offRes.map((c) => c.id)).toEqual(['a1', 'a2', 'a3', 'a4', 'a5', 'a6'])
+
+    // 2. mode='balanced' keeps #1 story at slot 0, interleaves topic-b into top 4, and breaks ArXiv streaks
+    const balanced = diversifyClusters(candidates, vectors, {
+      limit: 6,
+      mode: 'balanced',
+      explorationMode: 'off',
+    })
+    expect(balanced[0].id).toBe('a1')
+    expect(balanced.slice(0, 4).some((c) => c.primaryTopicId === 'topic-b')).toBe(
+      true
+    )
+    // Never 3 consecutive items from the same arxiv-1 source in the top 6
+    let maxArxivStreak = 0
+    let cur = 0
+    for (const c of balanced) {
+      if (c.sources[0].sourceId === 'arxiv-1') {
+        cur += 1
+        maxArxivStreak = Math.max(maxArxivStreak, cur)
+      } else {
+        cur = 0
+      }
+    }
+    expect(maxArxivStreak).toBeLessThanOrEqual(2)
+  })
+
+  it('balances exploration and exploitation via Layer A UCB1 decay and Layer B relevance-gated exploration slots', () => {
+    // 1. Layer A: UCB1 bonus rewards untested trial sources and decays cleanly as votes accumulate
+    const bonusFresh = computeSourceUcbBonus(0, 25, 'trial', 'balanced')
+    const bonusMid = computeSourceUcbBonus(4, 25, 'trial', 'balanced')
+    const bonusVeteran = computeSourceUcbBonus(25, 25, 'trial', 'balanced')
+    expect(bonusFresh).toBeGreaterThan(bonusMid)
+    expect(bonusMid).toBeGreaterThan(bonusVeteran)
+    expect(bonusFresh).toBeLessThanOrEqual(4.0)
+    expect(computeSourceUcbBonus(0, 25, 'trial', 'off')).toBe(0)
+    expect(computeSourceUcbBonus(0, 25, 'decayed', 'balanced')).toBe(0)
+    expect(computeSourceUcbBonus(0, 25, 'pinned', 'balanced')).toBe(0)
+
+    const makeStory = (
+      id: string,
+      sourceId: string,
+      sourceStatus: 'active' | 'trial',
+      finalScore: number
+    ) => ({
+      id,
+      canonicalUrl: `https://example.com/${id}`,
+      representativeTitle: `Story ${id}`,
+      author: null,
+      snippet: '',
+      summaryTakeaway: null,
+      whyItMatters: null,
+      primaryTopicId: 'topic-a',
+      primaryTopicName: 'Topic A',
+      semanticScore: 0.82,
+      isGated: false,
+      staged: false,
+      tier1Score: finalScore,
+      finalScore,
+      sourceCount: 1,
+      discussionPoints: 10,
+      commentCount: 2,
+      firstSeenAt: '2026-11-28T00:00:00Z',
+      publishedAt: '2026-11-28T00:00:00Z',
+      readAt: null,
+      savedAt: null,
+      feedback: 0 as const,
+      sources: [
+        {
+          itemId: `item-${id}`,
+          sourceId,
+          sourceName: sourceId,
+          connectorType: 'rss' as const,
+          sourceStatus,
+          url: `https://example.com/${id}`,
+          commentsUrl: null,
+          scorePoints: 10,
+          commentCount: 2,
+        },
+      ],
+    })
+
+    // 1b. Weight-norm-aware temperature keeps scores invariant when weights scale uniformly
+    const sampleFeat = {
+      semanticRelevance: 1.2,
+      crossEncoderProb: 1.4,
+      positiveTaste: 0.5,
+      negativeTaste: 0,
+      antiInterest: 0,
+      sourceTrust: 0.6,
+      freshness: 0.4,
+      corroborationHeat: 0.2,
+    }
+    const doubledWeights = Object.fromEntries(
+      Object.entries(PRIOR_WEIGHTS).map(([k, v]) => [k, v * 2])
+    ) as typeof PRIOR_WEIGHTS
+    const scoreBase = scoreWithModel(sampleFeat, PRIOR_WEIGHTS, 0)
+    const scoreDoubled = scoreWithModel(sampleFeat, doubledWeights, 0)
+    expect(Math.abs(scoreBase - scoreDoubled)).toBeLessThan(0.05)
+
+    // 1c. Spread-aware UCB1 scales proportionally with corpus scoreStd
+    const ucbNarrow = computeSourceUcbBonus(0, 25, 'trial', 'balanced', 6)
+    const ucbWide = computeSourceUcbBonus(0, 25, 'trial', 'balanced', 12)
+    expect(ucbWide).toBeGreaterThan(ucbNarrow * 1.9)
+
+    // 9 active stories + 1 above-median trial (88) + 1 below-median trial (55)
+    // Sorted 11 scores: [96, 94, 92, 90, 89, 88, 72, 70, 65, 60, 55] -> exact pool median = 88
+    const pool = [
+      makeStory('act-1', 'src-a1', 'active', 96),
+      makeStory('act-2', 'src-a2', 'active', 94),
+      makeStory('act-3', 'src-a3', 'active', 92),
+      makeStory('act-4', 'src-a4', 'active', 90),
+      makeStory('act-5', 'src-a5', 'active', 89),
+      makeStory('act-6', 'src-a6', 'active', 72),
+      makeStory('act-7', 'src-a7', 'active', 70),
+      makeStory('act-8', 'src-a8', 'active', 65),
+      makeStory('act-9', 'src-a9', 'active', 60),
+      makeStory('trial-good', 'src-trial-1', 'trial', 88), // >= pool median (88), below act-5 (89)
+      makeStory('trial-weak', 'src-trial-2', 'trial', 55), // < pool median -> blocked
+    ]
+    const counts = new Map<string, number>([
+      ['src-a1', 10],
+      ['src-a2', 10],
+      ['src-a3', 10],
+      ['src-a4', 10],
+      ['src-a5', 10],
+      ['src-a6', 10],
+      ['src-a7', 10],
+      ['src-a8', 10],
+      ['src-a9', 10],
+      ['src-trial-1', 0],
+      ['src-trial-2', 0],
+    ])
+    const vecs = new Map<string, Float32Array>()
+
+    // 2. Balanced cadence: slots #1–#4 are pure exploit, slot #5 (index 4) surfaces trial-good
+    const balanced = diversifyClusters(pool, vecs, {
+      limit: 6,
+      mode: 'balanced',
+      explorationMode: 'balanced',
+      sourceInteractionCounts: counts,
+    })
+    expect(balanced.slice(0, 4).map((c) => c.id)).toEqual([
+      'act-1',
+      'act-2',
+      'act-3',
+      'act-4',
+    ])
+    expect(balanced[4].id).toBe('trial-good')
+    expect(balanced[4].isExplorationPick).toBe(true)
+
+    // 2b. Scale invariance: shifting all scores down by 40 pts (cold-start range 15–56) gives identical behavior
+    const shiftedPool = pool.map((c) => ({
+      ...c,
+      finalScore: Math.max(1, c.finalScore - 40),
+    }))
+    const balancedShifted = diversifyClusters(shiftedPool, vecs, {
+      limit: 6,
+      mode: 'balanced',
+      explorationMode: 'balanced',
+      sourceInteractionCounts: counts,
+    })
+    expect(balancedShifted[4].id).toBe('trial-good')
+    expect(balancedShifted[4].isExplorationPick).toBe(true)
+
+    // 3. Relevance guardrail: if only trial-weak exists (< pool median), slot #5 falls back to exploit (act-5)
+    const guardrailPool = pool.filter((c) => c.id !== 'trial-good')
+    const guarded = diversifyClusters(guardrailPool, vecs, {
+      limit: 6,
+      mode: 'balanced',
+      explorationMode: 'balanced',
+      sourceInteractionCounts: counts,
+    })
+    expect(guarded.some((c) => c.id === 'trial-weak')).toBe(false)
+    expect(guarded[4].id).toBe('act-5')
+    expect(guarded[4].isExplorationPick).toBeUndefined()
+
+    // 4. explorationMode='off' disables exploration slots completely
+    const offExplore = diversifyClusters(pool, vecs, {
+      limit: 6,
+      mode: 'balanced',
+      explorationMode: 'off',
+      sourceInteractionCounts: counts,
+    })
+    expect(offExplore.some((c) => c.isExplorationPick)).toBe(false)
+    expect(offExplore[4].id).toBe('act-5')
+    expect(offExplore[4].isExplorationPick).toBeUndefined()
+  })
+
+  it('builds recency-weighted, model-agnostic multi-interest taste centroids and persists feedback_at', () => {
+    const nowMs = Date.parse('2026-11-28T12:00:00Z')
+    const oneHourAgo = new Date(nowMs - 3600 * 1000).toISOString()
+    const fortyFiveDaysAgo = new Date(nowMs - 45 * 86400 * 1000).toISOString()
+
+    // 1. Unified 14-day half-life recency decay with 0.15 floor
+    const wRecent = computeRecencyWeight(oneHourAgo, nowMs)
+    const wOld = computeRecencyWeight(fortyFiveDaysAgo, nowMs)
+    expect(wRecent).toBeGreaterThan(0.99)
+    expect(wOld).toBeGreaterThan(0.15)
+    expect(wOld).toBeLessThan(0.28)
+
+    // Within one topic, a recent upvote pulls the weighted centroid cleanly toward recent taste
+    const drifted = buildMultiInterestTasteProfile(
+      [
+        {
+          topicId: 'topic-a',
+          vector: new Float32Array([1, 0, 0, 0]),
+          timestampIso: fortyFiveDaysAgo,
+          polarity: 1,
+        },
+        {
+          topicId: 'topic-a',
+          vector: new Float32Array([0, 1, 0, 0]),
+          timestampIso: oneHourAgo,
+          polarity: 1,
+        },
+      ],
+      nowMs
+    )
+    expect(drifted.positiveCentroids).toHaveLength(1)
+    expect(
+      cosineSimilarity(drifted.positiveCentroids[0], new Float32Array([0, 1, 0, 0]))
+    ).toBeGreaterThan(0.92)
+
+    // 2. Multi-interest separation (anti-blur across topics)
+    const multiTopic = buildMultiInterestTasteProfile(
+      [
+        {
+          topicId: 'topic-systems',
+          vector: new Float32Array([1, 0, 0, 0]),
+          timestampIso: oneHourAgo,
+          polarity: 1,
+        },
+        {
+          topicId: 'topic-rsi',
+          vector: new Float32Array([0, 1, 0, 0]),
+          timestampIso: oneHourAgo,
+          polarity: 1,
+        },
+      ],
+      nowMs
+    )
+    expect(multiTopic.clusterCount).toBe(2)
+    expect(
+      scoreMaxCentroidAffinity(
+        new Float32Array([1, 0, 0, 0]),
+        multiTopic.positiveCentroids
+      )
+    ).toBeGreaterThan(0.99)
+    expect(
+      scoreMaxCentroidAffinity(
+        new Float32Array([0, 1, 0, 0]),
+        multiTopic.positiveWeighted
+      )
+    ).toBeGreaterThan(0.99)
+
+    // 2b. Cross-topic taste pivot: an abandoned topic (45d old) fades below an active topic (1h old)
+    const pivoted = buildMultiInterestTasteProfile(
+      [
+        {
+          topicId: 'topic-abandoned',
+          vector: new Float32Array([1, 0, 0, 0]),
+          timestampIso: fortyFiveDaysAgo,
+          polarity: 1,
+        },
+        {
+          topicId: 'topic-active',
+          vector: new Float32Array([0, 1, 0, 0]),
+          timestampIso: oneHourAgo,
+          polarity: 1,
+        },
+      ],
+      nowMs
+    )
+    const abandonedAffinity = scoreMaxCentroidAffinity(
+      new Float32Array([1, 0, 0, 0]),
+      pivoted.positiveWeighted
+    )
+    const activeAffinity = scoreMaxCentroidAffinity(
+      new Float32Array([0, 1, 0, 0]),
+      pivoted.positiveWeighted
+    )
+    expect(activeAffinity).toBeGreaterThan(0.95)
+    expect(abandonedAffinity).toBeLessThan(0.3)
+
+    // 3. Model-agnostic intra-topic clustering: works on tight-cone vectors (EmbeddingGemma-style)
+    // Two distinct sub-themes sharing a large common baseline component (cos ~0.72 between themes)
+    const tightSubA1 = l2Normalize(new Float32Array([0.85, 0.52, 0.0, 0.0]))
+    const tightSubA2 = l2Normalize(new Float32Array([0.84, 0.54, 0.02, 0.0]))
+    const tightSubB1 = l2Normalize(new Float32Array([0.85, 0.0, 0.52, 0.0]))
+    const tightSubB2 = l2Normalize(new Float32Array([0.84, 0.02, 0.54, 0.0]))
+    const splitTight = clusterWeightedVectors([
+      { vector: tightSubA1, weight: 1 },
+      { vector: tightSubA2, weight: 1 },
+      { vector: tightSubB1, weight: 1 },
+      { vector: tightSubB2, weight: 1 },
+    ])
+    expect(splitTight).toHaveLength(2)
+
+    // Cohesive single-theme cluster stays unified as 1 centroid
+    const cohesive = clusterWeightedVectors([
+      { vector: l2Normalize(new Float32Array([0.9, 0.42, 0.05, 0.0])), weight: 1 },
+      { vector: l2Normalize(new Float32Array([0.89, 0.44, 0.04, 0.0])), weight: 1 },
+      { vector: l2Normalize(new Float32Array([0.91, 0.41, 0.03, 0.0])), weight: 1 },
+      { vector: l2Normalize(new Float32Array([0.88, 0.46, 0.05, 0.0])), weight: 1 },
+    ])
+    expect(cohesive).toHaveLength(1)
+
+    // 4. feedback_at persistence on recordClusterInteraction
+    const appDb = new AppDatabase(':memory:')
+    const src = appDb.listSources()[0]
+    ingestSourceItems(appDb, src, [
+      {
+        externalId: 'fb-ts-1',
+        url: 'https://example.com/fb-ts-1',
+        title: 'Testing feedback_at timestamp persistence',
+        snippet: 'Verifying explicit vote timestamps.',
+        publishedAt: '2026-11-20T00:00:00Z',
+      },
+    ])
+    const cluster = appDb.queryClusters({ includeGated: true })[0]
+    appDb.recordClusterInteraction(cluster.id, { feedback: 1 })
+    const row = appDb.db
+      .prepare('SELECT feedback, feedback_at FROM clusters WHERE id = ?')
+      .get(cluster.id) as { feedback: number; feedback_at: string | null }
+    expect(row.feedback).toBe(1)
+    expect(typeof row.feedback_at).toBe('string')
+    expect(row.feedback_at!.length).toBeGreaterThan(10)
+
+    const entries = appDb.getPositiveFeedbackEntries(10)
+    expect(entries.some((e) => e.id === cluster.id && e.interactionAt === row.feedback_at)).toBe(
+      true
+    )
+  })
+
+  it('applies spread-aware impression fatigue with cooldown, defaults exploration to low, and enriches embeddings with reader excerpts', () => {
+    // 1. Score-spread-aware impression fatigue curve
+    expect(computeImpressionFatigue(0, 10)).toBe(0)
+    expect(computeImpressionFatigue(1, 10)).toBe(0)
+    const f2 = computeImpressionFatigue(2, 10)
+    const f4 = computeImpressionFatigue(4, 10)
+    const f99 = computeImpressionFatigue(99, 10)
+    expect(f2).toBeGreaterThan(0)
+    expect(f4).toBeGreaterThan(f2)
+    expect(f99).toBeLessThanOrEqual(12.5) // capped at 1.25 * scoreStd
+
+    // 2. Default explorationMode is 'low' + recordImpressions cooldown & read/voted exclusion
+    const appDb = new AppDatabase(':memory:')
+    expect(appDb.getProfile().uiPrefs.explorationMode).toBe('low')
+
+    const src = appDb.listSources()[0]
+    ingestSourceItems(appDb, src, [
+      {
+        externalId: 'imp-1',
+        url: 'https://example.com/imp-1',
+        title: 'Unread story for impression fatigue',
+        snippet: 'Testing impression tracking.',
+        publishedAt: '2026-11-28T00:00:00Z',
+      },
+      {
+        externalId: 'imp-read',
+        url: 'https://example.com/imp-read',
+        title: 'Already read story',
+        snippet: 'Should never receive impression fatigue.',
+        publishedAt: '2026-11-28T00:00:00Z',
+      },
+    ])
+    const all = appDb.queryClusters({ includeGated: true })
+    const unread = all.find((c) => c.representativeTitle.includes('Unread story'))!
+    const read = all.find((c) => c.representativeTitle.includes('Already read'))!
+    appDb.recordClusterInteraction(read.id, { markRead: true })
+
+    // First impression increments unread only; read is ignored
+    const r1 = appDb.recordImpressions([unread.id, read.id], 10)
+    expect(r1).toEqual({ incremented: 1, fatigued: 0 })
+
+    // Immediate repeat within 10-min cooldown is ignored
+    const r2 = appDb.recordImpressions([unread.id], 10)
+    expect(r2).toEqual({ incremented: 0, fatigued: 0 })
+
+    // With 0-min cooldown (simulating next session), increments to 2 and triggers fatigue
+    const r3 = appDb.recordImpressions([unread.id], 0)
+    expect(r3).toEqual({ incremented: 1, fatigued: 1 })
+
+    // 3. User-selectable embedding text strategy (concise default, rich opt-in) & CheaperInference routing
+    expect(resolveEmbeddingTextMode()).toBe('concise')
+    expect(resolveEmbeddingTextMode('concise')).toBe('concise')
+    expect(resolveEmbeddingTextMode('rich')).toBe('rich')
+
+    const effCloud = resolveEffectiveEmbeddingConfig({
+      provider: 'openai',
+      model: 'openai/text-embedding-3-small',
+      apiKey: 'sk-or-test-key',
+    })
+    expect(effCloud.provider).toBe('openrouter')
+    expect(effCloud.baseUrl).toBe(OPENROUTER_BASE_URL)
+
+    const richHtml =
+      '<article><p>An in-depth analysis of distributed SQLite consensus, write-ahead logs, and Raft replication latency across multi-region clusters with deterministic simulation testing.</p></article>'
+    const goodSnippet =
+      'Concise technical overview of distributed SQLite WAL replication and Raft consensus.'
+
+    // Local concise mode preserves a good snippet (no HTML dilution)
+    const localWithSnippet = buildClusterEmbeddingText(
+      'Scaling SQLite',
+      goodSnippet,
+      { mode: 'concise', articleExcerpt: 'Longer prose...', cleanHtml: richHtml }
+    )
+    expect(localWithSnippet).toBe(`Scaling SQLite. ${goodSnippet}`)
+
+    // Local concise mode falls back to clean excerpt when snippet is terse (<40c)
+    const localTerse = buildClusterEmbeddingText('Thoughts on Scaling', '', {
+      mode: 'concise',
+      articleExcerpt:
+        'Distributed SQLite consensus and write-ahead log replication benchmarks.',
+      cleanHtml: richHtml,
+    })
+    expect(localTerse).toContain('Distributed SQLite consensus')
+
+    // Cloud API rich mode uses stripped HTML lead
+    const apiRich = buildClusterEmbeddingText('Thoughts on Scaling', 'Read more.', {
+      mode: 'rich',
+      articleExcerpt: 'Short excerpt.',
+      cleanHtml: richHtml,
+    })
+    expect(apiRich).toContain('deterministic simulation testing')
+    expect(apiRich).not.toContain('<article>')
+
+    // Fallback UI boilerplate is NEVER embedded in either mode
+    const fallbackBlocked = buildClusterEmbeddingText('Tweet Thread', '', {
+      mode: 'rich',
+      articleExcerpt: 'Open in the clean reader to inspect full article text.',
+      cleanHtml: '<p>Open in the clean reader to inspect full article text.</p>',
+      extractionFallback: true,
+    })
+    expect(fallbackBlocked).toBe('Tweet Thread')
+  })
+
+  it('blocks private/loopback/metadata URLs and unsafe schemes in SSRF guard and strips XSS vectors', async () => {
+    const blockedUrls = [
+      'http://127.0.0.1:3456/api/bootstrap',
+      'http://localhost:3456/',
+      'http://169.254.169.254/latest/meta-data/',
+      'http://10.0.0.1/admin',
+      'http://172.16.0.5/internal',
+      'http://192.168.1.1/',
+      'http://[::1]:3456/',
+      'http://metadata.google.internal/computeMetadata/v1/',
+      'file:///etc/passwd',
+      'javascript:alert(1)',
+    ]
+
+    for (const u of blockedUrls) {
+      expect(() => assertSafeOutboundUrlSync(u)).toThrow()
+      await expect(assertSafeOutboundUrl(u, { skipDnsLookup: true })).rejects.toThrow()
+    }
+
+    expect(isPrivateOrReservedIp('::ffff:127.0.0.1')).toBe(true)
+    expect(isPrivateOrReservedIp('fe80::1')).toBe(true)
+    expect(isPrivateOrReservedIp('8.8.8.8')).toBe(false)
+
+    const allowed = await assertSafeOutboundUrl('https://simonwillison.net/atom/everything/', {
+      skipDnsLookup: true,
+    })
+    expect(allowed.hostname).toBe('simonwillison.net')
+
+    const dirty =
+      '<p><a href="javascript:alert(1)">Click</a> <a href="//evil.example/x">Proto</a> <img src="data:image/svg+xml,<svg onload=alert(1)>" /> <a href="https://example.org/ok">Safe</a></p><script>evil()</script>'
+    const clean = sanitizeCleanHtml(dirty)
+    expect(clean).not.toContain('javascript:')
+    expect(clean).not.toContain('data:image')
+    expect(clean).not.toContain('<script')
+    expect(clean).not.toContain('//evil.example')
+    expect(clean).toContain('https://example.org/ok')
+  })
+
+  it('enforces optional SIGNALFEED_PASSWORD HMAC cookie auth on /api/* and token auth on /feed.xml', async () => {
+    const prevPassword = process.env.SIGNALFEED_PASSWORD
+    try {
+      process.env.SIGNALFEED_PASSWORD = 'super-secret-passphrase'
+
+      const token = createSessionToken()
+      expect(verifySessionToken(token)).toBe(true)
+      expect(verifySessionToken(`${token}tampered`)).toBe(false)
+      expect(verifySessionToken('100.deadbeef')).toBe(false)
+
+      const appDb = new AppDatabase(':memory:')
+      const { app } = createServerApp(appDb)
+
+      // Unauthenticated requests to /api/bootstrap and /feed.xml are rejected with 401
+      const unauthBootstrap = await app.request('/api/bootstrap')
+      expect(unauthBootstrap.status).toBe(401)
+
+      const unauthFeed = await app.request('/feed.xml')
+      expect(unauthFeed.status).toBe(401)
+
+      // Wrong password returns 401
+      const badLogin = await app.request('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: 'wrong-password' }),
+      })
+      expect(badLogin.status).toBe(401)
+
+      // Valid password sets HttpOnly sf_session cookie
+      const goodLogin = await app.request('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: 'super-secret-passphrase' }),
+      })
+      expect(goodLogin.status).toBe(200)
+      const setCookie = goodLogin.headers.get('set-cookie') || ''
+      expect(setCookie).toContain('sf_session=')
+      expect(setCookie).toContain('HttpOnly')
+      const cookiePair = setCookie.split(';')[0]
+
+      // Authenticated bootstrap succeeds with cookie
+      const authedBootstrap = await app.request('/api/bootstrap', {
+        headers: { Cookie: cookiePair },
+      })
+      expect(authedBootstrap.status).toBe(200)
+
+      // /feed.xml succeeds with ?token=<feedToken>
+      const feedToken = getFeedToken()
+      const authedFeed = await app.request(`/feed.xml?token=${feedToken}`)
+      expect(authedFeed.status).toBe(200)
+    } finally {
+      if (prevPassword === undefined) {
+        delete process.env.SIGNALFEED_PASSWORD
+      } else {
+        process.env.SIGNALFEED_PASSWORD = prevPassword
+      }
+    }
+  })
+
+  it('round-trips OPML 2.0 export/import and skips duplicates and unsafe SSRF URLs', async () => {
+    const appDb = new AppDatabase(':memory:')
+    const topics = appDb.listTopics()
+    const firstTopic = topics[0]
+
+    appDb.upsertSource({
+      connectorType: 'rss',
+      name: 'Simon Willison',
+      urlOrQuery: 'https://simonwillison.net/atom/everything/',
+      siteUrl: 'https://simonwillison.net',
+      topicId: firstTopic?.id ?? null,
+      status: 'active',
+    })
+
+    const exportedXml = buildOpmlXml(appDb.listSources(), topics)
+    expect(exportedXml).toContain('<opml version="2.0">')
+    expect(exportedXml).toContain('https://simonwillison.net/atom/everything/')
+
+    const parsed = parseOpmlFeeds(exportedXml)
+    const found = parsed.find(
+      (f) => f.xmlUrl === 'https://simonwillison.net/atom/everything/'
+    )
+    expect(found).toBeDefined()
+    expect(found?.title).toBe('Simon Willison')
+    if (firstTopic) {
+      expect(found?.folder).toBe(firstTopic.name)
+    }
+
+    const { app } = createServerApp(appDb)
+    const getRes = await app.request('/api/sources/opml')
+    expect(getRes.status).toBe(200)
+    expect(await getRes.text()).toContain('<opml version="2.0">')
+
+    const importXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <opml version="2.0">
+        <body>
+          <outline text="${firstTopic?.name ?? 'Tech'}" title="${firstTopic?.name ?? 'Tech'}">
+            <outline type="rss" text="Simon Willison" xmlUrl="https://simonwillison.net/atom/everything/" htmlUrl="https://simonwillison.net"/>
+            <outline type="rss" text="Fresh Engineering Notes" xmlUrl="https://fresh-engineering-blog.example.org/rss.xml" htmlUrl="https://fresh-engineering-blog.example.org"/>
+            <outline type="rss" text="Internal Metadata" xmlUrl="http://169.254.169.254/latest/meta-data/"/>
+          </outline>
+        </body>
+      </opml>`
+
+    const postRes = await app.request('/api/sources/opml', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ opmlXml: importXml }),
+    })
+    expect(postRes.status).toBe(200)
+    const body = (await postRes.json()) as {
+      imported: number
+      skipped: number
+      invalid: number
+    }
+    expect(body.imported).toBe(1)
+    expect(body.skipped).toBe(1)
+    expect(body.invalid).toBe(1)
+  })
+
+  it('exposes unauthenticated /healthz, attaches security headers, returns clean Zod 400s, and rate-limits login brute force', async () => {
+    const prevPassword = process.env.SIGNALFEED_PASSWORD
+    try {
+      process.env.SIGNALFEED_PASSWORD = 'rate-limit-test-secret'
+      const appDb = new AppDatabase(':memory:')
+      const { app } = createServerApp(appDb)
+
+      // /healthz stays accessible even when SIGNALFEED_PASSWORD is set
+      const healthRes = await app.request('/healthz')
+      expect(healthRes.status).toBe(200)
+      const healthBody = (await healthRes.json()) as { status: string }
+      expect(healthBody.status).toBe('ok')
+      expect(healthRes.headers.get('x-content-type-options')).toBe('nosniff')
+      expect(healthRes.headers.get('x-frame-options')).toBe('DENY')
+      expect(healthRes.headers.get('referrer-policy')).toBe('no-referrer')
+
+      // Invalid Zod payload returns clean 400 JSON instead of 500
+      const badBodyRes = await app.request('/api/auth/login', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Forwarded-For': '203.0.113.99',
+        },
+        body: JSON.stringify({}),
+      })
+      expect(badBodyRes.status).toBe(400)
+      const badBodyJson = (await badBodyRes.json()) as { error: string }
+      expect(badBodyJson.error).toContain('Invalid request')
+
+      // 5 consecutive failed login attempts trigger 429 + Retry-After on the 6th
+      for (let i = 0; i < 5; i++) {
+        const failRes = await app.request('/api/auth/login', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Forwarded-For': '203.0.113.10',
+          },
+          body: JSON.stringify({ password: `wrong-${i}` }),
+        })
+        expect(failRes.status).toBe(401)
+      }
+
+      const throttledRes = await app.request('/api/auth/login', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Forwarded-For': '203.0.113.10',
+        },
+        body: JSON.stringify({ password: 'rate-limit-test-secret' }),
+      })
+      expect(throttledRes.status).toBe(429)
+      expect(Number(throttledRes.headers.get('retry-after'))).toBeGreaterThan(0)
+    } finally {
+      if (prevPassword === undefined) {
+        delete process.env.SIGNALFEED_PASSWORD
+      } else {
+        process.env.SIGNALFEED_PASSWORD = prevPassword
+      }
+    }
+  })
+
+  it('coalesces concurrent ranker recomputes, exposes embeddingStatus, and keeps theme/interact non-blocking', async () => {
+    const appDb = new AppDatabase(':memory:')
+    const { app } = createServerApp(appDb)
+
+    // Coalescing concurrent calls resolves cleanly without overlapping errors
+    const [r1, r2, r3] = await Promise.all([
+      scheduleRecomputeClusterScores(appDb),
+      scheduleRecomputeClusterScores(appDb),
+      scheduleRecomputeClusterScores(appDb),
+    ])
+    expect(r1).toBe(0)
+    expect(r2).toBe(0)
+    expect(r3).toBe(0)
+
+    const bootRes = await app.request('/api/bootstrap')
+    expect(bootRes.status).toBe(200)
+    const bootJson = (await bootRes.json()) as {
+      embeddingStatus?: { state: string }
+    }
+    expect(['idle', 'loading', 'ready']).toContain(bootJson.embeddingStatus?.state)
+
+    const hbRes = await app.request('/api/heartbeat', { method: 'POST' })
+    expect(hbRes.status).toBe(200)
+    const hbJson = (await hbRes.json()) as {
+      embeddingStatus?: { state: string }
+    }
+    expect(['idle', 'loading', 'ready']).toContain(hbJson.embeddingStatus?.state)
+
+    // Visual-only theme toggle persists cleanly
+    const themeRes = await app.request('/api/profile', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        uiPrefs: { ...appDb.getProfile().uiPrefs, theme: 'light' },
+      }),
+    })
+    expect(themeRes.status).toBe(200)
+    expect(appDb.getProfile().uiPrefs.theme).toBe('light')
+  })
+})
