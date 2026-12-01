@@ -90,6 +90,12 @@ npm test        # Runs Vitest unit & integration suite
 
 ---
 
+## Hosted / Early Access
+
+Prefer not to self-host Docker? I'm gauging interest in a hosted version + scheduled Email/Slack/Telegram digests — [leave your email here](https://tally.so/r/5X1XrE) if you'd want that.
+
+---
+
 ## License
 
 Released under the [MIT License](LICENSE). Free for personal, self-hosted, and commercial use.
