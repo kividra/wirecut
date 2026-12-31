@@ -30,6 +30,13 @@ import {
   scoreMaxCentroidAffinity,
   type TasteFeedbackSample,
 } from './tasteModel.ts'
+import {
+  type CompiledFacet,
+  type CompiledTopicIntent,
+  compileTopicIntent,
+} from './topicCompiler.ts'
+
+export const MAX_FEED_AGE_DAYS = 60
 
 let crossEncoderInProgress = false
 
@@ -100,15 +107,25 @@ export function extractNegativePhrases(
 }
 
 export function buildTopicEmbeddingText(t: Topic): string {
-  const kw = t.keywords.length > 0 ? ` Keywords: ${t.keywords.join(', ')}.` : ''
-  return `${t.name}. ${t.description}.${kw}`.trim()
+  return compileTopicIntent(t).expandedTopicText
 }
 
 /**
- * Concise natural-language query for MS-MARCO Cross-Encoder (avoids keyword stuffing
- * which dilutes precision on broad engineering topics).
+ * Concise natural-language query for MS-MARCO Cross-Encoder (uses domain-expanded
+ * focus facets when present so acronyms like "RSI" evaluate cleanly).
  */
-function buildCrossEncoderQuery(t: Topic): string {
+function buildCrossEncoderQuery(
+  t: Topic,
+  compiled?: CompiledTopicIntent
+): string {
+  const c = compiled ?? compileTopicIntent(t)
+  if (c.facets.length > 0) {
+    const facetLine = c.facets
+      .map((f) => f.canonical)
+      .join(', ')
+      .slice(0, 180)
+    return `${t.name}: ${facetLine}`
+  }
   const desc = t.description.trim().slice(0, 180)
   return desc && desc.toLowerCase() !== t.name.trim().toLowerCase()
     ? `${t.name}: ${desc}`
@@ -271,7 +288,8 @@ export async function recomputeAllClusterScores(
         ac.clean_html AS article_html,
         MAX(s.trust_score) AS max_trust,
         MAX(CASE WHEN s.status = 'pinned' THEN 1 ELSE 0 END) AS has_pinned,
-        GROUP_CONCAT(DISTINCT i.source_id || '|' || s.status) AS source_meta
+        GROUP_CONCAT(DISTINCT i.source_id || '|' || s.status) AS source_meta,
+        GROUP_CONCAT(DISTINCT s.connector_type) AS connector_types
        FROM clusters c
        JOIN items i ON i.cluster_id = c.id
        JOIN sources s ON s.id = i.source_id
@@ -292,7 +310,8 @@ export async function recomputeAllClusterScores(
     totalInteractions += count
   }
 
-  // 1. Ensure bi-encoder embeddings exist for enabled topics, anti-interests, and clusters
+  // 1. Compile topic intents & ensure bi-encoder embeddings exist for parent topics,
+  //    focus facets, anti-interests, and clusters
   const effCfg = resolveEffectiveEmbeddingConfig(
     profile.embeddingConfig,
     profile.llmConfig
@@ -300,7 +319,12 @@ export async function recomputeAllClusterScores(
   let activeModelId = getEmbeddingModelId(effCfg)
   const embedTextMode = resolveEmbeddingTextMode(effCfg.textStrategy)
 
+  const compiledTopics = new Map<string, CompiledTopicIntent>()
   const topicVectors = new Map<string, Float32Array>()
+  const topicFacetVectors = new Map<
+    string,
+    Array<{ facet: CompiledFacet; vector: Float32Array }>
+  >()
   const topicTexts = new Map<string, string>()
   const clusterVectors = new Map<string, Float32Array>()
   const clusterTexts = new Map<string, string>()
@@ -308,7 +332,9 @@ export async function recomputeAllClusterScores(
   let antiVector: Float32Array | null = null
 
   for (const t of topics) {
-    topicTexts.set(t.id, buildTopicEmbeddingText(t))
+    const compiled = compileTopicIntent(t)
+    compiledTopics.set(t.id, compiled)
+    topicTexts.set(t.id, compiled.expandedTopicText)
   }
   for (const r of rows) {
     const id = String(r.id)
@@ -337,7 +363,13 @@ export async function recomputeAllClusterScores(
 
   try {
     const cachedTopics = appDb.getEmbeddingsMap('topic', activeModelId)
-    const missingTopics: Array<{ id: string; text: string; hash: string }> = []
+    const missingTopicEntries: Array<{
+      id: string
+      text: string
+      hash: string
+      parentTopicId?: string
+      facet?: CompiledFacet
+    }> = []
 
     for (const t of topics) {
       const text = topicTexts.get(t.id)!
@@ -346,20 +378,42 @@ export async function recomputeAllClusterScores(
       if (hit && hit.contentHash === h) {
         topicVectors.set(t.id, hit.vector)
       } else {
-        missingTopics.push({ id: t.id, text, hash: h })
+        missingTopicEntries.push({ id: t.id, text, hash: h })
+      }
+
+      const compiled = compiledTopics.get(t.id)!
+      for (let idx = 0; idx < compiled.facets.length; idx += 1) {
+        const facet = compiled.facets[idx]
+        const facetEntityId = `${t.id}::facet::${idx}`
+        const facetText = `${t.name}. ${facet.expandedTerms.join(', ')}.`
+        const fh = hashContent(facetText)
+        const fHit = cachedTopics.get(facetEntityId)
+        if (fHit && fHit.contentHash === fh) {
+          const list = topicFacetVectors.get(t.id) ?? []
+          list.push({ facet, vector: fHit.vector })
+          topicFacetVectors.set(t.id, list)
+        } else {
+          missingTopicEntries.push({
+            id: facetEntityId,
+            text: facetText,
+            hash: fh,
+            parentTopicId: t.id,
+            facet,
+          })
+        }
       }
     }
 
-    if (missingTopics.length > 0) {
+    if (missingTopicEntries.length > 0) {
       const res = await embedTexts(
-        missingTopics.map((m) => m.text),
+        missingTopicEntries.map((m) => m.text),
         profile.embeddingConfig,
         profile.llmConfig,
         'query'
       )
       activeModelId = res.modelId
       appDb.saveEmbeddingsBatch(
-        missingTopics.map((m, idx) => ({
+        missingTopicEntries.map((m, idx) => ({
           entityType: 'topic',
           entityId: m.id,
           modelId: res.modelId,
@@ -367,7 +421,17 @@ export async function recomputeAllClusterScores(
           vector: res.vectors[idx],
         }))
       )
-      missingTopics.forEach((m, idx) => topicVectors.set(m.id, res.vectors[idx]))
+      missingTopicEntries.forEach((m, idx) => {
+        const vec = res.vectors[idx]
+        if (!vec) return
+        if (m.parentTopicId && m.facet) {
+          const list = topicFacetVectors.get(m.parentTopicId) ?? []
+          list.push({ facet: m.facet, vector: vec })
+          topicFacetVectors.set(m.parentTopicId, list)
+        } else {
+          topicVectors.set(m.id, vec)
+        }
+      })
     }
 
     // Anti-interest embedding
@@ -401,7 +465,7 @@ export async function recomputeAllClusterScores(
       }
     }
 
-    // Cluster embeddings (cached by content hash; newest-first incremental chunks of 64)
+    // Cluster embeddings (cached by content hash; newest-first incremental chunks of 128)
     const cachedClusters = appDb.getEmbeddingsMap('cluster', activeModelId)
     const missingClusters: Array<{
       id: string
@@ -430,7 +494,7 @@ export async function recomputeAllClusterScores(
 
     if (missingClusters.length > 0) {
       missingClusters.sort((a, b) => b.publishedMs - a.publishedMs)
-      const batch = missingClusters.slice(0, 64)
+      const batch = missingClusters.slice(0, 128)
       const res = await embedTexts(
         batch.map((m) => m.text),
         profile.embeddingConfig,
@@ -487,10 +551,18 @@ export async function recomputeAllClusterScores(
   }
   const tasteProfile = buildMultiInterestTasteProfile(tasteSamples, nowMs)
 
-  // 3. Phrase-aware FTS5 BM25 auxiliary boost
+  // 3. Phrase-aware FTS5 BM25 auxiliary boost (with compiled expanded facet terms)
   const bm25ByCluster = new Map<string, Map<string, number>>()
   for (const topic of topics) {
-    const queryBag = [topic.name, ...topic.keywords.slice(0, 6)].join(' ')
+    const compiled = compiledTopics.get(topic.id)
+    const facetTerms = compiled
+      ? compiled.facets.flatMap((f) => f.expandedTerms).slice(0, 8)
+      : []
+    const queryBag = [
+      topic.name,
+      ...facetTerms,
+      ...topic.keywords.slice(0, 6),
+    ].join(' ')
     const ftsQuery = buildSafeFtsMatchQuery(queryBag)
     if (!ftsQuery) continue
 
@@ -531,7 +603,9 @@ export async function recomputeAllClusterScores(
     antiSim: number
     rawTrust: number
     rawFreshness: number
+    ageDays: number
     rawCorroborationHeat: number
+    hasCommunityHeat: boolean
     sourceMetaRaw: string
     impressionsCount: number
     read: boolean
@@ -565,11 +639,33 @@ export async function recomputeAllClusterScores(
       for (const topic of topics) {
         const tVec = topicVectors.get(topic.id)
         if (!tVec) continue
-        const rawSim = cosineSimilarity(cVec, tVec)
-        const bm25Aux = bm25ByCluster.get(id)?.get(topic.id) ?? 0
-        const combinedRel = rawSim + bm25Aux * 0.05
+        const compiled = compiledTopics.get(topic.id)
+        const topicSim = cosineSimilarity(cVec, tVec)
 
-        const ceQuery = buildCrossEncoderQuery(topic)
+        // Multi-facet matching: when user specified concrete focus facets (e.g. "Generalization", "RSI"),
+        // prioritize max facet affinity (65%) over broad parent domain similarity (35%) and
+        // evaluate Cross-Encoder against the best-matching expanded facet query.
+        const facetEntries = topicFacetVectors.get(topic.id) ?? []
+        let bestFacet: CompiledFacet | null = null
+        let maxFacetSim = -1
+        for (const entry of facetEntries) {
+          const fSim = cosineSimilarity(cVec, entry.vector)
+          if (fSim > maxFacetSim) {
+            maxFacetSim = fSim
+            bestFacet = entry.facet
+          }
+        }
+
+        const baseSim =
+          bestFacet !== null
+            ? 0.35 * topicSim + 0.65 * maxFacetSim
+            : topicSim
+        const bm25Aux = bm25ByCluster.get(id)?.get(topic.id) ?? 0
+        const combinedRel = baseSim + bm25Aux * 0.08
+
+        const ceQuery = bestFacet
+          ? bestFacet.queryText
+          : buildCrossEncoderQuery(topic, compiled)
         const pairHash = buildCrossEncoderPairHash(ceQuery, cText)
         const ceHit = crossEncoderCache.get(`${topic.id}|${id}`)
         const ceProb = ceHit && ceHit.contentHash === pairHash ? ceHit.prob : null
@@ -616,14 +712,28 @@ export async function recomputeAllClusterScores(
       0,
       Number.isNaN(publishedMs) ? 24 : (nowMs - publishedMs) / 3600000
     )
-    // Smooth log-recency (higher = fresher, no arbitrary cliff)
-    const rawFreshness = -Math.log1p(ageHours)
+    const ageDays = ageHours / 24
+    // Exponential freshness decay (~2.8d half-life) plus linear staleness drag past 30 days
+    const rawFreshness =
+      Math.exp(-ageHours / 96) - (ageDays > 30 ? (ageDays - 30) * 0.05 : 0)
 
     const sourceCount = Number(r.source_count ?? 1)
     const points = Number(r.discussion_points ?? 0)
     const comments = Number(r.comment_count ?? 0)
     const rawCorroborationHeat =
       (sourceCount - 1) * 2.0 + Math.log1p(points + comments * 0.5) * 0.5
+
+    // Connector-fair heat: ArXiv/RSS sources without community vote counts get neutral heat (0)
+    // instead of a negative z-score penalty relative to upvoted HN/Reddit threads
+    const connectorTypes = String(r.connector_types ?? '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+    const isPaperOrArticleOnly =
+      connectorTypes.length > 0 &&
+      connectorTypes.every((c) => c === 'arxiv' || c === 'rss')
+    const hasCommunityHeat =
+      !isPaperOrArticleOnly || sourceCount > 1 || points > 0 || comments > 0
 
     drafts.push({
       id,
@@ -635,7 +745,9 @@ export async function recomputeAllClusterScores(
       antiSim,
       rawTrust,
       rawFreshness,
+      ageDays,
       rawCorroborationHeat,
+      hasCommunityHeat,
       sourceMetaRaw,
       impressionsCount: Number(r.impressions_count ?? 0),
       read: Boolean(r.read_at),
@@ -653,8 +765,13 @@ export async function recomputeAllClusterScores(
   const antiStats = computeSeriesStats(drafts.map((d) => d.antiSim))
   const trustStats = computeSeriesStats(drafts.map((d) => d.rawTrust))
   const freshStats = computeSeriesStats(drafts.map((d) => d.rawFreshness))
+  const communityHeatValues = drafts
+    .filter((d) => d.hasCommunityHeat)
+    .map((d) => d.rawCorroborationHeat)
   const heatStats = computeSeriesStats(
-    drafts.map((d) => d.rawCorroborationHeat)
+    communityHeatValues.length > 0
+      ? communityHeatValues
+      : drafts.map((d) => d.rawCorroborationHeat)
   )
 
   const featureVectors = new Map<string, Record<RankingFeatureKey, number>>()
@@ -670,6 +787,17 @@ export async function recomputeAllClusterScores(
         ? (d.crossEncoderProb - 0.5) * 4
         : Math.max(-2, Math.min(2, semanticZ * 0.65))
 
+    // Relevance-gated amplification: source trust & community heat boost genuinely
+    // relevant stories without letting off-topic viral hits override interest relevance
+    const relAmp =
+      d.crossEncoderProb !== null
+        ? Math.max(0.15, d.crossEncoderProb)
+        : Math.max(0.15, Math.min(1, (d.rawSemantic - 0.22) / 0.32))
+    const rawTrustZ = zNormalize(d.rawTrust, trustStats)
+    const rawHeatZ = d.hasCommunityHeat
+      ? zNormalize(d.rawCorroborationHeat, heatStats)
+      : 0
+
     const features: Record<RankingFeatureKey, number> = {
       semanticRelevance: semanticZ * (d.bestTopic?.weight ?? 1),
       crossEncoderProb: crossFeature,
@@ -683,9 +811,9 @@ export async function recomputeAllClusterScores(
           : 0,
       // Distribution-aware anti-interest: penalize only above-corpus-mean matches (model-agnostic)
       antiInterest: antiVector ? Math.max(0, antiZ) : 0,
-      sourceTrust: zNormalize(d.rawTrust, trustStats),
+      sourceTrust: rawTrustZ > 0 ? rawTrustZ * relAmp : rawTrustZ,
       freshness: zNormalize(d.rawFreshness, freshStats),
-      corroborationHeat: zNormalize(d.rawCorroborationHeat, heatStats),
+      corroborationHeat: rawHeatZ > 0 ? rawHeatZ * relAmp : rawHeatZ,
     }
 
     featureVectors.set(d.id, features)
@@ -708,7 +836,7 @@ export async function recomputeAllClusterScores(
     negativeSamples: fittedModel.negativeSamples,
   })
 
-  // 7. Apply Strict Cross-Encoder Override Gate + Learned Score + Spread-Aware UCB1 & Persist
+  // 7. Apply Strict Cross-Encoder Override Gate + Staleness Gate + Learned Score + Spread-Aware UCB1 & Persist
   const useDistributionGate = drafts.length >= 10 && semanticStats.std > 0.01
   const useAntiDistGate = drafts.length >= 10 && antiStats.std > 0.01
 
@@ -728,7 +856,7 @@ export async function recomputeAllClusterScores(
     if (topics.length === 0 && d.feedback !== 1 && !d.saved) {
       isGated = 1
     } else if (topics.length > 0 && d.feedback !== 1 && !d.saved) {
-      if (d.mutedHit || strongAntiHit) {
+      if (d.mutedHit || strongAntiHit || d.ageDays > MAX_FEED_AGE_DAYS) {
         isGated = 1
       } else if (!d.bestTopic) {
         isGated = 1
@@ -892,7 +1020,7 @@ export async function recomputeAllClusterScores(
  */
 export async function runCrossEncoderBackgroundPass(
   appDb: AppDatabase,
-  maxPairsPerTopic = 40
+  maxPairsPerTopic = 50
 ): Promise<{ scoredPairs: number; modelId: string }> {
   if (crossEncoderInProgress) {
     return { scoredPairs: 0, modelId: DEFAULT_CROSS_ENCODER_MODEL }
@@ -923,6 +1051,7 @@ export async function runCrossEncoderBackgroundPass(
            c.id,
            c.representative_title,
            c.snippet,
+           c.published_at,
            ac.excerpt AS article_excerpt
          FROM clusters c
          LEFT JOIN articles_cache ac
@@ -935,9 +1064,11 @@ export async function runCrossEncoderBackgroundPass(
       id: string
       representative_title: string
       snippet: string
+      published_at: string
       article_excerpt: string | null
     }>
 
+    const nowMs = Date.now()
     const pending: Array<{
       topicId: string
       clusterId: string
@@ -947,17 +1078,33 @@ export async function runCrossEncoderBackgroundPass(
     }> = []
 
     for (const topic of topics) {
+      const compiled = compileTopicIntent(topic)
       const tVec = topicVecs.get(topic.id)?.vector
-      const ceQuery = buildCrossEncoderQuery(topic)
+      const facetVecEntries: Array<{ facet: CompiledFacet; vector: Float32Array }> =
+        []
+      for (let idx = 0; idx < compiled.facets.length; idx += 1) {
+        const vec = topicVecs.get(`${topic.id}::facet::${idx}`)?.vector
+        if (vec) facetVecEntries.push({ facet: compiled.facets[idx], vector: vec })
+      }
+      const fallbackQuery = buildCrossEncoderQuery(topic, compiled)
 
       const candidates: Array<{
         clusterId: string
         doc: string
+        query: string
         hash: string
         biSim: number
+        priority: number
       }> = []
 
       for (const r of clusterRows) {
+        const pubMs = new Date(String(r.published_at)).getTime()
+        const ageDays = Number.isNaN(pubMs)
+          ? 1
+          : Math.max(0, (nowMs - pubMs) / (24 * 3600000))
+        // Skip clusters beyond the 60-day staleness gate so Cross-Encoder capacity goes to fresh candidates
+        if (ageDays > MAX_FEED_AGE_DAYS) continue
+
         const doc = buildClusterEmbeddingText(
           r.representative_title,
           r.snippet ?? '',
@@ -966,13 +1113,43 @@ export async function runCrossEncoderBackgroundPass(
             articleExcerpt: r.article_excerpt,
           }
         )
+
+        const cVec = clusterVecs.get(r.id)?.vector
+        let biSim = 0
+        let ceQuery = fallbackQuery
+        if (tVec && cVec) {
+          const topicSim = cosineSimilarity(cVec, tVec)
+          let bestFacet: CompiledFacet | null = null
+          let maxFacetSim = -1
+          for (const entry of facetVecEntries) {
+            const fSim = cosineSimilarity(cVec, entry.vector)
+            if (fSim > maxFacetSim) {
+              maxFacetSim = fSim
+              bestFacet = entry.facet
+            }
+          }
+          biSim =
+            bestFacet !== null
+              ? 0.35 * topicSim + 0.65 * maxFacetSim
+              : topicSim
+          if (bestFacet) {
+            ceQuery = bestFacet.queryText
+          }
+        }
+
         const pairHash = buildCrossEncoderPairHash(ceQuery, doc)
         const cached = existingCE.get(`${topic.id}|${r.id}`)
         if (cached && cached.contentHash === pairHash) continue
 
-        const cVec = clusterVecs.get(r.id)?.vector
-        const biSim = tVec && cVec ? cosineSimilarity(cVec, tVec) : 0
-        candidates.push({ clusterId: r.id, doc, hash: pairHash, biSim })
+        const priority = biSim + (ageDays <= 14 ? 0.03 : 0)
+        candidates.push({
+          clusterId: r.id,
+          doc,
+          query: ceQuery,
+          hash: pairHash,
+          biSim,
+          priority,
+        })
       }
 
       // Rank- & distribution-aware recall: when corpus exceeds maxPairsPerTopic,
@@ -982,12 +1159,12 @@ export async function runCrossEncoderBackgroundPass(
         const meanBiSim = computeSeriesStats(candidates.map((c) => c.biSim)).mean
         shortlist = candidates.filter((c) => c.biSim >= meanBiSim)
       }
-      shortlist.sort((a, b) => b.biSim - a.biSim)
+      shortlist.sort((a, b) => b.priority - a.priority)
       for (const c of shortlist.slice(0, maxPairsPerTopic)) {
         pending.push({
           topicId: topic.id,
           clusterId: c.clusterId,
-          query: ceQuery,
+          query: c.query,
           document: c.doc,
           contentHash: c.hash,
         })

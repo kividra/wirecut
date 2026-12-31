@@ -7,6 +7,10 @@ export interface CatalogSourceTemplate {
   siteUrl: string
   tags: string[]
   recommendedStatus?: 'active' | 'trial'
+  /** Broad general-interest firehose (avoid auto-attaching to narrow research topics) */
+  broad?: boolean
+  /** Research-paper or academic lab source */
+  research?: boolean
 }
 
 export interface StarterTopicTemplate {
@@ -147,7 +151,7 @@ export const DEFAULT_MUTED_TERMS = [
 ]
 
 export const CLEAN_SOURCE_CATALOG: CatalogSourceTemplate[] = [
-  // Core Developer & Tech Communities
+  // Core Developer & Tech Communities (broad firehoses)
   {
     name: 'Hacker News (Frontpage)',
     connectorType: 'hackernews',
@@ -155,6 +159,7 @@ export const CLEAN_SOURCE_CATALOG: CatalogSourceTemplate[] = [
     siteUrl: 'https://news.ycombinator.com',
     tags: ['engineering', 'software', 'systems', 'ai', 'startup', 'open source', 'essay'],
     recommendedStatus: 'active',
+    broad: true,
   },
   {
     name: 'Lobsters (Hottest)',
@@ -163,6 +168,7 @@ export const CLEAN_SOURCE_CATALOG: CatalogSourceTemplate[] = [
     siteUrl: 'https://lobste.rs',
     tags: ['systems', 'programming', 'rust', 'linux', 'compiler', 'database', 'engineering'],
     recommendedStatus: 'active',
+    broad: true,
   },
   // High-Signal Technical Blogs (Clean RSS / Atom)
   {
@@ -172,14 +178,16 @@ export const CLEAN_SOURCE_CATALOG: CatalogSourceTemplate[] = [
     siteUrl: 'https://simonwillison.net',
     tags: ['ai', 'llm', 'sqlite', 'python', 'agents', 'open source', 'tooling'],
     recommendedStatus: 'active',
+    broad: true,
   },
   {
     name: 'Lil’Log (Lilian Weng)',
     connectorType: 'rss',
     urlOrQuery: 'https://lilianweng.github.io/index.xml',
     siteUrl: 'https://lilianweng.github.io',
-    tags: ['ai', 'llm', 'agents', 'machine learning', 'research', 'transformer'],
+    tags: ['ai', 'llm', 'agents', 'machine learning', 'research', 'transformer', 'generalization'],
     recommendedStatus: 'active',
+    research: true,
   },
   {
     name: 'Hugging Face Blog',
@@ -188,14 +196,16 @@ export const CLEAN_SOURCE_CATALOG: CatalogSourceTemplate[] = [
     siteUrl: 'https://huggingface.co/blog',
     tags: ['ai', 'llm', 'open source', 'inference', 'fine-tuning', 'embeddings'],
     recommendedStatus: 'trial',
+    broad: true,
   },
   {
     name: 'Sebastian Raschka — Ahead of AI',
     connectorType: 'rss',
     urlOrQuery: 'https://magazine.sebastianraschka.com/feed',
     siteUrl: 'https://magazine.sebastianraschka.com',
-    tags: ['ai', 'llm', 'transformer', 'research', 'machine learning'],
+    tags: ['ai', 'llm', 'transformer', 'research', 'machine learning', 'generalization'],
     recommendedStatus: 'trial',
+    research: true,
   },
   {
     name: 'Chip Huyen',
@@ -204,6 +214,7 @@ export const CLEAN_SOURCE_CATALOG: CatalogSourceTemplate[] = [
     siteUrl: 'https://huyenchip.com',
     tags: ['ai', 'llm', 'inference', 'systems', 'mlops'],
     recommendedStatus: 'trial',
+    broad: true,
   },
   {
     name: 'Dan Luu',
@@ -228,6 +239,7 @@ export const CLEAN_SOURCE_CATALOG: CatalogSourceTemplate[] = [
     siteUrl: 'https://eli.thegreenplace.net',
     tags: ['golang', 'compiler', 'systems', 'llm', 'programming', 'c++'],
     recommendedStatus: 'active',
+    broad: true,
   },
   {
     name: 'Mitchell Hashimoto',
@@ -292,6 +304,7 @@ export const CLEAN_SOURCE_CATALOG: CatalogSourceTemplate[] = [
     siteUrl: 'https://dynomight.net',
     tags: ['essay', 'science', 'ai', 'analysis', 'culture'],
     recommendedStatus: 'trial',
+    broad: true,
   },
   {
     name: 'Works in Progress',
@@ -300,6 +313,7 @@ export const CLEAN_SOURCE_CATALOG: CatalogSourceTemplate[] = [
     siteUrl: 'https://www.worksinprogress.news',
     tags: ['science', 'economics', 'history', 'energy', 'biotech', 'essay', 'policy'],
     recommendedStatus: 'trial',
+    broad: true,
   },
   {
     name: 'Ars Technica — Biz & IT / Science',
@@ -308,8 +322,28 @@ export const CLEAN_SOURCE_CATALOG: CatalogSourceTemplate[] = [
     siteUrl: 'https://arstechnica.com',
     tags: ['hardware', 'semiconductor', 'space', 'science', 'policy', 'open source'],
     recommendedStatus: 'trial',
+    broad: true,
   },
   // Clean Subreddits
+  {
+    name: 'r/MachineLearning',
+    connectorType: 'reddit',
+    urlOrQuery: 'r/MachineLearning',
+    siteUrl: 'https://www.reddit.com/r/MachineLearning/',
+    tags: [
+      'machine learning',
+      'research',
+      'paper',
+      'arxiv',
+      'generalization',
+      'llm',
+      'ai',
+      'deep learning',
+      'reinforcement learning',
+    ],
+    recommendedStatus: 'active',
+    research: true,
+  },
   {
     name: 'r/LocalLLaMA',
     connectorType: 'reddit',
@@ -317,6 +351,7 @@ export const CLEAN_SOURCE_CATALOG: CatalogSourceTemplate[] = [
     siteUrl: 'https://www.reddit.com/r/LocalLLaMA/',
     tags: ['llm', 'ai', 'inference', 'llama', 'open source', 'gpu'],
     recommendedStatus: 'trial',
+    broad: true,
   },
   {
     name: 'r/ExperiencedDevs',
@@ -325,6 +360,7 @@ export const CLEAN_SOURCE_CATALOG: CatalogSourceTemplate[] = [
     siteUrl: 'https://www.reddit.com/r/ExperiencedDevs/',
     tags: ['engineering', 'architecture', 'software', 'essay', 'debugging'],
     recommendedStatus: 'trial',
+    broad: true,
   },
   {
     name: 'r/Database',
@@ -334,14 +370,44 @@ export const CLEAN_SOURCE_CATALOG: CatalogSourceTemplate[] = [
     tags: ['database', 'postgres', 'sqlite', 'storage', 'distributed'],
     recommendedStatus: 'trial',
   },
-  // ArXiv Clean Research Feeds
+  // Curated Papers & ArXiv Research Feeds
   {
-    name: 'ArXiv — AI & Computation/Language',
+    name: 'Hugging Face Daily Papers',
     connectorType: 'arxiv',
-    urlOrQuery: 'cs.AI,cs.CL',
-    siteUrl: 'https://arxiv.org/list/cs.AI/recent',
-    tags: ['ai', 'llm', 'transformer', 'research', 'agents', 'benchmark'],
-    recommendedStatus: 'trial',
+    urlOrQuery: 'hf:daily',
+    siteUrl: 'https://huggingface.co/papers',
+    tags: [
+      'ai',
+      'llm',
+      'research',
+      'paper',
+      'arxiv',
+      'machine learning',
+      'generalization',
+      'reasoning',
+      'agents',
+      'recursive self-improvement',
+    ],
+    recommendedStatus: 'active',
+    research: true,
+  },
+  {
+    name: 'ArXiv — ML, AI & Computation/Language',
+    connectorType: 'arxiv',
+    urlOrQuery: 'cs.LG,cs.AI,cs.CL',
+    siteUrl: 'https://arxiv.org/list/cs.LG/recent',
+    tags: [
+      'ai',
+      'llm',
+      'machine learning',
+      'transformer',
+      'research',
+      'generalization',
+      'agents',
+      'benchmark',
+    ],
+    recommendedStatus: 'active',
+    research: true,
   },
   {
     name: 'ArXiv — Distributed Systems & Databases',
@@ -350,6 +416,7 @@ export const CLEAN_SOURCE_CATALOG: CatalogSourceTemplate[] = [
     siteUrl: 'https://arxiv.org/list/cs.DC/recent',
     tags: ['distributed', 'database', 'consensus', 'systems', 'performance'],
     recommendedStatus: 'trial',
+    research: true,
   },
   // GitHub Clean Search Feeds
   {
@@ -359,6 +426,7 @@ export const CLEAN_SOURCE_CATALOG: CatalogSourceTemplate[] = [
     siteUrl: 'https://github.com/trending',
     tags: ['open source', 'release', 'cli', 'tooling', 'llm', 'rust', 'sqlite'],
     recommendedStatus: 'trial',
+    broad: true,
   },
   // Bluesky Clean Public Feed
   {
@@ -368,6 +436,7 @@ export const CLEAN_SOURCE_CATALOG: CatalogSourceTemplate[] = [
     siteUrl: 'https://bsky.app',
     tags: ['systems', 'sqlite', 'llm', 'compiler', 'engineering', 'ai'],
     recommendedStatus: 'trial',
+    broad: true,
   },
   // Deep AI Research, Alignment & Self-Improvement Feeds
   {
@@ -377,15 +446,20 @@ export const CLEAN_SOURCE_CATALOG: CatalogSourceTemplate[] = [
     siteUrl: 'https://www.alignmentforum.org',
     tags: [
       'recursive self improvement',
+      'recursive self-improvement',
+      'self-improving',
       'ai alignment',
       'agi',
+      'generalization',
       'mechanistic interpretability',
       'superintelligence',
       'ai safety',
       'rlhf',
       'agents',
+      'research',
     ],
-    recommendedStatus: 'trial',
+    recommendedStatus: 'active',
+    research: true,
   },
   {
     name: 'LessWrong Curated',
@@ -394,6 +468,8 @@ export const CLEAN_SOURCE_CATALOG: CatalogSourceTemplate[] = [
     siteUrl: 'https://www.lesswrong.com',
     tags: [
       'recursive self improvement',
+      'recursive self-improvement',
+      'self-improving',
       'ai',
       'agi',
       'rationality',
@@ -403,6 +479,7 @@ export const CLEAN_SOURCE_CATALOG: CatalogSourceTemplate[] = [
       'essay',
     ],
     recommendedStatus: 'trial',
+    research: true,
   },
   {
     name: 'Google DeepMind Blog',
@@ -418,8 +495,10 @@ export const CLEAN_SOURCE_CATALOG: CatalogSourceTemplate[] = [
       'alphafold',
       'gemini',
       'research',
+      'generalization',
     ],
     recommendedStatus: 'trial',
+    research: true,
   },
   {
     name: 'OpenAI News',
@@ -428,6 +507,7 @@ export const CLEAN_SOURCE_CATALOG: CatalogSourceTemplate[] = [
     siteUrl: 'https://openai.com/news',
     tags: ['ai', 'llm', 'reasoning', 'agents', 'safety', 'research', 'openai'],
     recommendedStatus: 'trial',
+    broad: true,
   },
   {
     name: 'Interconnects (Nathan Lambert)',
@@ -442,8 +522,10 @@ export const CLEAN_SOURCE_CATALOG: CatalogSourceTemplate[] = [
       'reinforcement learning',
       'open weights',
       'reasoning',
+      'research',
     ],
     recommendedStatus: 'trial',
+    research: true,
   },
   {
     name: 'Transformer Circuits Thread',
@@ -457,8 +539,10 @@ export const CLEAN_SOURCE_CATALOG: CatalogSourceTemplate[] = [
       'ai',
       'neural networks',
       'research',
+      'generalization',
     ],
     recommendedStatus: 'trial',
+    research: true,
   },
   {
     name: 'BAIR Blog (UC Berkeley AI)',
@@ -470,9 +554,13 @@ export const CLEAN_SOURCE_CATALOG: CatalogSourceTemplate[] = [
       'reinforcement learning',
       'robotics',
       'self-improvement',
+      'recursive self-improvement',
       'agents',
       'machine learning',
+      'generalization',
+      'research',
     ],
     recommendedStatus: 'trial',
+    research: true,
   },
 ]

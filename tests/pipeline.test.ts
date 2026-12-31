@@ -1412,7 +1412,307 @@ describe('Wirecut Core Pipeline & API', () => {
       syncEngine.stop()
     }
   })
+
+  it('compiles research topics into domain-expanded facets, synthesizes ArXiv/HF/HN sources, and blocks broad firehoses', async () => {
+    const { compileTopicIntent } = await import('../server/pipeline/topicCompiler.ts')
+    const now = new Date().toISOString()
+
+    // 1. AI & LLM Research with "Generalization, RSI" expands RSI -> recursive self-improvement
+    const aiCompiled = compileTopicIntent({
+      id: 'topic-ai-research',
+      name: 'AI & LLM Research',
+      description: 'Generalization, RSI',
+      keywords: ['Generalization', 'RSI'],
+      weight: 1.2,
+      adaptiveThreshold: 0.34,
+      color: null,
+      enabled: true,
+      createdAt: now,
+    })
+
+    expect(aiCompiled.domain).toBe('ai_ml')
+    expect(aiCompiled.intent).toBe('research')
+    expect(aiCompiled.hasNarrowFocus).toBe(true)
+    expect(aiCompiled.facets.map((f) => f.canonical)).toContain('Generalization')
+    expect(aiCompiled.facets.map((f) => f.canonical)).toContain(
+      'recursive self-improvement'
+    )
+    expect(aiCompiled.expandedTopicText.toLowerCase()).toContain(
+      'recursive self-improvement'
+    )
+    expect(
+      aiCompiled.synthesizedSources.some(
+        (s) =>
+          s.connectorType === 'arxiv' &&
+          s.urlOrQuery.includes('cat:cs.LG') &&
+          s.urlOrQuery.toLowerCase().includes('recursive self-improvement')
+      )
+    ).toBe(true)
+    expect(
+      aiCompiled.synthesizedSources.some(
+        (s) => s.connectorType === 'arxiv' && s.urlOrQuery === 'hf:daily'
+      )
+    ).toBe(true)
+    expect(
+      aiCompiled.synthesizedSources.some(
+        (s) =>
+          s.connectorType === 'hackernews' &&
+          s.urlOrQuery.toLowerCase().includes('recursive self-improvement')
+      )
+    ).toBe(true)
+
+    // 2. Domain-contextual disambiguation: "RSI" under Finance expands to "relative strength index"
+    const finCompiled = compileTopicIntent({
+      id: 'topic-fin',
+      name: 'Stock Trading & Markets',
+      description: 'RSI, macroeconomics',
+      keywords: ['RSI'],
+      weight: 1.0,
+      adaptiveThreshold: 0.34,
+      color: null,
+      enabled: true,
+      createdAt: now,
+    })
+    expect(finCompiled.domain).toBe('finance')
+    expect(finCompiled.facets.map((f) => f.canonical)).toContain(
+      'relative strength index'
+    )
+    expect(finCompiled.expandedTopicText.toLowerCase()).not.toContain(
+      'recursive self-improvement'
+    )
+
+    // 3. Provisioning for ONLY "AI & LLM Research" ("Generalization, RSI") enforces specificity guard
+    const appDb = new AppDatabase(':memory:')
+    const { app, syncEngine } = createServerApp(appDb)
+    try {
+      const res = await app.request('/api/onboarding/complete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          topics: [
+            {
+              name: 'AI & LLM Research',
+              description: 'Generalization, RSI',
+              keywords: ['Generalization', 'RSI'],
+              enabled: true,
+            },
+          ],
+        }),
+      })
+      expect(res.status).toBe(200)
+      const json = (await res.json()) as {
+        sources: Array<{ name: string; connectorType: string; urlOrQuery: string }>
+      }
+
+      // Compiled paper + discussion sources exist
+      expect(
+        json.sources.some(
+          (s) =>
+            s.connectorType === 'arxiv' &&
+            s.urlOrQuery.toLowerCase().includes('generalization')
+        )
+      ).toBe(true)
+      expect(
+        json.sources.some(
+          (s) =>
+            s.connectorType === 'arxiv' &&
+            s.urlOrQuery.toLowerCase().includes('recursive self-improvement')
+        )
+      ).toBe(true)
+      expect(
+        json.sources.some(
+          (s) => s.connectorType === 'arxiv' && s.urlOrQuery === 'hf:daily'
+        )
+      ).toBe(true)
+
+      // Broad general-interest firehoses MUST NOT drown out a narrow research topic
+      expect(json.sources.some((s) => s.urlOrQuery === 'top')).toBe(false)
+      expect(json.sources.some((s) => s.name === 'OpenAI News')).toBe(false)
+      expect(json.sources.some((s) => s.name === 'Simon Willison')).toBe(false)
+      expect(json.sources.some((s) => s.name === 'Chip Huyen')).toBe(false)
+    } finally {
+      syncEngine.stop()
+    }
+  })
+
+  it('automatically upgrades existing narrow research topics on DB reopen by adding compiled sources and muting legacy broad firehoses', async () => {
+    const fs = await import('node:fs')
+    const os = await import('node:os')
+    const path = await import('node:path')
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wirecut-upgrade-'))
+    const dbPath = path.join(tmpDir, 'wirecut.db')
+
+    try {
+      // Simulate pre-upgrade DB: AI & LLM Research topic with legacy broad HN Frontpage attached
+      const db1 = new AppDatabase(dbPath)
+      const existingTopics = db1.listTopics()
+      for (const t of existingTopics) db1.deleteTopic(t.id)
+      const topic = db1.upsertTopic({
+        name: 'AI & LLM Research',
+        description: 'Generalization, RSI',
+        keywords: ['Generalization', 'RSI'],
+        enabled: true,
+      })
+      // Remove compiled ArXiv sources and manually attach legacy broad HN Frontpage
+      db1.db
+        .prepare("DELETE FROM sources WHERE connector_type = 'arxiv'")
+        .run()
+      db1.upsertSource({
+        connectorType: 'hackernews',
+        name: 'Hacker News (Frontpage)',
+        urlOrQuery: 'top',
+        siteUrl: 'https://news.ycombinator.com',
+        topicId: topic.id,
+        status: 'active',
+        trustScore: 0.72,
+      })
+      db1.db.close()
+
+      // Reopen DB -> startup migration reconciles sources automatically
+      const db2 = new AppDatabase(dbPath)
+      const sources = db2.listSources()
+      const hnTop = sources.find(
+        (s) => s.connectorType === 'hackernews' && s.urlOrQuery === 'top'
+      )
+      expect(hnTop?.status).toBe('muted')
+      expect(
+        sources.some(
+          (s) =>
+            s.connectorType === 'arxiv' &&
+            s.urlOrQuery.toLowerCase().includes('recursive self-improvement') &&
+            s.status === 'active'
+        )
+      ).toBe(true)
+      expect(
+        sources.some(
+          (s) =>
+            s.connectorType === 'arxiv' &&
+            s.urlOrQuery === 'hf:daily' &&
+            s.status === 'active'
+        )
+      ).toBe(true)
+      db2.db.close()
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
+    }
+  })
+
+  it('ranks fresh focus-facet papers above generic high-point news and gates stories older than 60 days', async () => {
+    const appDb = new AppDatabase(':memory:')
+    // Start clean with ONLY "AI & LLM Research" ("Generalization, RSI")
+    for (const t of appDb.listTopics()) {
+      appDb.deleteTopic(t.id)
+    }
+    const researchTopic = appDb.upsertTopic({
+      name: 'AI & LLM Research',
+      description: 'Generalization, RSI',
+      keywords: ['Generalization', 'RSI'],
+      enabled: true,
+    })
+
+    const arxivSrc = appDb
+      .listSources()
+      .find(
+        (s) =>
+          s.connectorType === 'arxiv' &&
+          s.urlOrQuery.toLowerCase().includes('generalization')
+      )!
+    expect(arxivSrc).toBeDefined()
+
+    const hnSrc = appDb.upsertSource({
+      connectorType: 'hackernews',
+      name: 'HN Discussions: AI Research',
+      urlOrQuery: 'search:ai research',
+      siteUrl: 'https://news.ycombinator.com',
+      topicId: researchTopic.id,
+      status: 'active',
+      trustScore: 0.78,
+    })
+
+    const nowMs = Date.now()
+    const hoursAgo = (h: number) => new Date(nowMs - h * 3600 * 1000).toISOString()
+    const daysAgo = (d: number) => new Date(nowMs - d * 24 * 3600 * 1000).toISOString()
+
+    // 1. Fresh ArXiv paper directly on Recursive Self-Improvement (0 community points!)
+    ingestSourceItems(appDb, arxivSrc, [
+      {
+        externalId: 'arxiv-rsi-fresh',
+        url: 'https://arxiv.org/abs/2612.90001',
+        title:
+          '[Paper] Recursive Self-Improvement in Language Models via Self-Play Verification',
+        snippet:
+          'We study recursive self-improvement where self-improving AI agents iteratively synthesize verifiable training curricula and improve reasoning accuracy without human labels.',
+        publishedAt: hoursAgo(6),
+      },
+      // 2. Fresh ArXiv paper directly on Out-of-Distribution Generalization (0 points)
+      {
+        externalId: 'arxiv-gen-fresh',
+        url: 'https://arxiv.org/abs/2612.90002',
+        title:
+          '[Paper] Compositional and Out-of-Distribution Generalization in Transformer Grokking',
+        snippet:
+          'Theoretical and empirical study of generalization bounds, grokking phase transitions, and out-of-distribution generalization in neural networks.',
+        publishedAt: hoursAgo(12),
+      },
+      // 3. Stale 95-day-old paper (must be hard-gated by the 60-day staleness gate!)
+      {
+        externalId: 'arxiv-stale-95d',
+        url: 'https://arxiv.org/abs/2609.00001',
+        title:
+          '[Paper] Recursive Self-Improvement and Generalization Survey (Old Archive)',
+        snippet:
+          'Survey on recursive self-improvement and out-of-distribution generalization published over three months ago.',
+        publishedAt: daysAgo(95),
+      },
+    ])
+
+    // 4. Generic high-point HN AI startup/product news (high points + high source trust, off-facet)
+    ingestSourceItems(appDb, hnSrc, [
+      {
+        externalId: 'hn-generic-product',
+        url: 'https://news.example.org/ai-pricing-tier',
+        title: 'AI Startup Announces New Enterprise Billing Tier and Dark Mode Dashboard',
+        snippet:
+          'The enterprise software company launched a redesigned billing dashboard, seat pricing discounts, and Slack webhook alerts for customer support teams.',
+        publishedAt: hoursAgo(4),
+        scorePoints: 640,
+        commentCount: 280,
+      },
+    ])
+
+    await recomputeAllClusterScores(appDb)
+
+    const visible = appDb.queryClusters({})
+    const allClusters = appDb.queryClusters({ includeGated: true })
+
+    // The 95-day-old post must be gated out of the active stream
+    const staleCluster = allClusters.find((c) =>
+      c.representativeTitle.includes('Old Archive')
+    )
+    expect(staleCluster?.isGated).toBe(true)
+    expect(visible.some((c) => c.id === staleCluster?.id)).toBe(false)
+
+    // Both fresh RSI & Generalization papers must appear in visible stream AND outrank generic product news
+    const rsiCluster = allClusters.find((c) =>
+      c.representativeTitle.includes('Recursive Self-Improvement in Language Models')
+    )
+    const genCluster = allClusters.find((c) =>
+      c.representativeTitle.includes('Out-of-Distribution Generalization')
+    )
+    const genericCluster = allClusters.find((c) =>
+      c.representativeTitle.includes('Enterprise Billing Tier')
+    )
+
+    expect(rsiCluster).toBeDefined()
+    expect(genCluster).toBeDefined()
+    expect(genericCluster).toBeDefined()
+    expect(rsiCluster!.isGated).toBe(false)
+    expect(genCluster!.isGated).toBe(false)
+    expect(rsiCluster!.finalScore).toBeGreaterThan(genericCluster!.finalScore)
+    expect(genCluster!.finalScore).toBeGreaterThan(genericCluster!.finalScore)
+  })
 })
+
 
 
 

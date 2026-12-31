@@ -29,6 +29,7 @@ import {
   DEFAULT_MUTED_TERMS,
   STARTER_TOPICS,
 } from './catalog.ts'
+import { compileTopicIntent } from '../pipeline/topicCompiler.ts'
 
 export class AppDatabase {
   public readonly db: DatabaseSync
@@ -58,6 +59,7 @@ export class AppDatabase {
     `)
     this.migrate()
     this.ensureSeeded()
+    this.reconcileCompiledResearchSources()
   }
 
   public transaction<T>(fn: () => T): T {
@@ -280,7 +282,7 @@ export class AppDatabase {
         'UPDATE clusters SET primary_topic_id = ? WHERE primary_topic_id = ?'
       )
       const delTopicEmb = this.db.prepare(
-        "DELETE FROM embeddings WHERE entity_type = 'topic' AND entity_id = ?"
+        "DELETE FROM embeddings WHERE entity_type = 'topic' AND (entity_id = ? OR entity_id LIKE ?)"
       )
       const delTopicCe = this.db.prepare(
         'DELETE FROM cross_encoder_scores WHERE topic_id = ?'
@@ -290,11 +292,119 @@ export class AppDatabase {
       for (const { dupId, keeperId } of duplicates) {
         repointSources.run(keeperId, dupId)
         repointClusters.run(keeperId, dupId)
-        delTopicEmb.run(dupId)
+        delTopicEmb.run(dupId, `${dupId}::facet::%`)
         delTopicCe.run(dupId)
         delTopic.run(dupId)
       }
     })
+  }
+
+  /**
+   * Idempotent upgrade migration for existing user databases:
+   * - Ensures every enabled narrow research topic has its compiled facet-targeted
+   *   ArXiv, Hugging Face Daily Papers, and HN paper-discussion sources provisioned.
+   * - Mutes legacy unpinned, unengaged broad firehose catalog sources attached to
+   *   narrow research topics so they stop drowning out focused research papers.
+   */
+  private reconcileCompiledResearchSources(): void {
+    const enabledTopics = this.listTopics().filter((t) => t.enabled)
+    if (enabledTopics.length === 0) return
+
+    const broadCatalogKeys = new Set(
+      CLEAN_SOURCE_CATALOG.filter((e) => e.broad).map(
+        (e) => `${e.connectorType}|${e.urlOrQuery}`
+      )
+    )
+    const broadCatalogTagsByKey = new Map(
+      CLEAN_SOURCE_CATALOG.filter((e) => e.broad).map((e) => [
+        `${e.connectorType}|${e.urlOrQuery}`,
+        e.tags,
+      ])
+    )
+
+    const narrowResearchTopics: Array<{
+      topic: Topic
+      compiled: ReturnType<typeof compileTopicIntent>
+    }> = []
+    for (const topic of enabledTopics) {
+      const compiled = compileTopicIntent(topic)
+      if (compiled.intent === 'research' && compiled.hasNarrowFocus) {
+        narrowResearchTopics.push({ topic, compiled })
+      }
+    }
+
+    if (narrowResearchTopics.length === 0) return
+
+    // Provision any missing compiled facet sources (idempotent via connector_type + url_or_query)
+    this.provisionCatalogForTopics(narrowResearchTopics.map((n) => n.topic))
+
+    const GENERIC_BROAD_TAGS = new Set([
+      'ai',
+      'llm',
+      'ml',
+      'research',
+      'software',
+      'engineering',
+      'systems',
+      'science',
+      'tech',
+      'technology',
+      'startup',
+      'essay',
+      'open source',
+      'papers',
+      'news',
+    ])
+
+    // Mute legacy unpinned, zero-engagement broad catalog firehoses attached solely to narrow research topics
+    const muteStmt = this.db.prepare(
+      "UPDATE sources SET status = 'muted' WHERE id = ?"
+    )
+    for (const { topic, compiled } of narrowResearchTopics) {
+      const facetBag = compiled.facets
+        .flatMap((f) => [f.raw, ...f.expandedTerms])
+        .join(' ')
+      const linked = this.db
+        .prepare(
+          "SELECT id, connector_type, url_or_query, status, stats_json FROM sources WHERE topic_id = ? AND status NOT IN ('pinned', 'muted')"
+        )
+        .all(topic.id) as Array<{
+        id: string
+        connector_type: string
+        url_or_query: string
+        status: string
+        stats_json: string | null
+      }>
+
+      for (const s of linked) {
+        const key = `${s.connector_type}|${s.url_or_query}`
+        if (!broadCatalogKeys.has(key)) continue
+
+        // Keep only if a specific (non-generic) catalog tag directly matches one of the topic's focus facets
+        const tags = broadCatalogTagsByKey.get(key) ?? []
+        if (
+          facetBag &&
+          tags.some(
+            (tag) =>
+              !GENERIC_BROAD_TAGS.has(tag.toLowerCase()) &&
+              matchesWholePhrase(facetBag, tag)
+          )
+        ) {
+          continue
+        }
+
+        try {
+          const stats = JSON.parse(s.stats_json ?? '{}') as Partial<SourceStats>
+          if (Number(stats.upvotes ?? 0) > 0 || Number(stats.saves ?? 0) > 0) {
+            continue
+          }
+        } catch {
+          // treat malformed stats as zero engagement
+        }
+
+        muteStmt.run(s.id)
+      }
+    }
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -419,38 +529,30 @@ export class AppDatabase {
 
     const created: Source[] = []
     const now = new Date().toISOString()
+    const compiledByTopic = new Map(
+      activeTopics.map((t) => [t.id, compileTopicIntent(t)])
+    )
 
-    for (const entry of CLEAN_SOURCE_CATALOG) {
-      let bestTopic: Topic | null = null
-      let bestOverlap = 0
-
-      for (const topic of activeTopics) {
-        const needleBag = `${topic.name} ${topic.description} ${topic.keywords.join(' ')}`
-        let overlap = 0
-        for (const tag of entry.tags) {
-          if (matchesWholePhrase(needleBag, tag)) {
-            overlap += 1
-          }
-        }
-        if (overlap > bestOverlap) {
-          bestOverlap = overlap
-          bestTopic = topic
-        }
-      }
-
-      if (bestOverlap === 0) continue
-
+    const insertSourceIfNew = (params: {
+      connectorType: ConnectorType
+      name: string
+      urlOrQuery: string
+      siteUrl: string
+      topicId: string | null
+      status: SourceStatus
+      trustScore: number
+      discoveryReason?: string
+    }): Source | null => {
       const existing = this.db
         .prepare(
           'SELECT id FROM sources WHERE connector_type = ? AND url_or_query = ?'
         )
-        .get(entry.connectorType, entry.urlOrQuery) as { id: string } | undefined
-
-      if (existing) continue
+        .get(params.connectorType, params.urlOrQuery) as
+        | { id: string }
+        | undefined
+      if (existing) return null
 
       const id = crypto.randomUUID()
-      const status: SourceStatus = entry.recommendedStatus ?? 'trial'
-      const trust = status === 'active' ? 0.72 : 0.55
       const initialStats: SourceStats = {
         itemsFetched: 0,
         upvotes: 0,
@@ -464,28 +566,158 @@ export class AppDatabase {
         .prepare(
           `INSERT INTO sources (
             id, connector_type, name, url_or_query, site_url, topic_id,
-            status, trust_score, stats_json, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            status, trust_score, stats_json, discovery_reason, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           id,
-          entry.connectorType,
-          entry.name,
-          entry.urlOrQuery,
-          entry.siteUrl,
-          bestTopic?.id ?? null,
-          status,
-          trust,
+          params.connectorType,
+          params.name,
+          params.urlOrQuery,
+          params.siteUrl,
+          params.topicId,
+          params.status,
+          params.trustScore,
           JSON.stringify(initialStats),
+          params.discoveryReason ?? null,
           now
         )
 
-      const added = this.getSourceById(id)
+      return this.getSourceById(id)
+    }
+
+    // 1. Provision high-precision compiled sources per topic (ArXiv facet queries, HF Daily Papers, HN discussions)
+    for (const topic of activeTopics) {
+      const compiled = compiledByTopic.get(topic.id)!
+      for (const spec of compiled.synthesizedSources) {
+        const added = insertSourceIfNew({
+          connectorType: spec.connectorType,
+          name: spec.name,
+          urlOrQuery: spec.urlOrQuery,
+          siteUrl: spec.siteUrl,
+          topicId: topic.id,
+          status: spec.status,
+          trustScore: spec.trustScore,
+          discoveryReason: spec.discoveryReason,
+        })
+        if (added) created.push(added)
+      }
+    }
+
+    // 2. Match curated catalog sources against compiled expanded topic text with specificity guard
+    const catalogCandidates: Array<{
+      entry: (typeof CLEAN_SOURCE_CATALOG)[number]
+      bestTopic: Topic
+      score: number
+      narrowResearch: boolean
+    }> = []
+
+    const GENERIC_BROAD_TAGS = new Set([
+      'ai',
+      'llm',
+      'ml',
+      'research',
+      'software',
+      'engineering',
+      'systems',
+      'science',
+      'tech',
+      'technology',
+      'startup',
+      'essay',
+      'open source',
+      'papers',
+      'news',
+    ])
+
+    for (const entry of CLEAN_SOURCE_CATALOG) {
+      let bestTopic: Topic | null = null
+      let bestScore = 0
+      let bestNarrowResearch = false
+
+      for (const topic of activeTopics) {
+        const compiled = compiledByTopic.get(topic.id)!
+        const isNarrowResearch =
+          compiled.intent === 'research' && compiled.hasNarrowFocus
+        const facetBag = compiled.facets
+          .flatMap((f) => [f.raw, ...f.expandedTerms])
+          .join(' ')
+        const fullBag = `${topic.name} ${topic.description} ${topic.keywords.join(
+          ' '
+        )} ${compiled.expandedTopicText}`
+
+        let facetOverlap = 0
+        let broadOverlap = 0
+        for (const tag of entry.tags) {
+          if (
+            facetBag &&
+            !GENERIC_BROAD_TAGS.has(tag.toLowerCase()) &&
+            matchesWholePhrase(facetBag, tag)
+          ) {
+            facetOverlap += 1
+          }
+          if (matchesWholePhrase(fullBag, tag)) {
+            broadOverlap += 1
+          }
+        }
+
+        if (broadOverlap === 0 && facetOverlap === 0) continue
+
+        // Specificity guard: never drown narrow research topics in broad general-interest firehoses
+        // unless the source explicitly matches one of the user's focus facets
+        if (isNarrowResearch) {
+          if (entry.broad && facetOverlap === 0) continue
+          if (!entry.research && facetOverlap === 0) continue
+        }
+
+        const score =
+          facetOverlap * 3 +
+          broadOverlap +
+          (compiled.intent === 'research' && entry.research ? 1 : 0)
+
+        if (score > bestScore) {
+          bestScore = score
+          bestTopic = topic
+          bestNarrowResearch = isNarrowResearch
+        }
+      }
+
+      if (bestTopic && bestScore > 0) {
+        catalogCandidates.push({
+          entry,
+          bestTopic,
+          score: bestScore,
+          narrowResearch: bestNarrowResearch,
+        })
+      }
+    }
+
+    // Prioritize highest-relevance catalog matches and cap extra catalog feeds on narrow research topics
+    catalogCandidates.sort((a, b) => b.score - a.score)
+    const narrowCatalogCounts = new Map<string, number>()
+
+    for (const candidate of catalogCandidates) {
+      if (candidate.narrowResearch) {
+        const count = narrowCatalogCounts.get(candidate.bestTopic.id) ?? 0
+        if (count >= 5) continue
+        narrowCatalogCounts.set(candidate.bestTopic.id, count + 1)
+      }
+
+      const status: SourceStatus = candidate.entry.recommendedStatus ?? 'trial'
+      const trust = status === 'active' ? 0.72 : 0.55
+      const added = insertSourceIfNew({
+        connectorType: candidate.entry.connectorType,
+        name: candidate.entry.name,
+        urlOrQuery: candidate.entry.urlOrQuery,
+        siteUrl: candidate.entry.siteUrl,
+        topicId: candidate.bestTopic.id,
+        status,
+        trustScore: trust,
+      })
       if (added) created.push(added)
     }
 
-    // Also auto-provision focused HN Algolia search queries for custom user topics
-    // that didn't match at least 2 catalog feeds
+    // 3. Fallback HN Algolia search query for topics that still have fewer than 2 linked sources
     for (const topic of activeTopics) {
       const linkedCount = (
         this.db
@@ -501,29 +733,27 @@ export class AppDatabase {
           .get(topic.id)
         if (hasTopicHn) continue
 
+        const compiled = compiledByTopic.get(topic.id)!
         const topTerms =
-          topic.keywords.length > 0
+          compiled.facets.length > 0
+            ? compiled.facets
+                .slice(0, 3)
+                .map((f) => f.canonical)
+                .join(' OR ')
+            : topic.keywords.length > 0
             ? topic.keywords.slice(0, 3).join(' OR ')
             : topic.name
         const query = `search:${topTerms}`
-        const exists = this.db
-          .prepare(
-            'SELECT id FROM sources WHERE connector_type = ? AND url_or_query = ?'
-          )
-          .get('hackernews', query)
-
-        if (!exists) {
-          const added = this.upsertSource({
-            connectorType: 'hackernews',
-            name: `HN Search: ${topic.name}`,
-            urlOrQuery: query,
-            siteUrl: 'https://hn.algolia.com',
-            topicId: topic.id,
-            status: 'trial',
-            trustScore: 0.55,
-          })
-          created.push(added)
-        }
+        const added = insertSourceIfNew({
+          connectorType: 'hackernews',
+          name: `HN Search: ${topic.name}`,
+          urlOrQuery: query,
+          siteUrl: 'https://hn.algolia.com',
+          topicId: topic.id,
+          status: 'trial',
+          trustScore: 0.55,
+        })
+        if (added) created.push(added)
       }
     }
 
@@ -932,8 +1162,10 @@ export class AppDatabase {
 
     this.db.prepare('DELETE FROM topics WHERE id = ?').run(id)
     this.db
-      .prepare("DELETE FROM embeddings WHERE entity_type = 'topic' AND entity_id = ?")
-      .run(id)
+      .prepare(
+        "DELETE FROM embeddings WHERE entity_type = 'topic' AND (entity_id = ? OR entity_id LIKE ?)"
+      )
+      .run(id, `${id}::facet::%`)
     this.db
       .prepare('DELETE FROM cross_encoder_scores WHERE topic_id = ?')
       .run(id)

@@ -9,6 +9,7 @@ import {
 import type { AppDatabase } from '../db/database.ts'
 import { ingestSourceItems } from './clusterer.ts'
 import { scheduleRecomputeClusterScores } from './ranker.ts'
+import { compileTopicIntent } from './topicCompiler.ts'
 
 const xmlParser = new XMLParser({
   ignoreAttributes: false,
@@ -37,7 +38,10 @@ export async function digDeeperForStream(
   deepPageCursor.set(cursorKey, page + 1)
 
   const primaryTopic = targetTopics[0]
-  const cleanPrimaryPhrase = primaryTopic.name.replace(/[^\w\s-]/g, '').trim()
+  const primaryCompiled = compileTopicIntent(primaryTopic)
+  const cleanPrimaryPhrase =
+    primaryCompiled.facets[0]?.canonical ??
+    primaryTopic.name.replace(/[^\w\s-]/g, '').trim()
 
   // Attribute deep-fetched items to existing topic-scoped or active sources without
   // silently injecting unrelated default HN frontpage or ArXiv AI feeds
@@ -74,27 +78,39 @@ export async function digDeeperForStream(
       status: 'trial',
     })
 
-  const queries = targetTopics.slice(0, 3).map((t) => ({
-    topic: t,
-    phrase: t.name.replace(/[^\w\s-]/g, '').trim(),
-    terms:
-      t.keywords.length > 0
-        ? t.keywords.slice(0, 3).join(' ')
-        : t.name.replace(/[^\w\s-]/g, '').trim(),
-  }))
+  const queries = targetTopics.slice(0, 3).map((t) => {
+    const compiled = compileTopicIntent(t)
+    const activeFacet =
+      compiled.facets.length > 0
+        ? compiled.facets[(page - 1) % compiled.facets.length]
+        : null
+    const arxivSpec = compiled.synthesizedSources.find(
+      (s) => s.connectorType === 'arxiv' && s.urlOrQuery !== 'hf:daily'
+    )
+    const fallbackPhrase = t.name.replace(/[^\w\s-]/g, '').trim()
+    return {
+      topic: t,
+      phrase: activeFacet?.canonical ?? fallbackPhrase,
+      terms:
+        activeFacet?.expandedTerms.slice(0, 2).join(' ') ??
+        (t.keywords.length > 0 ? t.keywords.slice(0, 3).join(' ') : fallbackPhrase),
+      arxivQuery: arxivSpec?.urlOrQuery ?? null,
+    }
+  })
 
   const hnItems: RawFetchedItem[] = []
   const arxivItems: RawFetchedItem[] = []
+  const minHnUnix = Math.floor((Date.now() - 45 * 24 * 3600 * 1000) / 1000)
 
   // Fetch deeper pages from HN Algolia & ArXiv in parallel!
   await Promise.all([
     ...queries.map(async (q) => {
       try {
-        // Alternate between phrase search and broader keyword search as page grows
+        // Alternate between compiled facet phrase and expanded terms as page grows
         const queryStr = page % 2 === 1 ? q.phrase : q.terms
         const url = `https://hn.algolia.com/api/v1/search?query=${encodeURIComponent(
           queryStr
-        )}&tags=story&numericFilters=points>5&hitsPerPage=25&page=${page}`
+        )}&tags=story&numericFilters=created_at_i>${minHnUnix},points>3&hitsPerPage=25&page=${page}`
         const res = await cleanHttpFetch(url, {
           accept: 'application/json',
           timeoutMs: 8000,
@@ -128,13 +144,16 @@ export async function digDeeperForStream(
     ...queries.slice(0, 2).map(async (q) => {
       try {
         const start = page * 15
-        const terms = q.terms
-          .split(/\s+/)
-          .filter(Boolean)
-          .slice(0, 3)
-          .map((t) => `all:${encodeURIComponent(t)}`)
-        if (terms.length === 0) return
-        const searchQ = terms.join('+AND+')
+        let searchQ = q.arxivQuery ? encodeURIComponent(q.arxivQuery) : ''
+        if (!searchQ) {
+          const terms = q.terms
+            .split(/\s+/)
+            .filter(Boolean)
+            .slice(0, 3)
+            .map((t) => `all:${encodeURIComponent(t)}`)
+          if (terms.length === 0) return
+          searchQ = terms.join('+AND+')
+        }
         const url = `https://export.arxiv.org/api/query?search_query=${searchQ}&sortBy=submittedDate&sortOrder=descending&start=${start}&max_results=15`
         const res = await cleanHttpFetch(url, {
           accept: 'application/atom+xml',

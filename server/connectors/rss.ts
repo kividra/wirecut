@@ -226,6 +226,9 @@ export function parseFeedPayload(
   throw new Error('Unrecognized RSS/Atom/JSON feed structure')
 }
 
+const MAX_RSS_RECENT_MS = 45 * 24 * 3600 * 1000
+const MAX_RSS_FALLBACK_MS = 120 * 24 * 3600 * 1000
+
 export async function fetchRssSource(
   source: Source
 ): Promise<FetchSourceResponse> {
@@ -244,10 +247,32 @@ export async function fetchRssSource(
   const text = await res.text()
   const parsed = parseFeedPayload(text, source.urlOrQuery)
 
+  // Drop stale multi-year archive entries that many blogs keep in their Atom/RSS XML
+  const nowMs = Date.now()
+  const recentItems = parsed.items.filter((it) => {
+    const t = new Date(it.publishedAt).getTime()
+    return Number.isNaN(t) || nowMs - t <= MAX_RSS_RECENT_MS
+  })
+
+  let filteredItems = recentItems
+  if (filteredItems.length === 0) {
+    // Slow-cadence research blogs: keep at most 3 posts up to 120 days old
+    filteredItems = parsed.items
+      .filter((it) => {
+        const t = new Date(it.publishedAt).getTime()
+        return !Number.isNaN(t) && nowMs - t <= MAX_RSS_FALLBACK_MS
+      })
+      .sort(
+        (a, b) =>
+          new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime()
+      )
+      .slice(0, 3)
+  }
+
   return {
     etag: res.headers.get('etag'),
     lastModified: res.headers.get('last-modified'),
-    items: parsed.items,
+    items: filteredItems,
   }
 }
 

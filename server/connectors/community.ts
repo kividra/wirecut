@@ -30,14 +30,34 @@ export async function fetchHackerNewsSource(
     endpoint =
       'https://hn.algolia.com/api/v1/search?tags=story&numericFilters=points>120&hitsPerPage=35'
   } else {
-    const searchTerms = q
-      .replace(/^search:/i, '')
-      .replace(/\s+OR\s+/gi, ' ')
-      .trim()
+    const rawSearch = q.replace(/^search:/i, '').trim()
     const minUnix = Math.floor((Date.now() - 30 * 24 * 3600 * 1000) / 1000)
-    endpoint = `https://hn.algolia.com/api/v1/search?query=${encodeURIComponent(
-      searchTerms
-    )}&tags=story&numericFilters=created_at_i>${minUnix},points>2&hitsPerPage=25`
+    // Algolia ignores literal "OR" and treats space-separated words as strict AND.
+    // Convert "primary anchor1 OR anchor2" or "term1 OR term2" cleanly using optionalWords.
+    if (/\s+OR\s+/i.test(rawSearch)) {
+      const parts = rawSearch
+        .split(/\s+OR\s+/i)
+        .map((s) => s.trim())
+        .filter(Boolean)
+      const firstWords = parts[0]?.split(/\s+/).filter(Boolean) ?? []
+      const optionalList = parts.flatMap((p) =>
+        p.replace(/"/g, '').split(/\s+/).filter(Boolean)
+      )
+      const cleanQuery = parts.join(' ')
+      const optionalParam =
+        firstWords.length > 1
+          ? optionalList.slice(1).join(',')
+          : optionalList.join(',')
+      endpoint = `https://hn.algolia.com/api/v1/search?query=${encodeURIComponent(
+        cleanQuery
+      )}&optionalWords=${encodeURIComponent(
+        optionalParam
+      )}&tags=story&numericFilters=created_at_i>${minUnix},points>2&hitsPerPage=25`
+    } else {
+      endpoint = `https://hn.algolia.com/api/v1/search?query=${encodeURIComponent(
+        rawSearch
+      )}&tags=story&numericFilters=created_at_i>${minUnix},points>2&hitsPerPage=25`
+    }
   }
 
   const res = await cleanHttpFetch(endpoint, {
@@ -336,28 +356,90 @@ export async function fetchBlueskySource(
   return { items }
 }
 
-// 6. ArXiv Clean CDN RSS + Atom API Fallback
+// 6. ArXiv Clean CDN RSS + Structured Atom API + Hugging Face Daily Papers
 export async function fetchArxivSource(
   source: Source
 ): Promise<FetchSourceResponse> {
   const q = source.urlOrQuery.trim()
 
-  // Extract category codes like cs.AI, cs.CL, cs.DC, cs.DB for fast rss.arxiv.org CDN feeds
-  const catMatches = Array.from(
-    q.matchAll(/\b([a-z\-]+\.[A-Z]{2})\b/g),
-    (m) => m[1]
-  )
+  // 6a. Curated Hugging Face Daily Papers (links to canonical arxiv.org/abs/<id> so discussions coalesce)
+  if (q === 'hf:daily' || q.startsWith('hf:')) {
+    const res = await cleanHttpFetch(
+      'https://huggingface.co/api/daily_papers?limit=40',
+      {
+        accept: 'application/json',
+        timeoutMs: 12000,
+      }
+    )
+    if (!res.ok) throw new Error(`HF Daily Papers HTTP ${res.status}`)
 
-  if (catMatches.length > 0) {
+    const rows = (await res.json()) as Array<{
+      title?: string
+      summary?: string
+      publishedAt?: string
+      numComments?: number
+      paper?: {
+        id?: string
+        title?: string
+        summary?: string
+        ai_summary?: string
+        publishedAt?: string
+        upvotes?: number
+        authors?: Array<{ name?: string }>
+      }
+    }>
+
+    const items: RawFetchedItem[] = []
+    for (const row of Array.isArray(rows) ? rows : []) {
+      const paper = row.paper
+      const arxivId = String(paper?.id ?? '').trim()
+      const rawTitle = stripHtmlToSnippet(paper?.title ?? row.title ?? '', 240)
+      if (!arxivId || !rawTitle) continue
+
+      const authors = (paper?.authors ?? [])
+        .map((a) => String(a.name ?? '').trim())
+        .filter(Boolean)
+        .slice(0, 3)
+        .join(', ')
+      const summary = stripHtmlToSnippet(
+        paper?.ai_summary || paper?.summary || row.summary || '',
+        420
+      )
+
+      items.push({
+        externalId: `hf-paper-${arxivId}`,
+        url: `https://arxiv.org/abs/${arxivId}`,
+        title: rawTitle.startsWith('[Paper]') ? rawTitle : `[Paper] ${rawTitle}`,
+        author: authors || null,
+        snippet: summary,
+        publishedAt: safeIsoDate(row.publishedAt ?? paper?.publishedAt),
+        commentsUrl: `https://huggingface.co/papers/${arxivId}`,
+        scorePoints: Number(paper?.upvotes ?? 0),
+        commentCount: Number(row.numComments ?? 0),
+      })
+    }
+    return { items }
+  }
+
+  // 6b. Only use fast rss.arxiv.org CDN when the query is a pure category list (e.g. "cs.LG,cs.AI,cs.CL").
+  // Structured boolean queries like "(cat:cs.LG OR cat:cs.AI) AND all:generalization" MUST use export.arxiv.org API!
+  const isPureCategoryList =
+    /^(?:cat:)?[a-z\-]+\.[A-Z]{2}(?:\s*,\s*(?:cat:)?[a-z\-]+\.[A-Z]{2})*$/.test(q)
+
+  if (isPureCategoryList) {
+    const catMatches = Array.from(
+      q.matchAll(/\b([a-z\-]+\.[A-Z]{2})\b/g),
+      (m) => m[1]
+    )
     const combined: RawFetchedItem[] = []
     const catResults = await Promise.allSettled(
-      catMatches.slice(0, 2).map(async (cat) => {
+      catMatches.slice(0, 3).map(async (cat) => {
         const rssUrl = `https://rss.arxiv.org/rss/${cat}`
         const res = await cleanHttpFetch(rssUrl, { timeoutMs: 10000 })
         if (!res.ok) return
         const xml = await res.text()
         const parsed = parseFeedPayload(xml, rssUrl)
-        for (const item of parsed.items.slice(0, 15)) {
+        for (const item of parsed.items.slice(0, 25)) {
           combined.push({
             ...item,
             title: item.title.startsWith('[Paper]')
@@ -376,9 +458,10 @@ export async function fetchArxivSource(
     return { items: combined }
   }
 
+  // 6c. Structured ArXiv Atom Search API sorted newest-first
   const endpoint = `https://export.arxiv.org/api/query?search_query=${encodeURIComponent(
     q
-  )}&sortBy=submittedDate&sortOrder=descending&max_results=20`
+  )}&sortBy=submittedDate&sortOrder=descending&max_results=25`
 
   const res = await cleanHttpFetch(endpoint, {
     accept: 'application/atom+xml',

@@ -10,6 +10,7 @@ import {
   resolveEffectiveEmbeddingConfig,
 } from '../embeddings/provider.ts'
 import { buildTopicEmbeddingText } from './ranker.ts'
+import { compileTopicIntent } from './topicCompiler.ts'
 
 const SKIP_LINKGRAPH_HOSTS = new Set([
   'github.com',
@@ -137,6 +138,10 @@ export async function runAutonomousDiscovery(
   const addedSources: Source[] = []
   let probedDomains = 0
 
+  const compiledByTopic = new Map(
+    topics.map((t) => [t.id, compileTopicIntent(t)])
+  )
+
   // =========================================================================
   // CHANNEL 1: Semantic Catalog Matching (Embeddings over CLEAN_SOURCE_CATALOG)
   // =========================================================================
@@ -170,11 +175,19 @@ export async function runAutonomousDiscovery(
       }> = []
 
       for (let i = 0; i < unseenCatalog.length; i += 1) {
+        const entry = unseenCatalog[i]
         const vec = catVecs[i]
         if (!vec) continue
         let bestTopic: Topic | null = null
         let bestSim = 0
         for (const t of topics) {
+          const compiled = compiledByTopic.get(t.id)!
+          const isNarrowResearch =
+            compiled.intent === 'research' && compiled.hasNarrowFocus
+          // Specificity guard: never discover broad firehose or non-research sources for narrow research topics
+          if (isNarrowResearch && (entry.broad || !entry.research)) {
+            continue
+          }
           const tVec = topicVectors.get(t.id)
           if (!tVec) continue
           const sim = cosineSimilarity(vec, tVec)
@@ -185,7 +198,7 @@ export async function runAutonomousDiscovery(
         }
         if (bestTopic && bestSim >= Math.max(0.36, bestTopic.adaptiveThreshold)) {
           rankedCatalog.push({
-            entry: unseenCatalog[i],
+            entry,
             topic: bestTopic,
             sim: bestSim,
           })
@@ -223,9 +236,31 @@ export async function runAutonomousDiscovery(
   }
 
   // =========================================================================
-  // CHANNEL 2: Smart Live Query Expansion (ArXiv & HN Algolia for niche topics)
+  // CHANNEL 2: Compiled Facet Query Expansion (ArXiv & HN for user's focus facets)
   // =========================================================================
   for (const topic of topics) {
+    if (addedSources.length >= maxNew) break
+
+    const compiled = compileTopicIntent(topic)
+    for (const spec of compiled.synthesizedSources) {
+      if (addedSources.length >= maxNew) break
+      const key = `${spec.connectorType}::${spec.urlOrQuery.toLowerCase()}`
+      if (existingKeys.has(key)) continue
+      const added = appDb.upsertSource({
+        connectorType: spec.connectorType,
+        name: spec.name,
+        urlOrQuery: spec.urlOrQuery,
+        siteUrl: spec.siteUrl,
+        topicId: topic.id,
+        status: spec.status,
+        trustScore: spec.trustScore,
+        staged,
+        discoveryReason: spec.discoveryReason,
+      })
+      existingKeys.add(key)
+      addedSources.push(added)
+    }
+
     if (addedSources.length >= maxNew) break
 
     const linkedForTopic = appDb
@@ -234,31 +269,8 @@ export async function runAutonomousDiscovery(
 
     if (linkedForTopic.length >= 3) continue
 
-    // 2a. Clean ArXiv title/abstract phrase search for technical/research topics
+    // Fallback clean HN Algolia phrase query for broad non-compiled topics
     const cleanPhrase = topic.name.replace(/[^\w\s-]/g, '').trim()
-    const arxivQuery = `all:"${cleanPhrase}"`
-    const arxivKey = `arxiv::${arxivQuery.toLowerCase()}`
-
-    if (cleanPhrase.length >= 4 && !existingKeys.has(arxivKey)) {
-      const added = appDb.upsertSource({
-        connectorType: 'arxiv',
-        name: `ArXiv Search: ${topic.name}`,
-        urlOrQuery: arxivQuery,
-        siteUrl: `https://arxiv.org/search/?query=${encodeURIComponent(
-          cleanPhrase
-        )}&searchtype=all`,
-        topicId: topic.id,
-        status: 'trial',
-        trustScore: 0.56,
-        staged,
-        discoveryReason: `Auto-expanded ArXiv paper search for ${topic.name}`,
-      })
-      existingKeys.add(arxivKey)
-      addedSources.push(added)
-      if (addedSources.length >= maxNew) break
-    }
-
-    // 2b. Clean HN Algolia phrase query
     const hnQuery = `search:${cleanPhrase}`
     const hnKey = `hackernews::${hnQuery.toLowerCase()}`
     if (cleanPhrase.length >= 4 && !existingKeys.has(hnKey)) {

@@ -23,7 +23,7 @@ export const PRIOR_WEIGHTS: Record<RankingFeatureKey, number> = {
   negativeTaste: -0.75,
   antiInterest: -1.15,
   sourceTrust: 0.42,
-  freshness: 0.36,
+  freshness: 0.62,
   corroborationHeat: 0.28,
 }
 
