@@ -2,14 +2,17 @@ import type {
   BriefingEdition,
   CleanArticleResponse,
   ConnectorType,
+  ContentKind,
   DiscoveredFeedCandidate,
   FeedbackValue,
   RankingModelState,
+  ReaderLens,
   Source,
   SourceStatus,
   StagedSummary,
   StoryCluster,
   Topic,
+  TopicContentMix,
   UserProfile,
 } from '@shared/types.ts'
 
@@ -125,7 +128,7 @@ export const api = {
   fetchStream: (params: {
     topicId?: string
     connectorType?: ConnectorType
-    contentKind?: import('@shared/types.ts').ContentKind
+    contentKind?: ContentKind
     sourceId?: string
     savedOnly?: boolean
     unreadOnly?: boolean
@@ -152,7 +155,7 @@ export const api = {
   loadMoreStream: (payload: {
     topicId?: string
     connectorType?: ConnectorType
-    contentKind?: import('@shared/types.ts').ContentKind
+    contentKind?: ContentKind
     sourceId?: string
     unreadOnly?: boolean
     showGated?: boolean
@@ -232,8 +235,8 @@ export const api = {
       description: string
       enabled: boolean
       weight?: number
-      lens?: import('@shared/types.ts').ReaderLens
-      contentMix?: import('@shared/types.ts').TopicContentMix
+      lens?: ReaderLens
+      contentMix?: TopicContentMix
     }>
   }) =>
     jsonRequest<{
@@ -259,8 +262,8 @@ export const api = {
     description: string
     weight?: number
     color?: string | null
-    lens?: import('@shared/types.ts').ReaderLens
-    contentMix?: import('@shared/types.ts').TopicContentMix | null
+    lens?: ReaderLens
+    contentMix?: TopicContentMix | null
     enabled?: boolean
   }) =>
     jsonRequest<{

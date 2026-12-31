@@ -42,6 +42,24 @@ import {
   STARTER_TOPICS,
 } from './catalog.ts'
 
+const GENERIC_BROAD_TAGS = new Set([
+  'ai',
+  'llm',
+  'ml',
+  'research',
+  'software',
+  'engineering',
+  'systems',
+  'science',
+  'tech',
+  'technology',
+  'startup',
+  'essay',
+  'open source',
+  'papers',
+  'news',
+])
+
 export class AppDatabase {
   public readonly db: DatabaseSync
   public syncInProgress = false
@@ -365,24 +383,6 @@ export class AppDatabase {
     // Provision any missing compiled facet sources (idempotent via connector_type + url_or_query)
     this.provisionCatalogForTopics(narrowResearchTopics.map((n) => n.topic))
 
-    const GENERIC_BROAD_TAGS = new Set([
-      'ai',
-      'llm',
-      'ml',
-      'research',
-      'software',
-      'engineering',
-      'systems',
-      'science',
-      'tech',
-      'technology',
-      'startup',
-      'essay',
-      'open source',
-      'papers',
-      'news',
-    ])
-
     // Mute legacy unpinned, zero-engagement broad catalog firehoses attached solely to narrow research topics
     const muteStmt = this.db.prepare(
       "UPDATE sources SET status = 'muted' WHERE id = ?"
@@ -656,24 +656,6 @@ export class AppDatabase {
       score: number
       narrowResearch: boolean
     }> = []
-
-    const GENERIC_BROAD_TAGS = new Set([
-      'ai',
-      'llm',
-      'ml',
-      'research',
-      'software',
-      'engineering',
-      'systems',
-      'science',
-      'tech',
-      'technology',
-      'startup',
-      'essay',
-      'open source',
-      'papers',
-      'news',
-    ])
 
     for (const entry of CLEAN_SOURCE_CATALOG) {
       let bestTopic: Topic | null = null

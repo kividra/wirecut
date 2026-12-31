@@ -1,4 +1,5 @@
 import {
+  ALL_CONTENT_KINDS,
   LENS_SIGNAL_WEIGHTS,
   SIGNAL_DEFINITIONS,
 } from '../../shared/metrics.ts'
@@ -9,6 +10,8 @@ import type {
   SignalBadge,
 } from '../../shared/types.ts'
 import type { PeerReviewTier } from '../connectors/community.ts'
+
+const VALID_CONTENT_KIND_SET = new Set<string>(ALL_CONTENT_KINDS)
 
 export interface RawItemSignalRow {
   connectorType: ConnectorType | string
@@ -104,14 +107,9 @@ export function extractClusterSignals(
     if (
       typeof meta.contentKind === 'string' &&
       !explicitContentKind &&
-      (meta.contentKind === 'paper' ||
-        meta.contentKind === 'opportunity' ||
-        meta.contentKind === 'essay' ||
-        meta.contentKind === 'release' ||
-        meta.contentKind === 'discussion' ||
-        meta.contentKind === 'industry_policy')
+      VALID_CONTENT_KIND_SET.has(meta.contentKind)
     ) {
-      explicitContentKind = meta.contentKind
+      explicitContentKind = meta.contentKind as ContentKind
     }
 
     if (kind === 'venue_call') {

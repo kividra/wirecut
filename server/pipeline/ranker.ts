@@ -264,6 +264,40 @@ export function getRankingModelState(appDb: AppDatabase): RankingModelState {
   }
 }
 
+function loadActiveSignalRowsByCluster(
+  appDb: AppDatabase
+): Map<string, RawItemSignalRow[]> {
+  const rows = appDb.db
+    .prepare(
+      `SELECT
+         i.cluster_id,
+         s.connector_type,
+         s.name AS source_name,
+         i.score_points,
+         i.comment_count,
+         i.raw_meta_json
+       FROM items i
+       JOIN sources s ON s.id = i.source_id
+       WHERE s.status != 'muted'`
+    )
+    .all() as Array<Record<string, unknown>>
+
+  const byCluster = new Map<string, RawItemSignalRow[]>()
+  for (const r of rows) {
+    const cid = String(r.cluster_id)
+    const list = byCluster.get(cid) ?? []
+    list.push({
+      connectorType: String(r.connector_type),
+      sourceName: String(r.source_name),
+      scorePoints: Number(r.score_points ?? 0),
+      commentCount: Number(r.comment_count ?? 0),
+      rawMetaJson: r.raw_meta_json ? String(r.raw_meta_json) : null,
+    })
+    byCluster.set(cid, list)
+  }
+  return byCluster
+}
+
 export async function recomputeAllClusterScores(
   appDb: AppDatabase
 ): Promise<number> {
@@ -648,35 +682,7 @@ export async function recomputeAllClusterScores(
   }
 
   const drafts: ClusterSignalDraft[] = []
-
-  const itemSignalRows = appDb.db
-    .prepare(
-      `SELECT
-         i.cluster_id,
-         s.connector_type,
-         s.name AS source_name,
-         i.score_points,
-         i.comment_count,
-         i.raw_meta_json
-       FROM items i
-       JOIN sources s ON s.id = i.source_id
-       WHERE s.status != 'muted'`
-    )
-    .all() as Array<Record<string, unknown>>
-
-  const signalRowsByCluster = new Map<string, RawItemSignalRow[]>()
-  for (const ir of itemSignalRows) {
-    const cid = String(ir.cluster_id)
-    const list = signalRowsByCluster.get(cid) ?? []
-    list.push({
-      connectorType: String(ir.connector_type),
-      sourceName: String(ir.source_name),
-      scorePoints: Number(ir.score_points ?? 0),
-      commentCount: Number(ir.comment_count ?? 0),
-      rawMetaJson: ir.raw_meta_json ? String(ir.raw_meta_json) : null,
-    })
-    signalRowsByCluster.set(cid, list)
-  }
+  const signalRowsByCluster = loadActiveSignalRowsByCluster(appDb)
 
   for (const r of rows) {
     const id = String(r.id)
@@ -1189,39 +1195,7 @@ export async function runCrossEncoderBackgroundPass(
       article_excerpt: string | null
     }>
 
-    const ceSignalRows = appDb.db
-      .prepare(
-        `SELECT
-           i.cluster_id,
-           s.connector_type,
-           s.name AS source_name,
-           i.score_points,
-           i.comment_count,
-           i.raw_meta_json
-         FROM items i
-         JOIN sources s ON s.id = i.source_id
-         WHERE s.status != 'muted'`
-      )
-      .all() as Array<{
-      cluster_id: string
-      connector_type: string
-      source_name: string
-      score_points: number
-      comment_count: number
-      raw_meta_json: string | null
-    }>
-    const ceSignalByCluster = new Map<string, RawItemSignalRow[]>()
-    for (const sr of ceSignalRows) {
-      const list = ceSignalByCluster.get(sr.cluster_id) ?? []
-      list.push({
-        connectorType: sr.connector_type,
-        sourceName: sr.source_name,
-        scorePoints: Number(sr.score_points ?? 0),
-        commentCount: Number(sr.comment_count ?? 0),
-        rawMetaJson: sr.raw_meta_json ? String(sr.raw_meta_json) : null,
-      })
-      ceSignalByCluster.set(sr.cluster_id, list)
-    }
+    const ceSignalByCluster = loadActiveSignalRowsByCluster(appDb)
 
     const nowMs = Date.now()
     const pending: Array<{

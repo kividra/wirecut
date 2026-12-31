@@ -839,6 +839,50 @@ export function createServerApp(
     return mixes
   }
 
+  const buildStreamRerankContext = (
+    profile: UserProfile,
+    clusterIds: string[],
+    skipExploration: boolean,
+    explorationMode: NonNullable<UserProfile['uiPrefs']['explorationMode']>
+  ) => {
+    const effCfg = resolveEffectiveEmbeddingConfig(
+      profile.embeddingConfig,
+      profile.llmConfig
+    )
+    const modelId = getEmbeddingModelId(effCfg)
+    const positiveEntries =
+      !skipExploration && explorationMode !== 'off'
+        ? appDb.getPositiveFeedbackEntries(120)
+        : []
+    const vectors = appDb.getEmbeddingsForClusterIds(
+      [...clusterIds, ...positiveEntries.map((e) => e.id)],
+      modelId
+    )
+    const positiveCentroids =
+      positiveEntries.length > 0
+        ? buildMultiInterestTasteProfile(
+            positiveEntries
+              .map((e) => {
+                const vector = vectors.get(e.id)
+                return vector
+                  ? {
+                      topicId: e.primaryTopicId,
+                      vector,
+                      timestampIso: e.interactionAt,
+                      polarity: 1 as const,
+                    }
+                  : null
+              })
+              .filter((x): x is NonNullable<typeof x> => Boolean(x))
+          ).positiveCentroids
+        : []
+    const sourceInteractionCounts =
+      !skipExploration && explorationMode !== 'off'
+        ? appDb.getSourceInteractionCounts()
+        : undefined
+    return { vectors, positiveCentroids, sourceInteractionCounts }
+  }
+
   // Stream & Briefing Queries
   app.get('/api/stream', (c) => {
     const topicId = c.req.query('topicId') || undefined
@@ -906,41 +950,13 @@ export function createServerApp(
     }
 
     if (shouldRerank && clusters.length > 1) {
-      const effCfg = resolveEffectiveEmbeddingConfig(
-        profile.embeddingConfig,
-        profile.llmConfig
-      )
-      const modelId = getEmbeddingModelId(effCfg)
-      const positiveEntries =
-        !skipExploration && explorationMode !== 'off'
-          ? appDb.getPositiveFeedbackEntries(120)
-          : []
-      const vectors = appDb.getEmbeddingsForClusterIds(
-        [...clusters.map((item) => item.id), ...positiveEntries.map((e) => e.id)],
-        modelId
-      )
-      const positiveCentroids =
-        positiveEntries.length > 0
-          ? buildMultiInterestTasteProfile(
-              positiveEntries
-                .map((e) => {
-                  const vector = vectors.get(e.id)
-                  return vector
-                    ? {
-                        topicId: e.primaryTopicId,
-                        vector,
-                        timestampIso: e.interactionAt,
-                        polarity: 1 as const,
-                      }
-                    : null
-                })
-                .filter((x): x is NonNullable<typeof x> => Boolean(x))
-            ).positiveCentroids
-          : []
-      const sourceInteractionCounts =
-        !skipExploration && explorationMode !== 'off'
-          ? appDb.getSourceInteractionCounts()
-          : undefined
+      const { vectors, positiveCentroids, sourceInteractionCounts } =
+        buildStreamRerankContext(
+          profile,
+          clusters.map((item) => item.id),
+          skipExploration,
+          explorationMode
+        )
 
       clusters = diversifyClusters(clusters, vectors, {
         limit,
@@ -1036,46 +1052,14 @@ export function createServerApp(
             })
           : []
 
-      const effCfg = resolveEffectiveEmbeddingConfig(
-        profile.embeddingConfig,
-        profile.llmConfig
-      )
-      const modelId = getEmbeddingModelId(effCfg)
       const candidates = remaining.slice(0, 80)
-      const positiveEntries =
-        !skipExploration && explorationMode !== 'off'
-          ? appDb.getPositiveFeedbackEntries(120)
-          : []
-      const vectors = appDb.getEmbeddingsForClusterIds(
-        [
-          ...seedWindow.map((s) => s.id),
-          ...candidates.map((x) => x.id),
-          ...positiveEntries.map((e) => e.id),
-        ],
-        modelId
-      )
-      const positiveCentroids =
-        positiveEntries.length > 0
-          ? buildMultiInterestTasteProfile(
-              positiveEntries
-                .map((e) => {
-                  const vector = vectors.get(e.id)
-                  return vector
-                    ? {
-                        topicId: e.primaryTopicId,
-                        vector,
-                        timestampIso: e.interactionAt,
-                        polarity: 1 as const,
-                      }
-                    : null
-                })
-                .filter((x): x is NonNullable<typeof x> => Boolean(x))
-            ).positiveCentroids
-          : []
-      const sourceInteractionCounts =
-        !skipExploration && explorationMode !== 'off'
-          ? appDb.getSourceInteractionCounts()
-          : undefined
+      const { vectors, positiveCentroids, sourceInteractionCounts } =
+        buildStreamRerankContext(
+          profile,
+          [...seedWindow.map((s) => s.id), ...candidates.map((x) => x.id)],
+          skipExploration,
+          explorationMode
+        )
 
       return diversifyClusters(candidates, vectors, {
         limit: 25,
