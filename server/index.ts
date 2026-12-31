@@ -359,60 +359,45 @@ export function createServerApp(
 
     const payload = schema.parse(await c.req.json())
 
-    if (payload.topics) {
-      for (const t of payload.topics) {
-        appDb.upsertTopic(t)
-      }
-    }
-
-    appDb.updateProfile({
-      onboardingCompleted: true,
-      antiInterestsText: payload.antiInterestsText,
-      mutedTerms: payload.mutedTerms,
-    })
-
-    try {
-      await runAutonomousDiscovery(appDb, {
-        staged: false,
-        maxNew: 4,
-        ignoreTrialCap: true,
-      })
-    } catch (err) {
-      console.warn(
-        '[Wirecut] Onboarding discovery failed, continuing:',
-        err instanceof Error ? err.message : err
+    if (
+      payload.topics &&
+      payload.topics.length > 0 &&
+      !payload.topics.some((t) => t.enabled !== false && t.name.trim().length >= 2)
+    ) {
+      return c.json(
+        { error: 'Select or add at least one interest topic to continue.' },
+        400
       )
     }
 
-    try {
-      await recomputeAllClusterScores(appDb)
-    } catch (err) {
-      console.warn(
-        '[Wirecut] Onboarding score recompute failed, continuing:',
-        err instanceof Error ? err.message : err
-      )
-    }
+    appDb.reconcileOnboardingTopicsAndSources(payload)
 
     const unfetched = appDb
       .getFetchableSources()
       .filter((s) => !s.lastFetchedAt)
       .map((s) => s.id)
 
-    if (unfetched.length > 0 && !appDb.syncInProgress) {
-      void syncEngine.runSync({
-        sourceIds: unfetched,
-        forceBriefing: true,
-        staged: false,
-      })
+    if (!appDb.syncInProgress && (unfetched.length > 0 || appDb.listTopics().some((t) => t.enabled))) {
+      void syncEngine
+        .runSync({
+          sourceIds: unfetched.length > 0 ? unfetched : undefined,
+          forceBriefing: true,
+          staged: false,
+          runDiscovery: true,
+        })
+        .catch((err) => {
+          console.warn(
+            '[Wirecut] Onboarding background sync error:',
+            err instanceof Error ? err.message : err
+          )
+        })
     } else {
-      try {
-        await generateBriefingEdition(appDb)
-      } catch (err) {
+      void scheduleRecomputeClusterScores(appDb).catch((err) => {
         console.warn(
-          '[Wirecut] Onboarding briefing generation failed, continuing:',
+          '[Wirecut] Onboarding score recompute failed:',
           err instanceof Error ? err.message : err
         )
-      }
+      })
     }
 
     return c.json({
@@ -428,9 +413,11 @@ export function createServerApp(
     return c.json({ rankingModel: getRankingModelState(appDb) })
   })
 
-  app.post('/api/ranking-model/reset', async (c) => {
+  app.post('/api/ranking-model/reset', (c) => {
     appDb.resetRankingModel()
-    await recomputeAllClusterScores(appDb)
+    void scheduleRecomputeClusterScores(appDb).catch((err) => {
+      console.warn('[Wirecut] Ranking model reset rescore failed:', err)
+    })
     return c.json({ rankingModel: getRankingModelState(appDb) })
   })
 
@@ -530,11 +517,31 @@ export function createServerApp(
     })
     const body = schema.parse(await c.req.json())
     const topic = appDb.upsertTopic(body)
-    await recomputeAllClusterScores(appDb)
+    void scheduleRecomputeClusterScores(appDb).catch((err) => {
+      console.warn('[Wirecut] Topic update rescore failed:', err)
+    })
 
-    // Quietly run autonomous discovery in background (staged) for the new/updated topic
+    // Sync any newly provisioned unfetched sources for this topic or run background discovery
     if (topic.enabled && !appDb.syncInProgress) {
-      void syncEngine.runBackgroundDiscoveryPass()
+      const unfetchedForTopic = appDb
+        .getFetchableSources()
+        .filter((s) => s.topicId === topic.id && !s.lastFetchedAt)
+        .map((s) => s.id)
+      if (unfetchedForTopic.length > 0) {
+        void syncEngine
+          .runSync({
+            sourceIds: unfetchedForTopic,
+            staged: false,
+            runDiscovery: true,
+          })
+          .catch((err) => {
+            console.warn('[Wirecut] Topic background sync failed:', err)
+          })
+      } else {
+        void syncEngine.runBackgroundDiscoveryPass().catch((err) => {
+          console.warn('[Wirecut] Topic background discovery failed:', err)
+        })
+      }
     }
 
     return c.json({
@@ -558,10 +565,15 @@ export function createServerApp(
     })
   })
 
-  app.delete('/api/topics/:id', async (c) => {
+  app.delete('/api/topics/:id', (c) => {
     appDb.deleteTopic(c.req.param('id'))
-    await recomputeAllClusterScores(appDb)
-    return c.json({ topics: appDb.listTopics() })
+    void scheduleRecomputeClusterScores(appDb).catch((err) => {
+      console.warn('[Wirecut] Topic delete rescore failed:', err)
+    })
+    return c.json({
+      topics: appDb.listTopics(),
+      sources: appDb.listSources(),
+    })
   })
 
   // Sources & Auto-Discovery
@@ -769,13 +781,17 @@ export function createServerApp(
       status as SourceStatus
     )
     if (!updated) return c.json({ error: 'Source not found' }, 404)
-    await recomputeAllClusterScores(appDb)
+    void scheduleRecomputeClusterScores(appDb).catch((err) => {
+      console.warn('[Wirecut] Source status rescore failed:', err)
+    })
     return c.json({ source: updated, sources: appDb.listSources() })
   })
 
-  app.delete('/api/sources/:id', async (c) => {
+  app.delete('/api/sources/:id', (c) => {
     appDb.deleteSource(c.req.param('id'))
-    await recomputeAllClusterScores(appDb)
+    void scheduleRecomputeClusterScores(appDb).catch((err) => {
+      console.warn('[Wirecut] Source delete rescore failed:', err)
+    })
     return c.json({ sources: appDb.listSources() })
   })
 

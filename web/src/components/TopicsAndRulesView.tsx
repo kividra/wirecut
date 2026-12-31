@@ -107,8 +107,55 @@ export function TopicsAndRulesView({
   const [antiText, setAntiText] = useState(profile.antiInterestsText)
   const [mutedCsv, setMutedCsv] = useState(profile.mutedTerms.join(', '))
   const [savingRules, setSavingRules] = useState(false)
+  const [busyTopicIds, setBusyTopicIds] = useState<Record<string, boolean>>({})
   const [savedBanner, setSavedBanner] = useState<string | null>(null)
   const [errorBanner, setErrorBanner] = useState<string | null>(null)
+
+  const handleToggleTopic = async (t: Topic) => {
+    if (busyTopicIds[t.id]) return
+    setBusyTopicIds((prev) => ({ ...prev, [t.id]: true }))
+    setErrorBanner(null)
+    try {
+      await onSaveTopic({
+        id: t.id,
+        name: t.name,
+        description: t.description,
+        weight: t.weight,
+        color: t.color,
+        enabled: !t.enabled,
+      })
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Could not update topic'
+      )
+    } finally {
+      setBusyTopicIds((prev) => {
+        const next = { ...prev }
+        delete next[t.id]
+        return next
+      })
+    }
+  }
+
+  const handleDeleteTopic = async (t: Topic) => {
+    if (busyTopicIds[t.id]) return
+    setBusyTopicIds((prev) => ({ ...prev, [t.id]: true }))
+    setErrorBanner(null)
+    try {
+      await onDeleteTopic(t.id)
+      if (editingColorTopicId === t.id) setEditingColorTopicId(null)
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Could not delete topic'
+      )
+    } finally {
+      setBusyTopicIds((prev) => {
+        const next = { ...prev }
+        delete next[t.id]
+        return next
+      })
+    }
+  }
 
   const handleAddTopic = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -131,7 +178,7 @@ export function TopicsAndRulesView({
           .hex
       )
       setSavedBanner(
-        'Topic added — matching clean feeds & search streams auto-activated on trial.'
+        'Topic saved — matching clean feeds & search streams updated.'
       )
       setTimeout(() => setSavedBanner(null), 4000)
     } catch (err) {
@@ -362,24 +409,18 @@ export function TopicsAndRulesView({
                   <button
                     type="button"
                     className="btn btn-sm"
-                    onClick={() =>
-                      onSaveTopic({
-                        id: t.id,
-                        name: t.name,
-                        description: t.description,
-                        weight: t.weight,
-                        color: t.color,
-                        enabled: !t.enabled,
-                      })
-                    }
+                    disabled={Boolean(busyTopicIds[t.id])}
+                    onClick={() => void handleToggleTopic(t)}
                   >
                     {t.enabled ? 'Pause' : 'Enable'}
                   </button>
                   <button
                     type="button"
                     className="btn btn-ghost btn-sm"
-                    onClick={() => onDeleteTopic(t.id)}
+                    disabled={Boolean(busyTopicIds[t.id])}
+                    onClick={() => void handleDeleteTopic(t)}
                     title="Delete topic"
+                    aria-label={`Delete ${t.name}`}
                   >
                     <Trash2 size={14} />
                   </button>

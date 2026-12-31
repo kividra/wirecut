@@ -237,6 +237,64 @@ export class AppDatabase {
     this.ensureColumn('clusters', 'feedback_at', 'TEXT')
     this.ensureColumn('clusters', 'impressions_count', 'INTEGER NOT NULL DEFAULT 0')
     this.ensureColumn('clusters', 'last_impressed_at', 'TEXT')
+    this.deduplicateTopics()
+  }
+
+  private deduplicateTopics(): void {
+    const rows = this.db
+      .prepare(
+        `SELECT id, name, enabled, weight, color, created_at
+         FROM topics
+         ORDER BY enabled DESC, weight DESC, created_at ASC`
+      )
+      .all() as Array<{
+      id: string
+      name: string
+      enabled: number
+      weight: number
+      color: string | null
+      created_at: string
+    }>
+
+    const keeperByKey = new Map<string, string>()
+    const duplicates: Array<{ dupId: string; keeperId: string }> = []
+
+    for (const row of rows) {
+      const key = row.name.trim().toLowerCase()
+      if (!key) continue
+      const existingKeeper = keeperByKey.get(key)
+      if (!existingKeeper) {
+        keeperByKey.set(key, row.id)
+      } else {
+        duplicates.push({ dupId: row.id, keeperId: existingKeeper })
+      }
+    }
+
+    if (duplicates.length === 0) return
+
+    this.transaction(() => {
+      const repointSources = this.db.prepare(
+        'UPDATE sources SET topic_id = ? WHERE topic_id = ?'
+      )
+      const repointClusters = this.db.prepare(
+        'UPDATE clusters SET primary_topic_id = ? WHERE primary_topic_id = ?'
+      )
+      const delTopicEmb = this.db.prepare(
+        "DELETE FROM embeddings WHERE entity_type = 'topic' AND entity_id = ?"
+      )
+      const delTopicCe = this.db.prepare(
+        'DELETE FROM cross_encoder_scores WHERE topic_id = ?'
+      )
+      const delTopic = this.db.prepare('DELETE FROM topics WHERE id = ?')
+
+      for (const { dupId, keeperId } of duplicates) {
+        repointSources.run(keeperId, dupId)
+        repointClusters.run(keeperId, dupId)
+        delTopicEmb.run(dupId)
+        delTopicCe.run(dupId)
+        delTopic.run(dupId)
+      }
+    })
   }
 
   private ensureColumn(table: string, column: string, definition: string): void {
@@ -367,10 +425,10 @@ export class AppDatabase {
       let bestOverlap = 0
 
       for (const topic of activeTopics) {
-        const needleBag = `${topic.name} ${topic.description} ${topic.keywords.join(' ')}`.toLowerCase()
+        const needleBag = `${topic.name} ${topic.description} ${topic.keywords.join(' ')}`
         let overlap = 0
         for (const tag of entry.tags) {
-          if (needleBag.includes(tag.toLowerCase())) {
+          if (matchesWholePhrase(needleBag, tag)) {
             overlap += 1
           }
         }
@@ -714,15 +772,33 @@ export class AppDatabase {
     color?: string | null
     enabled?: boolean
   }): Topic {
-    const id = input.id ?? crypto.randomUUID()
-    const existing = this.db
-      .prepare('SELECT * FROM topics WHERE id = ?')
-      .get(id) as Record<string, unknown> | undefined
+    const cleanName = input.name.trim()
+    const cleanDesc = input.description.trim() || cleanName
+
+    // Match by explicit ID first, otherwise deduplicate case-insensitively by topic name
+    let existing = input.id
+      ? (this.db
+          .prepare('SELECT * FROM topics WHERE id = ?')
+          .get(input.id) as Record<string, unknown> | undefined)
+      : undefined
+
+    if (!existing) {
+      existing = this.db
+        .prepare(
+          `SELECT * FROM topics
+           WHERE LOWER(TRIM(name)) = LOWER(?)
+           ORDER BY enabled DESC, created_at ASC
+           LIMIT 1`
+        )
+        .get(cleanName) as Record<string, unknown> | undefined
+    }
+
+    const id = existing ? String(existing.id) : (input.id ?? crypto.randomUUID())
 
     const keywords =
       input.keywords && input.keywords.length > 0
         ? input.keywords
-        : extractKeywordsFromText(`${input.name} ${input.description}`)
+        : extractKeywordsFromText(`${cleanName} ${cleanDesc}`)
 
     const nextColor =
       input.color !== undefined
@@ -730,6 +806,10 @@ export class AppDatabase {
         : existing?.color
         ? String(existing.color)
         : null
+
+    const nextEnabled = existing
+      ? (input.enabled ?? Boolean(existing.enabled))
+      : (input.enabled ?? true)
 
     if (existing) {
       this.db
@@ -739,12 +819,12 @@ export class AppDatabase {
            WHERE id = ?`
         )
         .run(
-          input.name,
-          input.description,
+          cleanName,
+          cleanDesc,
           JSON.stringify(keywords),
           input.weight ?? Number(existing.weight),
           nextColor,
-          (input.enabled ?? Boolean(existing.enabled)) ? 1 : 0,
+          nextEnabled ? 1 : 0,
           id
         )
     } else {
@@ -755,12 +835,12 @@ export class AppDatabase {
         )
         .run(
           id,
-          input.name,
-          input.description,
+          cleanName,
+          cleanDesc,
           JSON.stringify(keywords),
           input.weight ?? 1.0,
           nextColor,
-          (input.enabled ?? true) ? 1 : 0,
+          nextEnabled ? 1 : 0,
           new Date().toISOString()
         )
     }
@@ -768,6 +848,15 @@ export class AppDatabase {
     const updated = this.listTopics().find((t) => t.id === id)!
     if (updated.enabled) {
       this.provisionCatalogForTopics([updated])
+    } else {
+      // Immediately hide stories tagged solely under a paused topic (unless saved/upvoted)
+      this.db
+        .prepare(
+          `UPDATE clusters
+           SET is_gated = 1
+           WHERE primary_topic_id = ? AND feedback != 1 AND saved_at IS NULL`
+        )
+        .run(id)
     }
     return updated
   }
@@ -779,16 +868,179 @@ export class AppDatabase {
     return this.listTopics().find((t) => t.id === id) ?? null
   }
 
+  private cleanupOrphanedClustersInTx(): void {
+    const orphanRows = this.db
+      .prepare(
+        `SELECT c.id FROM clusters c
+         WHERE NOT EXISTS (SELECT 1 FROM items i WHERE i.cluster_id = c.id)`
+      )
+      .all() as Array<{ id: string }>
+
+    if (orphanRows.length === 0) return
+
+    const delFts = this.db.prepare('DELETE FROM clusters_fts WHERE cluster_id = ?')
+    const delEmb = this.db.prepare(
+      "DELETE FROM embeddings WHERE entity_type = 'cluster' AND entity_id = ?"
+    )
+    const delCe = this.db.prepare(
+      'DELETE FROM cross_encoder_scores WHERE cluster_id = ?'
+    )
+    const delCluster = this.db.prepare('DELETE FROM clusters WHERE id = ?')
+    for (const r of orphanRows) {
+      delFts.run(r.id)
+      delEmb.run(r.id)
+      delCe.run(r.id)
+      delCluster.run(r.id)
+    }
+  }
+
+  private deleteTopicInTx(id: string): void {
+    // Gate any unvoted/unsaved clusters currently tagged under this topic right away
+    this.db
+      .prepare(
+        `UPDATE clusters
+         SET primary_topic_id = NULL, is_gated = 1
+         WHERE primary_topic_id = ? AND feedback != 1 AND saved_at IS NULL`
+      )
+      .run(id)
+
+    // Remove auto-provisioned unpinned sources owned by this topic that have no user engagement
+    const ownedSources = this.db
+      .prepare("SELECT id, status, stats_json FROM sources WHERE topic_id = ? AND status != 'pinned'")
+      .all(id) as Array<{ id: string; status: string; stats_json: string | null }>
+
+    const delSourceStmt = this.db.prepare('DELETE FROM sources WHERE id = ?')
+    for (const s of ownedSources) {
+      try {
+        const stats = JSON.parse(s.stats_json ?? '{}') as Partial<SourceStats>
+        if (Number(stats.upvotes ?? 0) === 0 && Number(stats.saves ?? 0) === 0) {
+          delSourceStmt.run(s.id)
+        }
+      } catch {
+        delSourceStmt.run(s.id)
+      }
+    }
+
+    this.db.prepare('DELETE FROM topics WHERE id = ?').run(id)
+    this.db
+      .prepare("DELETE FROM embeddings WHERE entity_type = 'topic' AND entity_id = ?")
+      .run(id)
+    this.db
+      .prepare('DELETE FROM cross_encoder_scores WHERE topic_id = ?')
+      .run(id)
+
+    this.cleanupOrphanedClustersInTx()
+  }
+
   public deleteTopic(id: string): void {
     this.transaction(() => {
-      this.db.prepare('DELETE FROM topics WHERE id = ?').run(id)
-      this.db
-        .prepare("DELETE FROM embeddings WHERE entity_type = 'topic' AND entity_id = ?")
-        .run(id)
-      this.db
-        .prepare('DELETE FROM cross_encoder_scores WHERE topic_id = ?')
-        .run(id)
+      this.deleteTopicInTx(id)
     })
+  }
+
+  /**
+   * Atomically reconciles topics, starter sources, and profile on onboarding completion.
+   * Deduplicates topics by normalized name and on initial onboarding strips any pre-seeded
+   * starter topics & unengaged sources that the user did not opt into.
+   */
+  public reconcileOnboardingTopicsAndSources(payload: {
+    antiInterestsText?: string
+    mutedTerms?: string[]
+    topics?: Array<{
+      id?: string
+      name: string
+      description: string
+      keywords?: string[]
+      weight?: number
+      enabled?: boolean
+    }>
+  }): { topics: Topic[]; sources: Source[]; profile: UserProfile } {
+    const wasCompleted = this.getProfile().onboardingCompleted
+
+    this.transaction(() => {
+      if (payload.topics) {
+        // Deduplicate submitted topics by normalized name (enabled entry wins)
+        const dedupedByKey = new Map<
+          string,
+          NonNullable<typeof payload.topics>[number]
+        >()
+        for (const t of payload.topics) {
+          const cleanName = t.name.trim()
+          if (!cleanName) continue
+          const key = cleanName.toLowerCase()
+          const prev = dedupedByKey.get(key)
+          if (!prev || (!prev.enabled && t.enabled !== false)) {
+            dedupedByKey.set(key, {
+              ...t,
+              name: cleanName,
+              description: t.description.trim() || cleanName,
+            })
+          }
+        }
+        const deduped = Array.from(dedupedByKey.values())
+
+        if (!wasCompleted) {
+          // On initial onboarding, remove pre-seeded starter topics the user did NOT opt into
+          const optedInIds = new Set(
+            deduped
+              .filter((t) => t.enabled !== false && t.id)
+              .map((t) => t.id!)
+          )
+          const optedInNames = new Set(
+            deduped
+              .filter((t) => t.enabled !== false)
+              .map((t) => t.name.toLowerCase())
+          )
+          const existingTopics = this.listTopics()
+          for (const existing of existingTopics) {
+            const kept =
+              optedInIds.has(existing.id) ||
+              optedInNames.has(existing.name.trim().toLowerCase())
+            if (!kept) {
+              this.deleteTopicInTx(existing.id)
+            }
+          }
+
+          // Clear any pre-seeded unengaged non-pinned sources so ONLY opted-in topics' sources exist
+          const preSeeded = this.db
+            .prepare("SELECT id, stats_json FROM sources WHERE status != 'pinned'")
+            .all() as Array<{ id: string; stats_json: string | null }>
+          const delSourceStmt = this.db.prepare('DELETE FROM sources WHERE id = ?')
+          for (const s of preSeeded) {
+            try {
+              const stats = JSON.parse(s.stats_json ?? '{}') as Partial<SourceStats>
+              if (Number(stats.upvotes ?? 0) === 0 && Number(stats.saves ?? 0) === 0) {
+                delSourceStmt.run(s.id)
+              }
+            } catch {
+              delSourceStmt.run(s.id)
+            }
+          }
+          this.cleanupOrphanedClustersInTx()
+
+          for (const t of deduped) {
+            if (t.enabled === false) continue
+            this.upsertTopic({ ...t, enabled: true })
+          }
+        } else {
+          for (const t of deduped) {
+            this.upsertTopic(t)
+          }
+        }
+      }
+
+      this.updateProfile({
+        onboardingCompleted: true,
+        antiInterestsText: payload.antiInterestsText,
+        mutedTerms: payload.mutedTerms,
+      })
+    })
+
+    return {
+      topics: this.listTopics(),
+      sources: this.listSources(),
+      profile: this.getProfile(),
+    }
   }
 
   public listSources(): Source[] {
@@ -820,8 +1072,15 @@ export class AppDatabase {
   }
 
   public getFetchableSources(): Source[] {
+    const disabledTopicIds = new Set(
+      this.listTopics()
+        .filter((t) => !t.enabled)
+        .map((t) => t.id)
+    )
     return this.listSources().filter(
-      (s) => s.status === 'pinned' || s.status === 'active' || s.status === 'trial'
+      (s) =>
+        (s.status === 'pinned' || s.status === 'active' || s.status === 'trial') &&
+        !(s.status !== 'pinned' && s.topicId && disabledTopicIds.has(s.topicId))
     )
   }
 
@@ -934,29 +1193,7 @@ export class AppDatabase {
   public deleteSource(id: string): void {
     this.transaction(() => {
       this.db.prepare('DELETE FROM sources WHERE id = ?').run(id)
-      const orphanRows = this.db
-        .prepare(
-          `SELECT c.id FROM clusters c
-           WHERE NOT EXISTS (SELECT 1 FROM items i WHERE i.cluster_id = c.id)`
-        )
-        .all() as Array<{ id: string }>
-
-      if (orphanRows.length > 0) {
-        const delFts = this.db.prepare('DELETE FROM clusters_fts WHERE cluster_id = ?')
-        const delEmb = this.db.prepare(
-          "DELETE FROM embeddings WHERE entity_type = 'cluster' AND entity_id = ?"
-        )
-        const delCe = this.db.prepare(
-          'DELETE FROM cross_encoder_scores WHERE cluster_id = ?'
-        )
-        const delCluster = this.db.prepare('DELETE FROM clusters WHERE id = ?')
-        for (const r of orphanRows) {
-          delFts.run(r.id)
-          delEmb.run(r.id)
-          delCe.run(r.id)
-          delCluster.run(r.id)
-        }
-      }
+      this.cleanupOrphanedClustersInTx()
     })
   }
 
@@ -1077,6 +1314,7 @@ export class AppDatabase {
       !ftsQuery
     ) {
       where.push('c.is_gated = 0')
+      where.push('(c.primary_topic_id IS NULL OR t.enabled = 1)')
     }
 
     if (opts.hideDownvoted !== false && !opts.savedOnly) {
@@ -1903,3 +2141,13 @@ export function buildSafeFtsMatchQuery(raw: string): string {
   if (tokens.length === 0) return ''
   return tokens.map((t) => `${t}*`).join(' OR ')
 }
+
+export function matchesWholePhrase(haystack: string, phrase: string): boolean {
+  const clean = phrase.trim()
+  if (!clean) return false
+  const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return new RegExp(`(?:^|[^a-z0-9+#])${escaped}(?:$|[^a-z0-9+#])`, 'i').test(
+    haystack
+  )
+}
+

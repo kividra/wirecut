@@ -725,7 +725,9 @@ export async function recomputeAllClusterScores(
         ? antiZ >= 2.0 && d.antiSim > d.rawSemantic
         : d.antiSim > d.rawSemantic + 0.04)
 
-    if (topics.length > 0 && d.feedback !== 1 && !d.saved) {
+    if (topics.length === 0 && d.feedback !== 1 && !d.saved) {
+      isGated = 1
+    } else if (topics.length > 0 && d.feedback !== 1 && !d.saved) {
       if (d.mutedHit || strongAntiHit) {
         isGated = 1
       } else if (!d.bestTopic) {
@@ -739,7 +741,12 @@ export async function recomputeAllClusterScores(
           }
         } else if (hasSemantic) {
           // Distribution-calibrated pre-Cross-Encoder bi-encoder gate (model-agnostic!)
-          if (useDistributionGate) {
+          // Plus a minimum absolute similarity floor so completely off-topic corpora
+          // cannot leak into the live feed via relative z-scores alone.
+          const minAbsoluteFloor = Math.min(0.24, gate * 0.72)
+          if (d.rawSemantic < minAbsoluteFloor) {
+            isGated = 1
+          } else if (useDistributionGate) {
             const gateZ = (gate - 0.34) * 3.5 + 0.2
             if (semanticZ < gateZ) {
               isGated = 1

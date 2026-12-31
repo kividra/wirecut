@@ -500,6 +500,11 @@ export default function App() {
     return () => clearInterval(timer)
   }, [authLocked, profile])
 
+  const invalidateStreamCache = useCallback(() => {
+    streamCacheRef.current.clear()
+    clusterPoolRef.current.clear()
+  }, [])
+
   useEffect(() => {
     if (!profile?.syncInProgress && !syncing && embeddingStatus.state !== 'loading')
       return
@@ -511,11 +516,12 @@ export default function App() {
         if (!hb.syncInProgress && hb.embeddingStatus?.state !== 'loading') {
           const data = await api.bootstrap()
           setProfile(data.profile)
+          setTopics(data.topics)
           setSources(data.sources)
           setStagedSummary(data.stagedSummary)
           if (data.embeddingStatus) setEmbeddingStatus(data.embeddingStatus)
           setSyncing(false)
-          streamCacheRef.current.clear()
+          invalidateStreamCache()
           await loadStream()
         }
       } catch {
@@ -523,7 +529,13 @@ export default function App() {
       }
     }, 2500)
     return () => clearInterval(timer)
-  }, [profile?.syncInProgress, syncing, embeddingStatus.state, loadStream])
+  }, [
+    profile?.syncInProgress,
+    syncing,
+    embeddingStatus.state,
+    invalidateStreamCache,
+    loadStream,
+  ])
 
   const handleSyncNow = useCallback(async () => {
     if (syncing) return
@@ -533,7 +545,7 @@ export default function App() {
       setProfile(res.profile)
       setSources(res.sources)
       setStagedSummary(res.stagedSummary)
-      streamCacheRef.current.clear()
+      invalidateStreamCache()
       await loadStream()
       const n = res.summary.newItems
       pushToast(
@@ -549,7 +561,7 @@ export default function App() {
     } finally {
       setSyncing(false)
     }
-  }, [syncing, loadStream, pushToast])
+  }, [syncing, invalidateStreamCache, loadStream, pushToast])
 
   const handleFlushStaged = useCallback(async () => {
     if (flushingStaged) return
@@ -558,7 +570,7 @@ export default function App() {
       const res = await api.flushStagedFeed()
       setSources(res.sources)
       setStagedSummary(res.stagedSummary)
-      streamCacheRef.current.clear()
+      invalidateStreamCache()
       await loadStream()
       centerColumnRef.current?.scrollTo({ top: 0, behavior: 'smooth' })
     } catch (err) {
@@ -569,7 +581,7 @@ export default function App() {
     } finally {
       setFlushingStaged(false)
     }
-  }, [flushingStaged, loadStream, pushToast])
+  }, [flushingStaged, invalidateStreamCache, loadStream, pushToast])
 
   const patchClusterInState = useCallback((updated: StoryCluster) => {
     clusterPoolRef.current.set(updated.id, updated)
@@ -1553,8 +1565,11 @@ export default function App() {
                 const res = await api.saveTopic(input)
                 setTopics(res.topics)
                 setSources(res.sources)
-                streamCacheRef.current.clear()
-                await loadStream()
+                if (res.stagedSummary) setStagedSummary(res.stagedSummary)
+                if (input.enabled === false && selectedTopicId === input.id) {
+                  setSelectedTopicId('')
+                }
+                invalidateStreamCache()
               }}
               onUpdateTopicColor={async (id, color) => {
                 setTopics((prev) =>
@@ -1564,11 +1579,23 @@ export default function App() {
                 setTopics(res.topics)
               }}
               onDeleteTopic={async (id) => {
-                const res = await api.deleteTopic(id)
-                setTopics(res.topics)
+                const prevTopics = topics
+                setTopics((prev) => prev.filter((t) => t.id !== id))
                 if (selectedTopicId === id) setSelectedTopicId('')
-                streamCacheRef.current.clear()
-                await loadStream()
+                try {
+                  const res = await api.deleteTopic(id)
+                  setTopics(res.topics)
+                  if (res.sources) setSources(res.sources)
+                  invalidateStreamCache()
+                  pushToast('Topic deleted')
+                } catch (err) {
+                  setTopics(prevTopics)
+                  pushToast(
+                    err instanceof Error ? err.message : 'Could not delete topic',
+                    { variant: 'error' }
+                  )
+                  throw err
+                }
               }}
               onSaveAntiInterests={async (antiInterestsText, mutedTerms) => {
                 const res = await api.updateProfile({
@@ -1576,8 +1603,7 @@ export default function App() {
                   mutedTerms,
                 })
                 setProfile(res.profile)
-                streamCacheRef.current.clear()
-                await loadStream()
+                invalidateStreamCache()
               }}
             />
           </div>
@@ -1588,7 +1614,7 @@ export default function App() {
             <SourcesManagerView
               sources={sources}
               topics={topics}
-              onSourcesChanged={async (nextSources) => {
+              onSourcesChanged={(nextSources) => {
                 setSources(nextSources)
                 if (
                   selectedSourceId &&
@@ -1596,8 +1622,7 @@ export default function App() {
                 ) {
                   setSelectedSourceId('')
                 }
-                streamCacheRef.current.clear()
-                await loadStream()
+                invalidateStreamCache()
               }}
             />
           </div>
@@ -1744,7 +1769,10 @@ export default function App() {
             setProfile(res.profile)
             setTopics(res.topics)
             setSources(res.sources)
-            streamCacheRef.current.clear()
+            setSyncing(Boolean(res.profile.syncInProgress))
+            if (res.stagedSummary) setStagedSummary(res.stagedSummary)
+            setSelectedTopicId('')
+            invalidateStreamCache()
             await loadStream()
           }}
         />
@@ -1758,8 +1786,10 @@ export default function App() {
           onSave={async (patch) => {
             const res = await api.updateProfile(patch)
             setProfile(res.profile)
-            streamCacheRef.current.clear()
-            await loadStream()
+            invalidateStreamCache()
+            if (activeView === 'stream' || activeView === 'saved') {
+              await loadStream()
+            }
           }}
         />
       )}

@@ -236,6 +236,7 @@ export const api = {
       topics: Topic[]
       sources: Source[]
       latestBriefing: BriefingEdition | null
+      stagedSummary?: StagedSummary
     }>('/api/onboarding/complete', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -255,13 +256,15 @@ export const api = {
     color?: string | null
     enabled?: boolean
   }) =>
-    jsonRequest<{ topic: Topic; topics: Topic[]; sources: Source[] }>(
-      '/api/topics',
-      {
-        method: 'POST',
-        body: JSON.stringify(topic),
-      }
-    ),
+    jsonRequest<{
+      topic: Topic
+      topics: Topic[]
+      sources: Source[]
+      stagedSummary?: StagedSummary
+    }>('/api/topics', {
+      method: 'POST',
+      body: JSON.stringify(topic),
+    }),
 
   updateTopicColor: (id: string, color: string | null) =>
     jsonRequest<{ topic: Topic; topics: Topic[] }>(`/api/topics/${id}/color`, {
@@ -270,7 +273,7 @@ export const api = {
     }),
 
   deleteTopic: (id: string) =>
-    jsonRequest<{ topics: Topic[] }>(`/api/topics/${id}`, {
+    jsonRequest<{ topics: Topic[]; sources?: Source[] }>(`/api/topics/${id}`, {
       method: 'DELETE',
     }),
 

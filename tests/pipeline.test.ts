@@ -1313,6 +1313,96 @@ describe('Wirecut Core Pipeline & API', () => {
       syncEngine.stop()
     }
   }, 30000)
+
+  it('strips unchecked starter topics/sources on onboarding, avoids substring tag leaks, deduplicates topics, and immediately applies topic delete/pause', async () => {
+    const appDb = new AppDatabase(':memory:')
+    const { app, syncEngine } = createServerApp(appDb)
+
+    // Pre-onboarding boot loop MUST NOT trigger a sync of default starter feeds
+    syncEngine.startBackgroundLoop()
+    expect(appDb.syncInProgress).toBe(false)
+    syncEngine.stop()
+
+    // Lock syncInProgress during the HTTP test so it stays offline and deterministic
+    appDb.syncInProgress = true
+    try {
+      const starters = appDb.listTopics()
+      expect(starters.length).toBeGreaterThan(1)
+
+      // Uncheck EVERY starter topic and submit a custom topic containing "ai" ("Oil Painting") duplicated 3x
+      const res = await app.request('/api/onboarding/complete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          antiInterestsText: 'Clickbait',
+          topics: [
+            ...starters.map((t) => ({
+              id: t.id,
+              name: t.name,
+              description: t.description,
+              enabled: false,
+            })),
+            { name: 'Oil Painting', description: 'Landscape painting and pigment mixing', enabled: true },
+            { name: 'oil painting', description: 'Duplicate entry test', enabled: true },
+            { name: '  Oil Painting  ', description: 'Whitespace duplicate test', enabled: true },
+          ],
+        }),
+      })
+
+      expect(res.status).toBe(200)
+      const json = (await res.json()) as {
+        topics: Array<{ id: string; name: string; enabled: boolean }>
+        sources: Array<{ id: string; name: string; urlOrQuery: string; topicId: string | null }>
+      }
+
+      // Only the 1 deduplicated custom topic exists; unchecked starter topics are gone
+      expect(json.topics).toHaveLength(1)
+      expect(json.topics[0].name).toBe('Oil Painting')
+
+      // "Oil Painting" must NOT falsely match "ai" tags in CLEAN_SOURCE_CATALOG (e.g., Simon Willison / HN Frontpage)
+      expect(json.sources.some((s) => s.urlOrQuery === 'top')).toBe(false)
+      expect(json.sources.some((s) => s.name.includes('Simon Willison'))).toBe(false)
+      expect(json.sources.every((s) => s.topicId === json.topics[0].id)).toBe(true)
+
+      const topicId = json.topics[0].id
+      const ownedSource = json.sources[0]
+      expect(ownedSource).toBeDefined()
+
+      // Upserting the same topic name again (different case) must NOT create a duplicate
+      appDb.upsertTopic({ name: 'OIL PAINTING', description: 'Updated desc', enabled: true })
+      expect(appDb.listTopics()).toHaveLength(1)
+
+      // Ingest a story under that topic and verify it appears in the stream
+      ingestSourceItems(appDb, appDb.getSourceById(ownedSource.id)!, [
+        {
+          externalId: 'paint-1',
+          url: 'https://art.example.org/oil-glazing',
+          title: 'Traditional Oil Painting Glazing Techniques',
+          snippet: 'Layering transparent pigments on linen canvas.',
+          publishedAt: new Date().toISOString(),
+        },
+      ])
+      expect(appDb.queryClusters({})).toHaveLength(1)
+
+      // Pausing the topic immediately hides its stories and pauses its unpinned sources
+      appDb.upsertTopic({ id: topicId, name: 'Oil Painting', description: 'Updated desc', enabled: false })
+      expect(appDb.queryClusters({})).toHaveLength(0)
+      expect(appDb.getFetchableSources().some((s) => s.id === ownedSource.id)).toBe(false)
+
+      // Re-enabling and then deleting the topic via DELETE /api/topics/:id immediately removes topic, owned unengaged source, and orphaned story
+      appDb.upsertTopic({ id: topicId, name: 'Oil Painting', description: 'Updated desc', enabled: true })
+      appDb.db.prepare('UPDATE clusters SET is_gated = 0').run()
+      const delRes = await app.request(`/api/topics/${topicId}`, { method: 'DELETE' })
+      expect(delRes.status).toBe(200)
+      const delJson = (await delRes.json()) as { topics: unknown[]; sources: unknown[] }
+      expect(delJson.topics).toHaveLength(0)
+      expect(delJson.sources).toHaveLength(0)
+      expect(appDb.queryClusters({ includeGated: true })).toHaveLength(0)
+    } finally {
+      syncEngine.stop()
+    }
+  })
 })
+
 
 

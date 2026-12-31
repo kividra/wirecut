@@ -8,7 +8,7 @@ import {
 } from '../connectors/types.ts'
 import type { AppDatabase } from '../db/database.ts'
 import { ingestSourceItems } from './clusterer.ts'
-import { recomputeAllClusterScores } from './ranker.ts'
+import { scheduleRecomputeClusterScores } from './ranker.ts'
 
 const xmlParser = new XMLParser({
   ignoreAttributes: false,
@@ -31,41 +31,57 @@ export async function digDeeperForStream(
 
   const cursorKey = opts.topicId || '__all__'
   const page = deepPageCursor.get(cursorKey) ?? 1
+  if (targetTopics.length === 0) {
+    return { fetchedItems: 0, pageUsed: page }
+  }
   deepPageCursor.set(cursorKey, page + 1)
 
-  // Ensure we have clean virtual/existing sources to attribute deep-fetched items to
-  const sources = appDb.listSources()
+  const primaryTopic = targetTopics[0]
+  const cleanPrimaryPhrase = primaryTopic.name.replace(/[^\w\s-]/g, '').trim()
+
+  // Attribute deep-fetched items to existing topic-scoped or active sources without
+  // silently injecting unrelated default HN frontpage or ArXiv AI feeds
+  const sources = appDb.listSources().filter((s) => s.status !== 'muted')
   const hnSource =
+    sources.find(
+      (s) => s.connectorType === 'hackernews' && s.topicId === primaryTopic.id
+    ) ??
     sources.find((s) => s.connectorType === 'hackernews') ??
     appDb.upsertSource({
       connectorType: 'hackernews',
-      name: 'Hacker News (Archive)',
-      urlOrQuery: 'top',
-      siteUrl: 'https://news.ycombinator.com',
-      status: 'active',
-    })
-
-  const arxivSource =
-    sources.find((s) => s.connectorType === 'arxiv') ??
-    appDb.upsertSource({
-      connectorType: 'arxiv',
-      name: 'ArXiv Research Archive',
-      urlOrQuery: 'cs.AI,cs.CL',
-      siteUrl: 'https://arxiv.org',
+      name: `HN Search: ${primaryTopic.name}`,
+      urlOrQuery: `search:${cleanPrimaryPhrase || primaryTopic.name}`,
+      siteUrl: `https://hn.algolia.com/?q=${encodeURIComponent(
+        cleanPrimaryPhrase || primaryTopic.name
+      )}`,
+      topicId: primaryTopic.id,
       status: 'trial',
     })
 
-  const queries =
-    targetTopics.length > 0
-      ? targetTopics.slice(0, 3).map((t) => ({
-          topic: t,
-          phrase: t.name.replace(/[^\w\s-]/g, '').trim(),
-          terms:
-            t.keywords.length > 0
-              ? t.keywords.slice(0, 3).join(' ')
-              : t.name.replace(/[^\w\s-]/g, '').trim(),
-        }))
-      : [{ topic: null, phrase: 'software engineering systems ai', terms: 'ai systems' }]
+  const arxivSource =
+    sources.find(
+      (s) => s.connectorType === 'arxiv' && s.topicId === primaryTopic.id
+    ) ??
+    sources.find((s) => s.connectorType === 'arxiv') ??
+    appDb.upsertSource({
+      connectorType: 'arxiv',
+      name: `ArXiv Search: ${primaryTopic.name}`,
+      urlOrQuery: `all:"${cleanPrimaryPhrase || primaryTopic.name}"`,
+      siteUrl: `https://arxiv.org/search/?query=${encodeURIComponent(
+        cleanPrimaryPhrase || primaryTopic.name
+      )}&searchtype=all`,
+      topicId: primaryTopic.id,
+      status: 'trial',
+    })
+
+  const queries = targetTopics.slice(0, 3).map((t) => ({
+    topic: t,
+    phrase: t.name.replace(/[^\w\s-]/g, '').trim(),
+    terms:
+      t.keywords.length > 0
+        ? t.keywords.slice(0, 3).join(' ')
+        : t.name.replace(/[^\w\s-]/g, '').trim(),
+  }))
 
   const hnItems: RawFetchedItem[] = []
   const arxivItems: RawFetchedItem[] = []
@@ -166,7 +182,7 @@ export async function digDeeperForStream(
   }
 
   if (fetchedItems > 0) {
-    await recomputeAllClusterScores(appDb)
+    await scheduleRecomputeClusterScores(appDb)
   }
 
   return { fetchedItems, pageUsed: page }

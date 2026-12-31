@@ -67,43 +67,89 @@ export function OnboardingModal({
   const [submitting, setSubmitting] = useState(false)
   const [submitError, setSubmitError] = useState<string | null>(null)
 
+  const mergeDraftTopic = (
+    list: typeof draftTopics,
+    rawName: string,
+    rawDesc: string
+  ) => {
+    const cleanName = rawName.trim()
+    if (!cleanName) return list
+    const cleanDesc = rawDesc.trim() || cleanName
+    const key = cleanName.toLowerCase()
+    const existingIdx = list.findIndex(
+      (t) => t.name.trim().toLowerCase() === key
+    )
+    if (existingIdx >= 0) {
+      return list.map((t, i) =>
+        i === existingIdx
+          ? {
+              ...t,
+              name: cleanName,
+              description: rawDesc.trim() ? cleanDesc : t.description,
+              enabled: true,
+            }
+          : t
+      )
+    }
+    return [
+      ...list,
+      {
+        id: undefined,
+        name: cleanName,
+        description: cleanDesc,
+        enabled: true,
+        weight: 1.15,
+      },
+    ]
+  }
+
   const toggleTopic = (idx: number) => {
+    setSubmitError(null)
     setDraftTopics((prev) =>
       prev.map((t, i) => (i === idx ? { ...t, enabled: !t.enabled } : t))
     )
   }
 
   const addCustom = () => {
-    if (!customName.trim()) return
-    setDraftTopics((prev) => [
-      ...prev,
-      {
-        id: undefined,
-        name: customName.trim(),
-        description: customDesc.trim() || customName.trim(),
-        enabled: true,
-        weight: 1.15,
-      },
-    ])
+    const clean = customName.trim()
+    if (clean.length < 2) {
+      if (clean.length > 0) {
+        setSubmitError('Topic name must be at least 2 characters.')
+      }
+      return
+    }
+    setSubmitError(null)
+    setDraftTopics((prev) => mergeDraftTopic(prev, clean, customDesc))
     setCustomName('')
     setCustomDesc('')
   }
 
   const handleFinish = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (submitting) return
+    const pendingName = customName.trim()
+    if (pendingName.length === 1) {
+      setSubmitError('Topic name must be at least 2 characters.')
+      return
+    }
+    const finalTopics = pendingName
+      ? mergeDraftTopic(draftTopics, pendingName, customDesc)
+      : draftTopics
+
+    if (!finalTopics.some((t) => t.enabled)) {
+      setSubmitError('Select or add at least one interest topic to continue.')
+      return
+    }
+
+    if (pendingName) {
+      setDraftTopics(finalTopics)
+      setCustomName('')
+      setCustomDesc('')
+    }
+
     setSubmitting(true)
     setSubmitError(null)
     try {
-      const finalTopics = [...draftTopics]
-      if (customName.trim()) {
-        finalTopics.push({
-          id: undefined,
-          name: customName.trim(),
-          description: customDesc.trim() || customName.trim(),
-          enabled: true,
-          weight: 1.15,
-        })
-      }
       await onComplete({
         antiInterestsText: antiText,
         topics: finalTopics,
@@ -155,7 +201,7 @@ export function OnboardingModal({
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               {draftTopics.map((t, idx) => (
                 <label
-                  key={t.id ?? t.name}
+                  key={t.id ?? `draft-${idx}-${t.name.toLowerCase()}`}
                   style={{
                     display: 'flex',
                     alignItems: 'flex-start',

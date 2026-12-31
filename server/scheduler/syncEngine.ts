@@ -40,27 +40,30 @@ export class SyncEngine {
   public startBackgroundLoop(): void {
     if (this.timer) return
 
-    const existingCount = (
-      this.appDb.db
-        .prepare('SELECT COUNT(*) as c FROM clusters')
-        .get() as { c: number }
-    ).c
+    const profile = this.appDb.getProfile()
+    if (profile.onboardingCompleted) {
+      const existingCount = (
+        this.appDb.db
+          .prepare('SELECT COUNT(*) as c FROM clusters')
+          .get() as { c: number }
+      ).c
 
-    if (existingCount === 0) {
-      void this.runSync({
-        generateBriefingIfEmpty: true,
-        staged: false,
-        runDiscovery: true,
-      }).catch((err) => {
-        console.error('[Wirecut] Initial background sync error:', err)
-      })
-    } else {
-      // Ensure existing clusters are semantically scored on boot, then run Cross-Encoder in background
-      void recomputeAllClusterScores(this.appDb)
-        .then(() => runCrossEncoderBackgroundPass(this.appDb, 40))
-        .catch((err) => {
-          console.error('[Wirecut] Boot semantic scoring error:', err)
+      if (existingCount === 0) {
+        void this.runSync({
+          generateBriefingIfEmpty: true,
+          staged: false,
+          runDiscovery: true,
+        }).catch((err) => {
+          console.error('[Wirecut] Initial background sync error:', err)
         })
+      } else {
+        // Ensure existing clusters are semantically scored on boot, then run Cross-Encoder in background
+        void recomputeAllClusterScores(this.appDb)
+          .then(() => runCrossEncoderBackgroundPass(this.appDb, 40))
+          .catch((err) => {
+            console.error('[Wirecut] Boot semantic scoring error:', err)
+          })
+      }
     }
 
     // Fast 20s background loop while app is open
@@ -82,6 +85,7 @@ export class SyncEngine {
     if (!this.isUserSessionActive()) return
 
     const profile = this.appDb.getProfile()
+    if (!profile.onboardingCompleted) return
     const intervalMin = Math.max(
       5,
       profile.briefingSchedule?.syncIntervalMinutes || 30
