@@ -1809,6 +1809,243 @@ describe('Wirecut Core Pipeline & API', () => {
     expect(hfUnderEng.finalScore).toBeGreaterThan(hfUnderRes.finalScore)
     expect(hfUnderEng.finalScore).toBeGreaterThan(oralUnderEng.finalScore)
   })
+
+  it('balances primary research papers (~65%) with opportunities, essays, releases, and lab policy via contentMix quotas and strictly filters unchecked kinds', async () => {
+    const appDb = new AppDatabase(':memory:')
+    const { app, syncEngine } = createServerApp(appDb)
+    try {
+
+    appDb.reconcileOnboardingTopicsAndSources({
+      topics: [
+        {
+          name: 'AI & LLM Research',
+          description: 'Generalization, RSI',
+          keywords: ['Generalization', 'RSI'],
+          lens: 'researcher',
+          enabled: true,
+        },
+      ],
+    })
+    const topic = appDb.listTopics()[0]
+    const paperSrc = appDb
+      .listSources()
+      .find(
+        (s) =>
+          s.connectorType === 'arxiv' &&
+          s.urlOrQuery.startsWith('openreview:')
+      )!
+    const oppSrc = appDb
+      .listSources()
+      .find(
+        (s) =>
+          s.connectorType === 'arxiv' &&
+          s.urlOrQuery.startsWith('openreview-venues:')
+      )!
+    expect(oppSrc).toBeDefined()
+
+    const nowMs = Date.now()
+    const daysAgo = (d: number) =>
+      new Date(nowMs - d * 24 * 3600 * 1000).toISOString()
+
+    const distinctPapers = [
+      'PAC-Bayes Bounds for Out-of-Distribution Generalization in Transformers',
+      'Iterative Self-Play Convergence in Recursive Self-Improvement Loops',
+      'Compositional Generalization Under Length and Distribution Shift',
+      'Verifiable Self-Improvement for Mathematical Theorem Proving',
+      'Spectral Scaling Laws of Generalization Error in Large Language Models',
+      'Meta-Learned Curricula for Recursive Self-Improving Agents',
+      'In-Context Generalization Beyond Pretraining Mixtures',
+      'Theoretical Limits of Synthetic Data Self-Training Without Collapse',
+    ]
+
+    // Ingest 8 distinct peer-reviewed papers + 1 OpenReview CFP opportunity + 1 Epoch AI policy update + 1 GitHub release + 1 distractor
+    ingestSourceItems(appDb, paperSrc, [
+      ...distinctPapers.map((pTitle, idx) => ({
+        externalId: `paper-rsi-${idx}`,
+        url: `https://openreview.net/forum?id=rsi2026paper${idx}`,
+        title: `[Paper] ${pTitle}`,
+        snippet: `Peer-reviewed research analyzing ${pTitle.toLowerCase()} with formal proofs and controlled benchmarks.`,
+        publishedAt: daysAgo(5 + idx),
+        scorePoints: 0,
+        rawMeta: {
+          signalKind: 'peer_review',
+          venue: 'ICML 2026',
+          peerReviewTier: 'accepted',
+        },
+      })),
+      {
+        externalId: 'epoch-policy-1',
+        url: 'https://epoch.ai/blog/compute-scaling-2026',
+        title: 'Frontier AI Compute Scaling and Self-Improvement Bottlenecks',
+        snippet:
+          'Empirical analysis of frontier AI compute budgets, training scaling laws, and recursive self-improvement milestones.',
+        publishedAt: daysAgo(3),
+        scorePoints: 0,
+        rawMeta: {
+          signalKind: 'specialist_endorsement',
+          editorialSource: 'Epoch AI',
+          contentKind: 'industry_policy',
+        },
+      },
+      {
+        externalId: 'gh-bench-1',
+        url: 'https://github.com/open-eval/rsi-generalization-bench',
+        title: 'open-eval/rsi-generalization-bench — Open benchmark for LLM generalization and self-improvement',
+        snippet:
+          'Reproducible evaluation harness and benchmark suite for AI language model generalization and self-improvement research.',
+        publishedAt: daysAgo(4),
+        scorePoints: 180,
+        rawMeta: {
+          signalKind: 'practitioner_adoption',
+          contentKind: 'release',
+          githubStars: 1400,
+        },
+      },
+      {
+        externalId: 'off-topic-cooking',
+        url: 'https://cooking.example.org/pasta-water',
+        title: 'Salting Pasta Water for Traditional Italian Carbonara',
+        snippet: 'Kitchen tips for pecorino romano, guanciale, and emulsified egg yolk sauces.',
+        publishedAt: daysAgo(1),
+        scorePoints: 5,
+      },
+      {
+        externalId: 'off-topic-garden',
+        url: 'https://garden.example.org/tomato-pruning',
+        title: 'Pruning Heirloom Tomato Vines for Late Summer Harvests',
+        snippet: 'Soil pH, drip irrigation schedules, and companion planting with basil.',
+        publishedAt: daysAgo(1),
+        scorePoints: 5,
+      },
+      {
+        externalId: 'off-topic-cycling',
+        url: 'https://cycling.example.org/gravel-tires',
+        title: 'Tubeless Gravel Tire Pressure Guide for Wet Mountain Trails',
+        snippet: 'Comparing 42mm casing suppleness, sealant volume, and rim internal width.',
+        publishedAt: daysAgo(1),
+        scorePoints: 5,
+      },
+      {
+        externalId: 'off-topic-sourdough',
+        url: 'https://baking.example.org/sourdough-crust',
+        title: 'High-Hydration Sourdough Crumb Structure and Dutch Oven Steam',
+        snippet: 'Wild yeast starter feeding ratios, bulk fermentation temperature, and scoring.',
+        publishedAt: daysAgo(1),
+        scorePoints: 5,
+      },
+      {
+        externalId: 'off-topic-woodwork',
+        url: 'https://wood.example.org/dovetail-joints',
+        title: 'Hand-Cut Through Dovetail Joints in American Black Walnut',
+        snippet: 'Sharpening chisels, layout gauges, and shellac finishing for heirloom furniture.',
+        publishedAt: daysAgo(1),
+        scorePoints: 5,
+      },
+      {
+        externalId: 'off-topic-sailing',
+        url: 'https://sail.example.org/mainsail-trim',
+        title: 'Upwind Mainsail Twist and Boom Vang Trim in Heavy Chop',
+        snippet: 'Adjusting cunningham tension, traveler position, and telltales for coastal racing.',
+        publishedAt: daysAgo(1),
+        scorePoints: 5,
+      },
+    ])
+
+    ingestSourceItems(appDb, oppSrc, [
+      {
+        externalId: 'openreview-venue-iclr2027-workshop',
+        url: 'https://iclr2027-gen-workshop.github.io/',
+        title:
+          '[CFP / Workshop] ICLR 2027 Workshop on Generalization and Self-Improving AI Systems',
+        snippet:
+          'Call for papers for the ICLR 2027 Workshop on out-of-distribution generalization, LLM research, and recursive self-improvement.',
+        publishedAt: daysAgo(2),
+        scorePoints: 0,
+        rawMeta: {
+          signalKind: 'venue_call',
+          contentKind: 'opportunity',
+          venue: 'CFP · ICLR 2027',
+        },
+      },
+    ])
+
+    await recomputeAllClusterScores(appDb)
+
+    // 1. Default Researcher contentMix (65% primary papers + 35% diverse secondary slots)
+    const streamRes = await app.request('/api/stream?limit=10')
+    expect(streamRes.status).toBe(200)
+    const streamJson = (await streamRes.json()) as {
+      clusters: Array<{
+        representativeTitle: string
+        contentKind?: string
+        signalBadges?: Array<{ kind: string; label: string }>
+      }>
+    }
+    const kinds = streamJson.clusters.map((c) => c.contentKind)
+    const paperCount = kinds.filter((k) => k === 'paper').length
+    expect(paperCount).toBeGreaterThanOrEqual(5)
+    expect(kinds).toContain('opportunity')
+    expect(kinds).toContain('industry_policy')
+    expect(kinds).toContain('release')
+    const oppCard = streamJson.clusters.find(
+      (c) => c.contentKind === 'opportunity'
+    )!
+    expect(
+      oppCard.signalBadges?.some(
+        (b) => b.kind === 'venue_call' && b.label === 'CFP · ICLR 2027'
+      )
+    ).toBe(true)
+
+    // 2. Direct ?contentKind=opportunity stream filter returns ONLY opportunities
+    const oppOnlyRes = await app.request(
+      '/api/stream?limit=10&contentKind=opportunity'
+    )
+    const oppOnlyJson = (await oppOnlyRes.json()) as {
+      clusters: Array<{ contentKind?: string }>
+    }
+    expect(oppOnlyJson.clusters.length).toBeGreaterThanOrEqual(1)
+    expect(
+      oppOnlyJson.clusters.every((c) => c.contentKind === 'opportunity')
+    ).toBe(true)
+
+    // 3. Strictly filter out 'opportunity' and 'industry_policy' via topic contentMix
+    const updateRes = await app.request('/api/topics', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: topic.id,
+        name: topic.name,
+        description: topic.description,
+        lens: 'researcher',
+        contentMix: {
+          primaryKind: 'paper',
+          primaryShare: 0.75,
+          enabledKinds: ['paper', 'essay', 'release', 'discussion'],
+        },
+        enabled: true,
+      }),
+    })
+    expect(updateRes.status).toBe(200)
+
+    const filteredRes = await app.request('/api/stream?limit=20')
+    const filteredJson = (await filteredRes.json()) as {
+      clusters: Array<{ contentKind?: string }>
+    }
+    expect(
+      filteredJson.clusters.some(
+        (c) =>
+          c.contentKind === 'opportunity' ||
+          c.contentKind === 'industry_policy'
+      )
+    ).toBe(false)
+    expect(filteredJson.clusters.some((c) => c.contentKind === 'paper')).toBe(
+      true
+    )
+    } finally {
+      syncEngine.stop()
+      appDb.db.close()
+    }
+  })
 })
 
 

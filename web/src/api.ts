@@ -125,6 +125,7 @@ export const api = {
   fetchStream: (params: {
     topicId?: string
     connectorType?: ConnectorType
+    contentKind?: import('@shared/types.ts').ContentKind
     sourceId?: string
     savedOnly?: boolean
     unreadOnly?: boolean
@@ -135,6 +136,7 @@ export const api = {
     const sp = new URLSearchParams()
     if (params.topicId) sp.set('topicId', params.topicId)
     if (params.connectorType) sp.set('connectorType', params.connectorType)
+    if (params.contentKind) sp.set('contentKind', params.contentKind)
     if (params.sourceId) sp.set('sourceId', params.sourceId)
     if (params.savedOnly) sp.set('savedOnly', 'true')
     if (params.unreadOnly) sp.set('unreadOnly', 'true')
@@ -150,6 +152,7 @@ export const api = {
   loadMoreStream: (payload: {
     topicId?: string
     connectorType?: ConnectorType
+    contentKind?: import('@shared/types.ts').ContentKind
     sourceId?: string
     unreadOnly?: boolean
     showGated?: boolean
@@ -230,6 +233,7 @@ export const api = {
       enabled: boolean
       weight?: number
       lens?: import('@shared/types.ts').ReaderLens
+      contentMix?: import('@shared/types.ts').TopicContentMix
     }>
   }) =>
     jsonRequest<{
@@ -256,6 +260,7 @@ export const api = {
     weight?: number
     color?: string | null
     lens?: import('@shared/types.ts').ReaderLens
+    contentMix?: import('@shared/types.ts').TopicContentMix | null
     enabled?: boolean
   }) =>
     jsonRequest<{

@@ -6,6 +6,7 @@ import {
   ThumbsUp,
 } from 'lucide-react'
 import { memo, useState } from 'react'
+import { CONTENT_KIND_META } from '@shared/metrics.ts'
 import type { FeedbackValue, StoryCluster } from '@shared/types.ts'
 import { getFaviconUrl, getTopicPalette } from '../topicColors.ts'
 import { formatRelativeTime, getHostname } from '../utils.ts'
@@ -106,12 +107,21 @@ export const StoryCard = memo(function StoryCard({
 
       {displaySnippet && <p className="story-snippet">{displaySnippet}</p>}
 
-      {cluster.signalBadges && cluster.signalBadges.length > 0 && (
+      {((cluster.signalBadges && cluster.signalBadges.length > 0) ||
+        cluster.contentKind) && (
         <div
           className="signal-badge-row"
           onClick={(e) => e.stopPropagation()}
         >
-          {cluster.signalBadges.map((badge, idx) => (
+          {cluster.contentKind && (
+            <span
+              className={`content-kind-pill content-kind-pill--${cluster.contentKind}`}
+              title={`${CONTENT_KIND_META[cluster.contentKind].label}: ${CONTENT_KIND_META[cluster.contentKind].description}`}
+            >
+              {CONTENT_KIND_META[cluster.contentKind].shortLabel}
+            </span>
+          )}
+          {cluster.signalBadges?.map((badge, idx) => (
             <span
               key={`${badge.kind}-${idx}`}
               className={`signal-pill signal-pill--${badge.kind}`}

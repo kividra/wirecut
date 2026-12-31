@@ -1,7 +1,9 @@
+import { normalizeContentMix } from '../../shared/metrics.ts'
 import type {
   ConnectorType,
   ResolvedReaderLens,
   Topic,
+  TopicContentMix,
 } from '../../shared/types.ts'
 
 export type TopicDomainContext =
@@ -41,6 +43,8 @@ export interface CompiledTopicIntent {
   intent: TopicIntent
   /** Resolved reader lens governing which external metrics are prioritized vs discounted */
   effectiveLens: ResolvedReaderLens
+  /** Normalized per-topic content-mix quota and enabled content types */
+  contentMix: TopicContentMix
   /** True when the user supplied specific sub-topics / focus keywords beyond the broad domain title */
   hasNarrowFocus: boolean
   /** ArXiv categories matching this topic's domain (when research-oriented) */
@@ -506,6 +510,7 @@ export function compileTopicIntent(topic: Topic): CompiledTopicIntent {
   const domain = detectDomain(combined)
   const intent = detectIntent(topic.name, combined)
   const effectiveLens = resolveEffectiveLens(topic, intent)
+  const contentMix = normalizeContentMix(topic.contentMix, effectiveLens)
   const arxivCategories = selectArxivCategories(domain, combined)
 
   const rawFacets = extractRawFocusFacets(topic)
@@ -617,6 +622,73 @@ export function compileTopicIntent(topic: Topic): CompiledTopicIntent {
           discoveryReason: `Curated high-traction daily AI/ML papers for ${topic.name}`,
         })
       }
+
+      // 4b. Research Opportunities (Active Tier-1 OpenReview CFPs/Workshops + ICLR/NeurIPS official announcements)
+      if (contentMix.enabledKinds.includes('opportunity')) {
+        synthesizedSources.push({
+          connectorType: 'arxiv',
+          name: 'OpenReview: Active AI CFPs & Workshops',
+          urlOrQuery: 'openreview-venues:ai',
+          siteUrl: 'https://openreview.net/venues',
+          status: 'active',
+          trustScore: 0.72,
+          discoveryReason: `Active tier-1 ML/AI conferences, workshops, and challenge calls for ${topic.name}`,
+        })
+        synthesizedSources.push({
+          connectorType: 'rss',
+          name: 'ICLR Blog',
+          urlOrQuery: 'https://blog.iclr.cc/feed/',
+          siteUrl: 'https://blog.iclr.cc',
+          status: 'active',
+          trustScore: 0.74,
+          discoveryReason: `Official ICLR submission policies, workshops, and outstanding paper announcements for ${topic.name}`,
+        })
+        synthesizedSources.push({
+          connectorType: 'rss',
+          name: 'NeurIPS Blog',
+          urlOrQuery: 'https://blog.neurips.cc/feed/',
+          siteUrl: 'https://blog.neurips.cc',
+          status: 'active',
+          trustScore: 0.74,
+          discoveryReason: `Official NeurIPS tracks, awards, prizes, and calls for ${topic.name}`,
+        })
+      }
+
+      // 4c. Open-Source Releases, Weights & Benchmarks (Hugging Face Blog)
+      if (contentMix.enabledKinds.includes('release')) {
+        synthesizedSources.push({
+          connectorType: 'rss',
+          name: 'Hugging Face Blog',
+          urlOrQuery: 'https://huggingface.co/blog/feed.xml',
+          siteUrl: 'https://huggingface.co/blog',
+          status: effectiveLens === 'engineer' ? 'active' : 'trial',
+          trustScore: effectiveLens === 'engineer' ? 0.74 : 0.62,
+          discoveryReason: `Open-weight model, adapter, and evaluation releases for ${topic.name}`,
+        })
+      }
+
+      // 4d. Frontier Lab Announcements, Compute & Policy Shifts (Epoch AI + Anthropic News)
+      if (contentMix.enabledKinds.includes('industry_policy')) {
+        synthesizedSources.push({
+          connectorType: 'rss',
+          name: 'Epoch AI',
+          urlOrQuery: 'https://epoch.ai/atom.xml',
+          siteUrl: 'https://epoch.ai',
+          status: 'active',
+          trustScore: 0.74,
+          discoveryReason: `Empirical AI scaling, compute, and frontier capability analysis for ${topic.name}`,
+        })
+        synthesizedSources.push({
+          connectorType: 'rss',
+          name: 'Anthropic News',
+          urlOrQuery:
+            'https://raw.githubusercontent.com/Olshansk/rss-feeds/main/feeds/feed_anthropic_news.xml',
+          siteUrl: 'https://www.anthropic.com/news',
+          status: 'active',
+          trustScore: 0.72,
+          discoveryReason: `Frontier lab research, safety, and policy updates for ${topic.name}`,
+        })
+      }
     } else if (facets.length > 0) {
       // Non-AI research domains: title-scoped ArXiv API queries with venue-comment extraction
       for (const facet of facets.slice(0, 3)) {
@@ -690,6 +762,7 @@ export function compileTopicIntent(topic: Topic): CompiledTopicIntent {
     domain,
     intent,
     effectiveLens,
+    contentMix,
     hasNarrowFocus,
     arxivCategories,
     facets,

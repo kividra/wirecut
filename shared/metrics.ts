@@ -1,8 +1,10 @@
 import type {
+  ContentKind,
   RankingFeatureKey,
   ReaderLens,
   ResolvedReaderLens,
   SignalKind,
+  TopicContentMix,
 } from './types.ts'
 
 export interface SignalDefinition {
@@ -22,6 +24,16 @@ export const SIGNAL_DEFINITIONS: Record<SignalKind, SignalDefinition> = {
     goodFor: 'AI & ML researchers seeking vetted scientific rigor and novelty.',
     biasWarning:
       'Lags 3–6 months behind preprints due to review cycles and can reflect conference reviewing variance.',
+  },
+  venue_call: {
+    kind: 'venue_call',
+    shortLabel: 'Venue Call / Opportunity',
+    measures:
+      'Official conference/workshop Call for Papers, challenge track, prize, fellowship, or research program announcement from a recognized venue or lab.',
+    goodFor:
+      'Discovering timely submission deadlines, workshops, fellowships, grants, and research tracks.',
+    biasWarning:
+      'Deadlines, acceptance bars, and eligibility vary widely — always confirm exact dates and scope on the official site.',
   },
   specialist_endorsement: {
     kind: 'specialist_endorsement',
@@ -210,4 +222,134 @@ export const LENS_SIGNAL_WEIGHTS: Record<
     generalistDiscussion: 0.7,
     practitionerAdoption: 0.65,
   },
+}
+
+export const ALL_CONTENT_KINDS: ReadonlyArray<ContentKind> = [
+  'paper',
+  'opportunity',
+  'essay',
+  'release',
+  'discussion',
+  'industry_policy',
+]
+
+export interface ContentKindMeta {
+  id: ContentKind
+  label: string
+  shortLabel: string
+  description: string
+}
+
+export const CONTENT_KIND_META: Record<ContentKind, ContentKindMeta> = {
+  paper: {
+    id: 'paper',
+    label: 'Research Papers',
+    shortLabel: 'Paper',
+    description: 'Peer-reviewed conference/journal papers and research preprints.',
+  },
+  opportunity: {
+    id: 'opportunity',
+    label: 'Opportunities & CFPs',
+    shortLabel: 'Opportunity',
+    description:
+      'Calls for papers, workshops, fellowships, grants, residencies, challenges, and prizes.',
+  },
+  essay: {
+    id: 'essay',
+    label: 'Essays & Lab Blogs',
+    shortLabel: 'Essay',
+    description:
+      'Long-form research essays, lab blogs (BAIR, Lil’Log, METR), and researcher interviews.',
+  },
+  release: {
+    id: 'release',
+    label: 'Releases & Tools',
+    shortLabel: 'Release',
+    description:
+      'Open-source repositories, weights, datasets, adapters, and benchmark harnesses.',
+  },
+  discussion: {
+    id: 'discussion',
+    label: 'Community Debates',
+    shortLabel: 'Debate',
+    description:
+      'Critiques, meta-science debates, and high-signal forum threads (HN, Alignment Forum, LessWrong).',
+  },
+  industry_policy: {
+    id: 'industry_policy',
+    label: 'Labs, Compute & Policy',
+    shortLabel: 'Policy & Labs',
+    description:
+      'Frontier lab announcements, compute/scaling analyses (Epoch AI), safety cases, and policy shifts.',
+  },
+}
+
+const VALID_CONTENT_KIND_SET = new Set<string>(ALL_CONTENT_KINDS)
+
+export function defaultContentMixForLens(
+  lens: ResolvedReaderLens
+): TopicContentMix {
+  if (lens === 'researcher') {
+    return {
+      primaryKind: 'paper',
+      primaryShare: 0.65,
+      enabledKinds: [...ALL_CONTENT_KINDS],
+    }
+  }
+  if (lens === 'engineer') {
+    return {
+      primaryKind: 'release',
+      primaryShare: 0.45,
+      enabledKinds: [...ALL_CONTENT_KINDS],
+    }
+  }
+  return {
+    primaryKind: null,
+    primaryShare: 0.5,
+    enabledKinds: [...ALL_CONTENT_KINDS],
+  }
+}
+
+export function normalizeContentMix(
+  raw: Partial<TopicContentMix> | null | undefined,
+  fallbackLens: ResolvedReaderLens
+): TopicContentMix {
+  const defaults = defaultContentMixForLens(fallbackLens)
+  if (!raw || typeof raw !== 'object') return defaults
+
+  const enabled = Array.isArray(raw.enabledKinds)
+    ? Array.from(
+        new Set(
+          raw.enabledKinds.filter((k): k is ContentKind =>
+            VALID_CONTENT_KIND_SET.has(String(k))
+          )
+        )
+      )
+    : defaults.enabledKinds
+
+  const finalEnabled = enabled.length > 0 ? enabled : defaults.enabledKinds
+
+  let primaryKind: ContentKind | null = defaults.primaryKind
+  if (raw.primaryKind === null) {
+    primaryKind = null
+  } else if (
+    typeof raw.primaryKind === 'string' &&
+    VALID_CONTENT_KIND_SET.has(raw.primaryKind)
+  ) {
+    primaryKind = raw.primaryKind as ContentKind
+  }
+  if (primaryKind && !finalEnabled.includes(primaryKind)) {
+    primaryKind = finalEnabled[0] ?? null
+  }
+
+  const shareNum = Number(raw.primaryShare)
+  const primaryShare = Number.isFinite(shareNum)
+    ? Number(Math.max(0.3, Math.min(0.9, shareNum)).toFixed(2))
+    : defaults.primaryShare
+
+  return {
+    primaryKind,
+    primaryShare,
+    enabledKinds: finalEnabled,
+  }
 }

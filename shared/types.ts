@@ -88,11 +88,29 @@ export type ResolvedReaderLens = 'researcher' | 'engineer' | 'balanced'
 
 export type SignalKind =
   | 'peer_review'
+  | 'venue_call'
   | 'specialist_endorsement'
   | 'practitioner_adoption'
   | 'generalist_discussion'
   | 'multi_source'
   | 'unvetted_preprint'
+
+export type ContentKind =
+  | 'paper'
+  | 'opportunity'
+  | 'essay'
+  | 'release'
+  | 'discussion'
+  | 'industry_policy'
+
+export interface TopicContentMix {
+  /** Primary content type guaranteed the majority share (null = unconstrained ranking) */
+  primaryKind: ContentKind | null
+  /** Target share of feed slots reserved for primaryKind (0.3 to 0.9) */
+  primaryShare: number
+  /** Enabled content types for this topic; unchecked types are strictly filtered out */
+  enabledKinds: ContentKind[]
+}
 
 export interface SignalBadge {
   kind: SignalKind
@@ -110,6 +128,7 @@ export interface Topic {
   adaptiveThreshold: number
   color: string | null
   lens: ReaderLens
+  contentMix?: TopicContentMix
   enabled: boolean
   createdAt: string
 }
@@ -182,6 +201,7 @@ export interface StoryCluster {
   sources: ClusterSourceBadge[]
   signalBadges?: SignalBadge[]
   activeLens?: ResolvedReaderLens
+  contentKind?: ContentKind
   isExplorationPick?: boolean
 }
 

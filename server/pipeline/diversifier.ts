@@ -1,7 +1,9 @@
 import type {
+  ContentKind,
   DiversityMode,
   ExplorationMode,
   StoryCluster,
+  TopicContentMix,
 } from '../../shared/types.ts'
 import { cosineSimilarity } from '../embeddings/provider.ts'
 
@@ -12,6 +14,8 @@ export interface DiversifyOptions {
   skipTopicDiversity?: boolean
   skipSourceDiversity?: boolean
   skipExploration?: boolean
+  /** Per-topic content-mix quotas (primaryKind, primaryShare, enabledKinds) */
+  topicContentMixes?: Map<string, TopicContentMix>
   /** Explicit positive-feedback taste centroids for measuring multi-interest semantic novelty */
   positiveCentroids?: Float32Array[]
   /** Single-centroid fallback (backwards compatible) */
@@ -140,11 +144,31 @@ export function diversifyClusters(
   const baselineCos = baseCosCount > 0 ? baseCosSum / baseCosCount : 0.25
   const cosHeadroom = Math.max(0.15, 1 - baselineCos)
 
-  // 3. Greedy selection with sliding semantic, topic, source windows + controlled exploration slots
+  // 3. Greedy selection with sliding semantic, topic, source windows + controlled exploration + content-mix quotas
   const selected: StoryCluster[] = []
   const history: StoryCluster[] = (opts.seedWindow ?? []).slice(-6)
   const used = new Uint8Array(n)
   const SEM_WINDOW = 6
+  const topicContentMixes = opts.topicContentMixes
+
+  // Track per-topic content-kind distribution (seeded from previous page if paginating)
+  const topicTotalCounts = new Map<string, number>()
+  const topicKindCounts = new Map<string, Map<ContentKind, number>>()
+  const recordSelectedMix = (c: StoryCluster) => {
+    if (!c.primaryTopicId || !c.contentKind) return
+    topicTotalCounts.set(
+      c.primaryTopicId,
+      (topicTotalCounts.get(c.primaryTopicId) ?? 0) + 1
+    )
+    const kindMap =
+      topicKindCounts.get(c.primaryTopicId) ?? new Map<ContentKind, number>()
+    kindMap.set(c.contentKind, (kindMap.get(c.contentKind) ?? 0) + 1)
+    topicKindCounts.set(c.primaryTopicId, kindMap)
+  }
+  for (const h of opts.seedWindow ?? []) {
+    recordSelectedMix(h)
+  }
+  const secondaryQualityFloor = Math.max(35, explorationFloor * 0.78)
 
   const computeCenteredRedundancy = (
     c: StoryCluster,
@@ -263,11 +287,104 @@ export function diversifyClusters(
         }
         selected.push(chosen)
         history.push(chosen)
+        recordSelectedMix(chosen)
         continue
       }
     }
 
-    // Standard Exploit + MMR Diversity step
+    // Content-Mix Quota Check (never overrides slot #1):
+    // When a topic defines a primaryKind (e.g. 'paper' at 65%) and secondary enabledKinds,
+    // reserve ~35% of slots round-robin across enabled secondary kinds that pass the quality floor,
+    // and ensure primary papers never drop below their target majority share.
+    let preferredQuotaIndices: Set<number> | null = null
+    if (
+      step >= 1 &&
+      topicContentMixes &&
+      topicContentMixes.size > 0
+    ) {
+      // Find the highest-scoring remaining candidate's topic to check its quota balance
+      let leadTopicId: string | null = null
+      for (let i = 0; i < n; i += 1) {
+        if (!used[i] && candidates[i].primaryTopicId) {
+          leadTopicId = candidates[i].primaryTopicId
+          break
+        }
+      }
+      const mix = leadTopicId ? topicContentMixes.get(leadTopicId) : undefined
+      if (
+        leadTopicId &&
+        mix &&
+        mix.primaryKind &&
+        mix.enabledKinds.length > 1
+      ) {
+        const totalForTopic = topicTotalCounts.get(leadTopicId) ?? 0
+        const kindMap = topicKindCounts.get(leadTopicId)
+        const primaryCount = kindMap?.get(mix.primaryKind) ?? 0
+        const primaryRatio =
+          totalForTopic > 0 ? primaryCount / totalForTopic : 0
+
+        if (totalForTopic >= 2 && primaryRatio >= mix.primaryShare) {
+          // Reserve this slot for an under-represented enabled secondary kind passing quality floor
+          const secondaryBuckets = new Map<ContentKind, number[]>()
+          for (let i = 0; i < n; i += 1) {
+            if (used[i]) continue
+            const c = candidates[i]
+            if (
+              c.primaryTopicId !== leadTopicId ||
+              c.isGated ||
+              !c.contentKind ||
+              c.contentKind === mix.primaryKind ||
+              !mix.enabledKinds.includes(c.contentKind) ||
+              c.finalScore < secondaryQualityFloor
+            ) {
+              continue
+            }
+            const arr = secondaryBuckets.get(c.contentKind) ?? []
+            arr.push(i)
+            secondaryBuckets.set(c.contentKind, arr)
+          }
+          if (secondaryBuckets.size > 0) {
+            // Pick the least-represented available secondary kind(s) so all enabled types surface
+            let minKindCount = Infinity
+            for (const kind of secondaryBuckets.keys()) {
+              const cnt = kindMap?.get(kind) ?? 0
+              if (cnt < minKindCount) minKindCount = cnt
+            }
+            const chosenPool = new Set<number>()
+            for (const [kind, indices] of secondaryBuckets.entries()) {
+              if ((kindMap?.get(kind) ?? 0) === minKindCount) {
+                for (const idx of indices) chosenPool.add(idx)
+              }
+            }
+            if (chosenPool.size > 0) {
+              preferredQuotaIndices = chosenPool
+            }
+          }
+        } else if (
+          totalForTopic >= 2 &&
+          primaryRatio < mix.primaryShare - 0.12
+        ) {
+          // Primary share fell below target — prefer primaryKind candidates so secondary items never crowd out papers
+          const primaryPool = new Set<number>()
+          for (let i = 0; i < n; i += 1) {
+            if (used[i]) continue
+            const c = candidates[i]
+            if (
+              c.primaryTopicId === leadTopicId &&
+              c.contentKind === mix.primaryKind &&
+              !c.isGated
+            ) {
+              primaryPool.add(i)
+            }
+          }
+          if (primaryPool.size > 0) {
+            preferredQuotaIndices = primaryPool
+          }
+        }
+      }
+    }
+
+    // Standard Exploit + MMR Diversity step (scoped to preferredQuotaIndices when a quota slot is active)
     let bestIdx = -1
     let bestObj = -Infinity
 
@@ -285,6 +402,7 @@ export function diversifyClusters(
 
     for (let i = 0; i < n; i += 1) {
       if (used[i]) continue
+      if (preferredQuotaIndices && !preferredQuotaIndices.has(i)) continue
       const c = candidates[i]
 
       if (!mmrParams) {
@@ -353,6 +471,7 @@ export function diversifyClusters(
     const chosen = candidates[bestIdx]
     selected.push(chosen)
     history.push(chosen)
+    recordSelectedMix(chosen)
   }
 
   return selected

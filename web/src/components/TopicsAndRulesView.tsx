@@ -1,7 +1,19 @@
-import { Check, Palette, Plus, ShieldAlert, Trash2 } from 'lucide-react'
+import { Check, Palette, Plus, ShieldAlert, SlidersHorizontal, Trash2 } from 'lucide-react'
 import { useState } from 'react'
-import { READER_LENS_META } from '@shared/metrics.ts'
-import type { ReaderLens, Topic, UserProfile } from '@shared/types.ts'
+import {
+  ALL_CONTENT_KINDS,
+  CONTENT_KIND_META,
+  normalizeContentMix,
+  READER_LENS_META,
+} from '@shared/metrics.ts'
+import type {
+  ContentKind,
+  ReaderLens,
+  ResolvedReaderLens,
+  Topic,
+  TopicContentMix,
+  UserProfile,
+} from '@shared/types.ts'
 import {
   CURATED_TOPIC_SWATCHES,
   getTopicHex,
@@ -9,6 +21,17 @@ import {
 import { HelpTip } from './HelpTip.tsx'
 
 const LENS_OPTIONS: ReaderLens[] = ['auto', 'researcher', 'engineer', 'balanced']
+
+function inferTopicFallbackLens(t: Topic): ResolvedReaderLens {
+  if (t.lens === 'researcher' || t.lens === 'engineer' || t.lens === 'balanced') {
+    return t.lens
+  }
+  return /\b(research|paper|papers|arxiv|theory|alignment|generalization|science|math|physics|biology)\b/i.test(
+    `${t.name} ${t.description}`
+  )
+    ? 'researcher'
+    : 'engineer'
+}
 
 interface TopicsAndRulesViewProps {
   topics: Topic[]
@@ -20,6 +43,7 @@ interface TopicsAndRulesViewProps {
     weight?: number
     color?: string | null
     lens?: ReaderLens
+    contentMix?: TopicContentMix | null
     enabled?: boolean
   }) => Promise<void>
   onUpdateTopicColor: (id: string, color: string | null) => Promise<void>
@@ -144,6 +168,8 @@ export function TopicsAndRulesView({
     }
   }
 
+  const [editingMixTopicId, setEditingMixTopicId] = useState<string | null>(null)
+
   const handleChangeLens = async (t: Topic, nextLens: ReaderLens) => {
     if (busyTopicIds[t.id] || t.lens === nextLens) return
     setBusyTopicIds((prev) => ({ ...prev, [t.id]: true }))
@@ -165,6 +191,38 @@ export function TopicsAndRulesView({
     } catch (err) {
       setErrorBanner(
         err instanceof Error ? err.message : 'Could not update topic lens'
+      )
+    } finally {
+      setBusyTopicIds((prev) => {
+        const next = { ...prev }
+        delete next[t.id]
+        return next
+      })
+    }
+  }
+
+  const handleUpdateContentMix = async (t: Topic, nextMix: TopicContentMix) => {
+    if (busyTopicIds[t.id]) return
+    setBusyTopicIds((prev) => ({ ...prev, [t.id]: true }))
+    setErrorBanner(null)
+    try {
+      await onSaveTopic({
+        id: t.id,
+        name: t.name,
+        description: t.description,
+        weight: t.weight,
+        color: t.color,
+        lens: t.lens,
+        contentMix: nextMix,
+        enabled: t.enabled,
+      })
+      setSavedBanner(
+        `Updated Content Mix for “${t.name}” — feed slots & filters applied immediately.`
+      )
+      setTimeout(() => setSavedBanner(null), 3500)
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Could not update content mix'
       )
     } finally {
       setBusyTopicIds((prev) => {
@@ -419,7 +477,14 @@ export function TopicsAndRulesView({
         {topics.map((t) => {
           const activeHex = getTopicHex(t.name, t.color)
           const pickerOpen = editingColorTopicId === t.id
+          const mixOpen = editingMixTopicId === t.id
           const currentLens: ReaderLens = t.lens ?? 'auto'
+          const resolvedMix = normalizeContentMix(
+            t.contentMix,
+            inferTopicFallbackLens(t)
+          )
+          const primaryPct = Math.round(resolvedMix.primaryShare * 100)
+          const secondaryPct = 100 - primaryPct
           return (
             <div
               key={t.id}
@@ -506,6 +571,19 @@ export function TopicsAndRulesView({
                   </select>
                   <button
                     type="button"
+                    className={`btn btn-ghost btn-sm ${mixOpen ? 'active' : ''}`}
+                    onClick={() =>
+                      setEditingMixTopicId(mixOpen ? null : t.id)
+                    }
+                    title="Configure primary share & toggle allowed content types (papers, opportunities, essays, releases, debates, policy)"
+                  >
+                    <SlidersHorizontal size={14} />
+                    <span>
+                      Mix ({resolvedMix.enabledKinds.length}/{ALL_CONTENT_KINDS.length})
+                    </span>
+                  </button>
+                  <button
+                    type="button"
                     className={`btn btn-ghost btn-sm ${
                       pickerOpen ? 'active' : ''
                     }`}
@@ -537,6 +615,136 @@ export function TopicsAndRulesView({
                   </button>
                 </div>
               </div>
+
+              {mixOpen && (
+                <div className="topic-mix-panel">
+                  <div className="topic-mix-header">
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 8,
+                        flexWrap: 'wrap',
+                      }}
+                    >
+                      <span className="label-with-help">
+                        <strong>Content Mix &amp; Filter</strong>
+                        <HelpTip label="About Content Mix Slots">
+                          Keep your primary priority (e.g. Research Papers) at
+                          your chosen share while reserving the remaining slots
+                          round-robin across enabled secondary types (CFPs,
+                          fellowships, essays, releases, debates, lab policy).
+                          Uncheck any type to filter it out completely.
+                        </HelpTip>
+                      </span>
+                      <select
+                        className="lens-select-inline"
+                        aria-label={`Primary content type for ${t.name}`}
+                        value={resolvedMix.primaryKind ?? 'none'}
+                        disabled={Boolean(busyTopicIds[t.id])}
+                        onChange={(e) => {
+                          const val = e.target.value
+                          const nextPrimary =
+                            val === 'none' ? null : (val as ContentKind)
+                          const nextEnabled =
+                            nextPrimary &&
+                            !resolvedMix.enabledKinds.includes(nextPrimary)
+                              ? [...resolvedMix.enabledKinds, nextPrimary]
+                              : resolvedMix.enabledKinds
+                          void handleUpdateContentMix(t, {
+                            ...resolvedMix,
+                            primaryKind: nextPrimary,
+                            enabledKinds: nextEnabled,
+                          })
+                        }}
+                      >
+                        <option value="none">Primary: Unconstrained</option>
+                        {ALL_CONTENT_KINDS.map((k) => (
+                          <option key={k} value={k}>
+                            Primary: {CONTENT_KIND_META[k].label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    {resolvedMix.primaryKind && (
+                      <label
+                        style={{
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 8,
+                          fontSize: '0.78rem',
+                        }}
+                      >
+                        <span>
+                          {CONTENT_KIND_META[resolvedMix.primaryKind].shortLabel}{' '}
+                          <strong>{primaryPct}%</strong> · Diverse Mix{' '}
+                          <strong>{secondaryPct}%</strong>
+                        </span>
+                        <input
+                          type="range"
+                          min="30"
+                          max="90"
+                          step="5"
+                          value={primaryPct}
+                          disabled={Boolean(busyTopicIds[t.id])}
+                          onChange={(e) =>
+                            void handleUpdateContentMix(t, {
+                              ...resolvedMix,
+                              primaryShare: Number(e.target.value) / 100,
+                            })
+                          }
+                          style={{ width: 110 }}
+                        />
+                      </label>
+                    )}
+                  </div>
+
+                  <div className="topic-mix-pills">
+                    {ALL_CONTENT_KINDS.map((kind) => {
+                      const isEnabled = resolvedMix.enabledKinds.includes(kind)
+                      const isPrimary = resolvedMix.primaryKind === kind
+                      const meta = CONTENT_KIND_META[kind]
+                      return (
+                        <button
+                          key={kind}
+                          type="button"
+                          className={`mix-kind-chip ${
+                            isEnabled ? 'enabled' : ''
+                          } ${isPrimary ? 'primary' : ''}`}
+                          disabled={
+                            Boolean(busyTopicIds[t.id]) ||
+                            (isEnabled && resolvedMix.enabledKinds.length === 1)
+                          }
+                          title={`${meta.label}: ${meta.description}${
+                            isEnabled
+                              ? ' (click to filter out)'
+                              : ' (click to include)'
+                          }`}
+                          onClick={() => {
+                            const nextEnabled = isEnabled
+                              ? resolvedMix.enabledKinds.filter((k) => k !== kind)
+                              : [...resolvedMix.enabledKinds, kind]
+                            if (nextEnabled.length === 0) return
+                            const nextPrimary =
+                              resolvedMix.primaryKind === kind && !nextEnabled.includes(kind)
+                                ? nextEnabled[0] ?? null
+                                : resolvedMix.primaryKind
+                            void handleUpdateContentMix(t, {
+                              ...resolvedMix,
+                              primaryKind: nextPrimary,
+                              enabledKinds: nextEnabled,
+                            })
+                          }}
+                        >
+                          {isEnabled && <Check size={12} strokeWidth={2.5} />}
+                          <span>{meta.label}</span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
 
               {pickerOpen && (
                 <div className="topic-inline-color-panel">

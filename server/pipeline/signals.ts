@@ -4,6 +4,7 @@ import {
 } from '../../shared/metrics.ts'
 import type {
   ConnectorType,
+  ContentKind,
   ResolvedReaderLens,
   SignalBadge,
 } from '../../shared/types.ts'
@@ -21,6 +22,8 @@ export interface ExtractedClusterSignals {
   peerReviewTier: PeerReviewTier | null
   peerReviewVenue: string | null
   peerReviewScore: number
+  venueCallLabel: string | null
+  venueCallScore: number
   forumName: string | null
   forumKarma: number
   editorialSource: string | null
@@ -33,6 +36,7 @@ export interface ExtractedClusterSignals {
   hnComments: number
   generalistScore: number
   multiSourceBonus: number
+  explicitContentKind: ContentKind | null
   isUnvettedPreprint: boolean
   hasExternalSignal: boolean
 }
@@ -67,6 +71,7 @@ export function extractClusterSignals(
 ): ExtractedClusterSignals {
   let peerReviewTier: PeerReviewTier | null = null
   let peerReviewVenue: string | null = null
+  let venueCallLabel: string | null = null
   let forumName: string | null = null
   let forumKarma = 0
   let editorialSource: string | null = null
@@ -75,6 +80,7 @@ export function extractClusterSignals(
   let orgName: string | null = null
   let hnPoints = 0
   let hnComments = 0
+  let explicitContentKind: ContentKind | null = null
   let hasExplicitUnvettedPreprint = false
   let hasAnyNonArxiv = false
 
@@ -94,6 +100,27 @@ export function extractClusterSignals(
     const kind = typeof meta.signalKind === 'string' ? meta.signalKind : ''
     const cType = String(row.connectorType ?? '')
     if (cType !== 'arxiv') hasAnyNonArxiv = true
+
+    if (
+      typeof meta.contentKind === 'string' &&
+      !explicitContentKind &&
+      (meta.contentKind === 'paper' ||
+        meta.contentKind === 'opportunity' ||
+        meta.contentKind === 'essay' ||
+        meta.contentKind === 'release' ||
+        meta.contentKind === 'discussion' ||
+        meta.contentKind === 'industry_policy')
+    ) {
+      explicitContentKind = meta.contentKind
+    }
+
+    if (kind === 'venue_call') {
+      const label =
+        typeof meta.venue === 'string' && meta.venue.trim()
+          ? meta.venue.trim()
+          : 'Venue Call'
+      if (!venueCallLabel) venueCallLabel = label
+    }
 
     if (kind === 'peer_review' || typeof meta.peerReviewTier === 'string') {
       const tier = meta.peerReviewTier as PeerReviewTier
@@ -159,6 +186,7 @@ export function extractClusterSignals(
   }
 
   const peerReviewScore = peerReviewTier ? PEER_TIER_SCORE[peerReviewTier] : 0
+  const venueCallScore = venueCallLabel ? 1.85 : 0
   const specialistScore =
     forumKarma > 0
       ? Math.log1p(forumKarma) * 0.65
@@ -177,6 +205,7 @@ export function extractClusterSignals(
 
   const hasExternalSignal =
     peerReviewScore > 0 ||
+    venueCallScore > 0 ||
     specialistScore > 0 ||
     practitionerScore > 0 ||
     generalistScore > 0 ||
@@ -190,6 +219,8 @@ export function extractClusterSignals(
     peerReviewTier,
     peerReviewVenue,
     peerReviewScore,
+    venueCallLabel,
+    venueCallScore,
     forumName,
     forumKarma,
     editorialSource,
@@ -202,6 +233,7 @@ export function extractClusterSignals(
     hnComments,
     generalistScore,
     multiSourceBonus,
+    explicitContentKind,
     isUnvettedPreprint,
     hasExternalSignal,
   }
@@ -219,6 +251,7 @@ export function computeLensWeightedSignal(
   const w = LENS_SIGNAL_WEIGHTS[lens]
   return (
     signals.peerReviewScore * w.peerReview +
+    signals.venueCallScore * Math.max(0.65, w.peerReview) +
     signals.specialistScore * w.specialistEndorsement +
     signals.practitionerScore * w.practitionerAdoption +
     signals.generalistScore * w.generalistDiscussion +
@@ -241,6 +274,16 @@ export function buildClusterSignalBadges(
     badges.push({
       kind: 'peer_review',
       label: signals.peerReviewVenue,
+      meaning: def.measures,
+      biasWarning: def.biasWarning,
+    })
+  }
+
+  if (signals.venueCallLabel) {
+    const def = SIGNAL_DEFINITIONS.venue_call
+    badges.push({
+      kind: 'venue_call',
+      label: signals.venueCallLabel,
       meaning: def.measures,
       biasWarning: def.biasWarning,
     })
@@ -320,4 +363,123 @@ export function buildClusterSignalBadges(
   }
 
   return badges
+}
+
+const OPPORTUNITY_TITLE_RE =
+  /^\[(CFP|Challenge|Opportunity|Grant|Fellowship)\b|\b(call for papers|cfp|fellowship|research residency|research grant|workshop on|challenge track|submission policies|scholarship|rfp|prize|postdoc|phd position|internship program|open call)\b/i
+
+const INDUSTRY_POLICY_HOSTS = new Set([
+  'openai.com',
+  'anthropic.com',
+  'deepmind.google',
+  'epoch.ai',
+  'technologyreview.com',
+  'importai.substack.com',
+  '80000hours.org',
+])
+
+const ESSAY_BLOG_HOSTS = new Set([
+  'bair.berkeley.edu',
+  'lilianweng.github.io',
+  'interconnects.ai',
+  'magazine.sebastianraschka.com',
+  'thegradient.pub',
+  'dwarkesh.com',
+  'metr.org',
+  'blog.iclr.cc',
+  'blog.neurips.cc',
+  'distill.pub',
+  'transformer-circuits.pub',
+  'simonwillison.net',
+  'karpathy.bearblog.dev',
+  'colah.github.io',
+])
+
+const RELEASE_HOSTS = new Set(['github.com', 'huggingface.co'])
+
+function extractHost(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/^www\./, '').toLowerCase()
+  } catch {
+    return ''
+  }
+}
+
+/**
+ * Classifies a cluster into a clear, user-filterable ContentKind so feeds can
+ * balance primary research papers against opportunities, essays, releases,
+ * community debates, and lab/policy shifts without distorting relevance scores.
+ */
+export function classifyClusterContentKind(
+  title: string,
+  canonicalUrl: string,
+  items: RawItemSignalRow[],
+  signals: ExtractedClusterSignals
+): ContentKind {
+  const host = extractHost(canonicalUrl)
+  const isPaperUrlOrPrefix =
+    title.startsWith('[Paper]') ||
+    host === 'arxiv.org' ||
+    (host === 'openreview.net' && canonicalUrl.includes('/forum')) ||
+    Boolean(signals.peerReviewTier) ||
+    signals.isUnvettedPreprint
+
+  // 1. Official venue calls & opportunity announcements (never misclassified as papers)
+  if (
+    signals.venueCallLabel ||
+    signals.explicitContentKind === 'opportunity' ||
+    (!isPaperUrlOrPrefix && OPPORTUNITY_TITLE_RE.test(title))
+  ) {
+    return 'opportunity'
+  }
+
+  // 2. Research papers (OpenReview, ArXiv, HF Papers)
+  if (isPaperUrlOrPrefix) {
+    return 'paper'
+  }
+
+  // 3. Explicit connector-tagged contentKind (e.g. GitHub release, curated lab policy, HF blog)
+  if (signals.explicitContentKind) {
+    return signals.explicitContentKind
+  }
+
+  // 4. Open-source releases, repositories, weights, and HF engineering blog
+  const hasGithubConnector = items.some((i) => i.connectorType === 'github')
+  if (
+    hasGithubConnector ||
+    (host === 'huggingface.co' && canonicalUrl.includes('/blog/')) ||
+    (RELEASE_HOSTS.has(host) && !canonicalUrl.includes('/papers/'))
+  ) {
+    return 'release'
+  }
+
+  // 5. Frontier lab announcements, compute/scaling reports, and AI policy
+  if (INDUSTRY_POLICY_HOSTS.has(host)) {
+    return 'industry_policy'
+  }
+
+  // 6. Research blogs, lab essays, and interviews
+  if (ESSAY_BLOG_HOSTS.has(host)) {
+    return 'essay'
+  }
+
+  // 7. Specialist forums (Alignment Forum / LessWrong) and generalist debates (HN / Lobsters / Reddit)
+  const isCommunityConnector = items.some(
+    (i) =>
+      i.connectorType === 'hackernews' ||
+      i.connectorType === 'lobsters' ||
+      i.connectorType === 'reddit'
+  )
+  if (host === 'alignmentforum.org' || host === 'lesswrong.com') {
+    return /\b(debate|critique|response to|against|why .* wrong|open thread)\b/i.test(
+      title
+    )
+      ? 'discussion'
+      : 'essay'
+  }
+  if (isCommunityConnector || signals.hnPoints > 0) {
+    return 'discussion'
+  }
+
+  return 'essay'
 }

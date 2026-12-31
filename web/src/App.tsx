@@ -20,9 +20,11 @@ import {
   X,
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { ALL_CONTENT_KINDS, CONTENT_KIND_META } from '@shared/metrics.ts'
 import type {
   CleanArticleResponse,
   ConnectorType,
+  ContentKind,
   FeedbackValue,
   Source,
   StoryCluster,
@@ -74,6 +76,9 @@ export default function App() {
   const [selectedTopicId, setSelectedTopicId] = useState<string>('')
   const [selectedConnector, setSelectedConnector] = useState<
     ConnectorType | ''
+  >('')
+  const [selectedContentKind, setSelectedContentKind] = useState<
+    ContentKind | ''
   >('')
   const [selectedSourceId, setSelectedSourceId] = useState<string>('')
   const [sourceFilterOpen, setSourceFilterOpen] = useState(false)
@@ -145,7 +150,7 @@ export default function App() {
   const [readerLoading, setReaderLoading] = useState(false)
 
   // Keyboard focus index & armed vote highlight (A / D -> Space to confirm)
-  const filterKey = `${activeView}|${selectedTopicId}|${selectedConnector}|${selectedSourceId}|${unreadOnly}|${showGated}|${debouncedQuery}`
+  const filterKey = `${activeView}|${selectedTopicId}|${selectedConnector}|${selectedContentKind}|${selectedSourceId}|${unreadOnly}|${showGated}|${debouncedQuery}`
   const [focusState, setFocusState] = useState<{
     key: string
     idx: number
@@ -244,7 +249,7 @@ export default function App() {
   }
 
   const loadStream = useCallback(async () => {
-    const cacheKey = `${activeView}|${selectedTopicId}|${selectedConnector}|${selectedSourceId}|${unreadOnly}|${showGated}|${debouncedQuery}`
+    const cacheKey = `${activeView}|${selectedTopicId}|${selectedConnector}|${selectedContentKind}|${selectedSourceId}|${unreadOnly}|${showGated}|${debouncedQuery}`
     const cached = streamCacheRef.current.get(cacheKey)
 
     // 1. Instant 0ms render from exact cache OR client-side filtered pool (zero wait for network!)
@@ -257,6 +262,7 @@ export default function App() {
           if (c.feedback < 0) return false
           if (!showGated && c.isGated) return false
           if (selectedTopicId && c.primaryTopicId !== selectedTopicId) return false
+          if (selectedContentKind && c.contentKind !== selectedContentKind) return false
           if (unreadOnly && c.readAt) return false
           if (
             selectedConnector &&
@@ -283,6 +289,7 @@ export default function App() {
       activeView === 'stream' &&
       !selectedTopicId &&
       !selectedConnector &&
+      !selectedContentKind &&
       !selectedSourceId &&
       !unreadOnly &&
       !showGated &&
@@ -291,6 +298,7 @@ export default function App() {
     const res = await api.fetchStream({
       topicId: selectedTopicId || undefined,
       connectorType: selectedConnector || undefined,
+      contentKind: selectedContentKind || undefined,
       sourceId: selectedSourceId || undefined,
       savedOnly: activeView === 'saved',
       unreadOnly,
@@ -310,6 +318,7 @@ export default function App() {
     activeView,
     selectedTopicId,
     selectedConnector,
+    selectedContentKind,
     selectedSourceId,
     unreadOnly,
     showGated,
@@ -321,11 +330,12 @@ export default function App() {
     loadingMoreRef.current = true
     setLoadingMoreStream(true)
     const reqSnap = streamReqSeqRef.current
-    const activeFilterSnap = `${selectedTopicId}|${selectedConnector}|${selectedSourceId}|${unreadOnly}|${showGated}|${debouncedQuery}`
+    const activeFilterSnap = `${selectedTopicId}|${selectedConnector}|${selectedContentKind}|${selectedSourceId}|${unreadOnly}|${showGated}|${debouncedQuery}`
     try {
       const res = await api.loadMoreStream({
         topicId: selectedTopicId || undefined,
         connectorType: selectedConnector || undefined,
+        contentKind: selectedContentKind || undefined,
         sourceId: selectedSourceId || undefined,
         unreadOnly,
         showGated,
@@ -354,6 +364,7 @@ export default function App() {
     activeView,
     selectedTopicId,
     selectedConnector,
+    selectedContentKind,
     selectedSourceId,
     unreadOnly,
     showGated,
@@ -1319,16 +1330,40 @@ export default function App() {
                 <button
                   type="button"
                   className={`filter-chip ${
-                    !selectedConnector && !selectedSourceId ? 'active' : ''
+                    !selectedConnector &&
+                    !selectedSourceId &&
+                    !selectedContentKind
+                      ? 'active'
+                      : ''
                   }`}
                   onClick={() => {
                     setSelectedConnector('')
                     setSelectedSourceId('')
+                    setSelectedContentKind('')
                     setSourceFilterOpen(false)
                   }}
                 >
                   All
                 </button>
+
+                <select
+                  id="content-kind-filter-select"
+                  className={`x-kind-select ${
+                    selectedContentKind ? 'active' : ''
+                  }`}
+                  aria-label="Filter by content type"
+                  value={selectedContentKind}
+                  onChange={(e) =>
+                    setSelectedContentKind(e.target.value as ContentKind | '')
+                  }
+                >
+                  <option value="">All types</option>
+                  {ALL_CONTENT_KINDS.map((kind) => (
+                    <option key={kind} value={kind}>
+                      {CONTENT_KIND_META[kind].label}
+                    </option>
+                  ))}
+                </select>
 
                 <div className="x-filter-popover-wrap">
                   <button

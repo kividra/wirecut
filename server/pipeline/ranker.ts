@@ -26,6 +26,7 @@ import {
   zNormalize,
 } from './learner.ts'
 import {
+  classifyClusterContentKind,
   computeLensWeightedSignal,
   extractClusterSignals,
   type RawItemSignalRow,
@@ -277,6 +278,7 @@ export async function recomputeAllClusterScores(
     .prepare(
       `SELECT
         c.id,
+        c.canonical_url,
         c.representative_title,
         c.snippet,
         c.primary_topic_id,
@@ -327,6 +329,7 @@ export async function recomputeAllClusterScores(
 
   const compiledTopics = new Map<string, CompiledTopicIntent>()
   const topicVectors = new Map<string, Float32Array>()
+  const topicDomainVectors = new Map<string, Float32Array>()
   const topicFacetVectors = new Map<
     string,
     Array<{ facet: CompiledFacet; vector: Float32Array }>
@@ -375,6 +378,7 @@ export async function recomputeAllClusterScores(
       hash: string
       parentTopicId?: string
       facet?: CompiledFacet
+      isDomainVec?: boolean
     }> = []
 
     for (const t of topics) {
@@ -385,6 +389,22 @@ export async function recomputeAllClusterScores(
         topicVectors.set(t.id, hit.vector)
       } else {
         missingTopicEntries.push({ id: t.id, text, hash: h })
+      }
+
+      const domainEntityId = `${t.id}::domain`
+      const domainText = `${t.name}. Conferences, workshops, call for papers, fellowships, grants, prizes, challenges, and frontier updates.`
+      const dh = hashContent(domainText)
+      const dHit = cachedTopics.get(domainEntityId)
+      if (dHit && dHit.contentHash === dh) {
+        topicDomainVectors.set(t.id, dHit.vector)
+      } else {
+        missingTopicEntries.push({
+          id: domainEntityId,
+          text: domainText,
+          hash: dh,
+          parentTopicId: t.id,
+          isDomainVec: true,
+        })
       }
 
       const compiled = compiledTopics.get(t.id)!
@@ -430,7 +450,9 @@ export async function recomputeAllClusterScores(
       missingTopicEntries.forEach((m, idx) => {
         const vec = res.vectors[idx]
         if (!vec) return
-        if (m.parentTopicId && m.facet) {
+        if (m.parentTopicId && m.isDomainVec) {
+          topicDomainVectors.set(m.parentTopicId, vec)
+        } else if (m.parentTopicId && m.facet) {
           const list = topicFacetVectors.get(m.parentTopicId) ?? []
           list.push({ facet: m.facet, vector: vec })
           topicFacetVectors.set(m.parentTopicId, list)
@@ -602,6 +624,8 @@ export async function recomputeAllClusterScores(
   interface ClusterSignalDraft {
     id: string
     bestTopic: Topic | null
+    kindAllowedByTopic: boolean
+    isOpportunity: boolean
     rawSemantic: number
     crossEncoderProb: number | null
     posSim: number
@@ -656,11 +680,21 @@ export async function recomputeAllClusterScores(
 
   for (const r of rows) {
     const id = String(r.id)
+    const canonicalUrl = String(r.canonical_url ?? '')
     const title = String(r.representative_title)
     const snippet = String(r.snippet ?? '')
     const haystack = `${title} ${snippet}`.toLowerCase()
     const cVec = clusterVectors.get(id)
     const cText = crossEncoderTexts.get(id) ?? title
+    const sourceCount = Number(r.source_count ?? 1)
+    const sigRows = signalRowsByCluster.get(id) ?? []
+    const extracted = extractClusterSignals(sigRows, sourceCount)
+    const contentKind = classifyClusterContentKind(
+      title,
+      canonicalUrl,
+      sigRows,
+      extracted
+    )
 
     const antiSim =
       cVec && antiVector ? Math.max(0, cosineSimilarity(cVec, antiVector)) : 0
@@ -671,6 +705,7 @@ export async function recomputeAllClusterScores(
     let bestSemantic = 0
     let bestWeighted = -1
     let bestCrossProb: number | null = null
+    let bestKindAllowed = true
 
     if (hasSemantic && cVec) {
       for (const topic of topics) {
@@ -678,10 +713,15 @@ export async function recomputeAllClusterScores(
         if (!tVec) continue
         const compiled = compiledTopics.get(topic.id)
         const topicSim = cosineSimilarity(cVec, tVec)
+        const dVec = topicDomainVectors.get(topic.id)
+        const domainSim = dVec ? cosineSimilarity(cVec, dVec) : topicSim
+        const kindAllowed = compiled
+          ? compiled.contentMix.enabledKinds.includes(contentKind)
+          : true
 
-        // Multi-facet matching: when user specified concrete focus facets (e.g. "Generalization", "RSI"),
-        // prioritize max facet affinity (65%) over broad parent domain similarity (35%) and
-        // evaluate Cross-Encoder against the best-matching expanded facet query.
+        // Multi-facet matching: prioritize max focus facet affinity (65%) for primary research papers,
+        // while allowing domain-wide complementary kinds (opportunities/CFPs, lab policy, releases)
+        // to match the parent domain when enabled so CFPs & frontier updates aren't starved by narrow paper keywords.
         const facetEntries = topicFacetVectors.get(topic.id) ?? []
         let bestFacet: CompiledFacet | null = null
         let maxFacetSim = -1
@@ -693,40 +733,66 @@ export async function recomputeAllClusterScores(
           }
         }
 
-        const baseSim =
+        const facetBlendedSim =
           bestFacet !== null
             ? 0.35 * topicSim + 0.65 * maxFacetSim
             : topicSim
+        const isDomainBroadKind =
+          contentKind === 'opportunity' ||
+          contentKind === 'industry_policy' ||
+          contentKind === 'release'
+        const baseSim =
+          contentKind === 'opportunity' && kindAllowed
+            ? Math.max(facetBlendedSim, topicSim, domainSim)
+            : isDomainBroadKind && kindAllowed
+            ? Math.max(facetBlendedSim, topicSim)
+            : facetBlendedSim
         const bm25Aux = bm25ByCluster.get(id)?.get(topic.id) ?? 0
         const combinedRel = baseSim + bm25Aux * 0.08
 
-        const ceQuery = bestFacet
-          ? bestFacet.queryText
-          : buildCrossEncoderQuery(topic, compiled)
+        const useParentCeQuery =
+          contentKind === 'opportunity' || contentKind === 'industry_policy'
+        const ceQuery =
+          !useParentCeQuery && bestFacet
+            ? bestFacet.queryText
+            : buildCrossEncoderQuery(topic, compiled)
         const pairHash = buildCrossEncoderPairHash(ceQuery, cText)
         const ceHit = crossEncoderCache.get(`${topic.id}|${id}`)
-        const ceProb = ceHit && ceHit.contentHash === pairHash ? ceHit.prob : null
+        const ceProb =
+          contentKind === 'opportunity'
+            ? null
+            : ceHit && ceHit.contentHash === pairHash
+            ? ceHit.prob
+            : null
 
         // If cross-encoder already scored this pair, let it guide best-topic selection too
         const selectionScore =
           (ceProb !== null ? ceProb * 0.65 + combinedRel * 0.35 : combinedRel) *
-          topic.weight
+          topic.weight *
+          (kindAllowed ? 1 : 0.4)
 
         if (selectionScore > bestWeighted) {
           bestWeighted = selectionScore
           bestSemantic = combinedRel
           bestTopic = topic
           bestCrossProb = ceProb
+          bestKindAllowed = kindAllowed
         }
       }
     } else {
       const inner = bm25ByCluster.get(id)
       for (const topic of topics) {
+        const compiled = compiledTopics.get(topic.id)
+        const kindAllowed = compiled
+          ? compiled.contentMix.enabledKinds.includes(contentKind)
+          : true
         const bm = inner?.get(topic.id) ?? 0
-        if (bm * topic.weight > bestWeighted && bm > 0) {
-          bestWeighted = bm * topic.weight
+        const weighted = bm * topic.weight * (kindAllowed ? 1 : 0.4)
+        if (weighted > bestWeighted && bm > 0) {
+          bestWeighted = weighted
           bestSemantic = bm
           bestTopic = topic
+          bestKindAllowed = kindAllowed
         }
       }
     }
@@ -763,11 +829,6 @@ export async function recomputeAllClusterScores(
       ? Math.exp(-ageDays / 60) - (ageDays > 180 ? (ageDays - 180) * 0.01 : 0)
       : Math.exp(-ageHours / 96) - (ageDays > 30 ? (ageDays - 30) * 0.05 : 0)
 
-    const sourceCount = Number(r.source_count ?? 1)
-    const extracted = extractClusterSignals(
-      signalRowsByCluster.get(id) ?? [],
-      sourceCount
-    )
     const rawCorroborationHeat = computeLensWeightedSignal(extracted, activeLens)
     const isUnvettedPreprint = extracted.isUnvettedPreprint
     const hasCommunityHeat = extracted.hasExternalSignal
@@ -775,6 +836,8 @@ export async function recomputeAllClusterScores(
     drafts.push({
       id,
       bestTopic,
+      kindAllowedByTopic: bestKindAllowed,
+      isOpportunity: contentKind === 'opportunity',
       rawSemantic: bestSemantic,
       crossEncoderProb: bestCrossProb,
       posSim,
@@ -901,13 +964,24 @@ export async function recomputeAllClusterScores(
     if (topics.length === 0 && d.feedback !== 1 && !d.saved) {
       isGated = 1
     } else if (topics.length > 0 && d.feedback !== 1 && !d.saved) {
-      if (d.mutedHit || strongAntiHit || d.ageDays > maxAllowedAgeDays) {
+      if (
+        d.mutedHit ||
+        strongAntiHit ||
+        d.ageDays > maxAllowedAgeDays ||
+        !d.kindAllowedByTopic
+      ) {
         isGated = 1
       } else if (!d.bestTopic) {
         isGated = 1
       } else {
         const gate = d.bestTopic.adaptiveThreshold ?? 0.34
-        if (d.crossEncoderProb !== null) {
+        if (d.isOpportunity && hasSemantic) {
+          // Opportunities (CFPs, workshops, fellowships) are evaluated against the topic's
+          // parent-domain floor so narrow paper keywords never starve genuine domain calls.
+          if (d.rawSemantic < Math.max(0.32, gate)) {
+            isGated = 1
+          }
+        } else if (d.crossEncoderProb !== null) {
           // Authoritative Cross-Encoder override: demotes bi-encoder false positives
           if (d.crossEncoderProb < gate) {
             isGated = 1
@@ -1094,6 +1168,7 @@ export async function runCrossEncoderBackgroundPass(
       .prepare(
         `SELECT
            c.id,
+           c.canonical_url,
            c.representative_title,
            c.snippet,
            c.published_at,
@@ -1107,11 +1182,46 @@ export async function runCrossEncoderBackgroundPass(
       )
       .all() as Array<{
       id: string
+      canonical_url: string
       representative_title: string
       snippet: string
       published_at: string
       article_excerpt: string | null
     }>
+
+    const ceSignalRows = appDb.db
+      .prepare(
+        `SELECT
+           i.cluster_id,
+           s.connector_type,
+           s.name AS source_name,
+           i.score_points,
+           i.comment_count,
+           i.raw_meta_json
+         FROM items i
+         JOIN sources s ON s.id = i.source_id
+         WHERE s.status != 'muted'`
+      )
+      .all() as Array<{
+      cluster_id: string
+      connector_type: string
+      source_name: string
+      score_points: number
+      comment_count: number
+      raw_meta_json: string | null
+    }>
+    const ceSignalByCluster = new Map<string, RawItemSignalRow[]>()
+    for (const sr of ceSignalRows) {
+      const list = ceSignalByCluster.get(sr.cluster_id) ?? []
+      list.push({
+        connectorType: sr.connector_type,
+        sourceName: sr.source_name,
+        scorePoints: Number(sr.score_points ?? 0),
+        commentCount: Number(sr.comment_count ?? 0),
+        rawMetaJson: sr.raw_meta_json ? String(sr.raw_meta_json) : null,
+      })
+      ceSignalByCluster.set(sr.cluster_id, list)
+    }
 
     const nowMs = Date.now()
     const pending: Array<{
@@ -1153,6 +1263,17 @@ export async function runCrossEncoderBackgroundPass(
         // Skip clusters beyond the topic's staleness horizon so Cross-Encoder capacity goes to eligible candidates
         if (ageDays > maxTopicAgeDays) continue
 
+        const sigRows = ceSignalByCluster.get(r.id) ?? []
+        const extracted = extractClusterSignals(sigRows, Math.max(1, sigRows.length))
+        const cKind = classifyClusterContentKind(
+          r.representative_title,
+          r.canonical_url ?? '',
+          sigRows,
+          extracted
+        )
+        if (!compiled.contentMix.enabledKinds.includes(cKind)) continue
+        if (cKind === 'opportunity') continue
+
         const doc = buildClusterEmbeddingText(
           r.representative_title,
           r.snippet ?? '',
@@ -1176,11 +1297,16 @@ export async function runCrossEncoderBackgroundPass(
               bestFacet = entry.facet
             }
           }
-          biSim =
+          const facetBlended =
             bestFacet !== null
               ? 0.35 * topicSim + 0.65 * maxFacetSim
               : topicSim
-          if (bestFacet) {
+          const isDomainBroadKind =
+            cKind === 'industry_policy' || cKind === 'release'
+          biSim = isDomainBroadKind
+            ? Math.max(facetBlended, topicSim)
+            : facetBlended
+          if (bestFacet && cKind !== 'industry_policy') {
             ceQuery = bestFacet.queryText
           }
         }

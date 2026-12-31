@@ -7,8 +7,10 @@ import { cors } from 'hono/cors'
 import { z } from 'zod'
 import type {
   ConnectorType,
+  ContentKind,
   FeedbackValue,
   SourceStatus,
+  TopicContentMix,
   UserProfile,
 } from '../shared/types.ts'
 import { discoverFeedsFromUrl } from './connectors/rss.ts'
@@ -36,6 +38,7 @@ import {
   scheduleRecomputeClusterScores,
 } from './pipeline/ranker.ts'
 import { buildMultiInterestTasteProfile } from './pipeline/tasteModel.ts'
+import { compileTopicIntent } from './pipeline/topicCompiler.ts'
 import { extractCleanArticleAndDiscussions } from './reader/extractor.ts'
 import { buildOpmlXml, parseOpmlFeeds } from './routes/opml.ts'
 import { buildCuratedRssXml } from './routes/syndication.ts'
@@ -339,6 +342,20 @@ export function createServerApp(
     return c.json({ profile: updated })
   })
 
+  const contentKindEnum = z.enum([
+    'paper',
+    'opportunity',
+    'essay',
+    'release',
+    'discussion',
+    'industry_policy',
+  ])
+  const contentMixSchema = z.object({
+    primaryKind: contentKindEnum.nullable(),
+    primaryShare: z.number().min(0.3).max(0.9),
+    enabledKinds: z.array(contentKindEnum).min(1),
+  })
+
   app.post('/api/onboarding/complete', async (c) => {
     const schema = z.object({
       antiInterestsText: z.string().optional(),
@@ -352,6 +369,7 @@ export function createServerApp(
             keywords: z.array(z.string()).optional(),
             weight: z.number().optional(),
             lens: z.enum(['auto', 'researcher', 'engineer', 'balanced']).optional(),
+            contentMix: contentMixSchema.optional(),
             enabled: z.boolean().optional(),
           })
         )
@@ -515,13 +533,28 @@ export function createServerApp(
       weight: z.number().min(0.2).max(3).optional(),
       color: z.string().regex(/^#[0-9a-fA-F]{6}$/).nullable().optional(),
       lens: z.enum(['auto', 'researcher', 'engineer', 'balanced']).optional(),
+      contentMix: contentMixSchema.nullable().optional(),
       enabled: z.boolean().optional(),
     })
     const body = schema.parse(await c.req.json())
+    const prevTopic = body.id
+      ? appDb.listTopics().find((t) => t.id === body.id)
+      : undefined
     const topic = appDb.upsertTopic(body)
-    void scheduleRecomputeClusterScores(appDb).catch((err) => {
-      console.warn('[Wirecut] Topic update rescore failed:', err)
-    })
+    const mixOrLensChanged =
+      Boolean(prevTopic) &&
+      (prevTopic!.lens !== topic.lens ||
+        JSON.stringify(prevTopic!.contentMix ?? null) !==
+          JSON.stringify(topic.contentMix ?? null))
+    if (mixOrLensChanged) {
+      await scheduleRecomputeClusterScores(appDb).catch((err) => {
+        console.warn('[Wirecut] Topic update rescore failed:', err)
+      })
+    } else {
+      void scheduleRecomputeClusterScores(appDb).catch((err) => {
+        console.warn('[Wirecut] Topic update rescore failed:', err)
+      })
+    }
 
     // Sync any newly provisioned unfetched sources for this topic or run background discovery
     if (topic.enabled && !appDb.syncInProgress) {
@@ -797,12 +830,26 @@ export function createServerApp(
     return c.json({ sources: appDb.listSources() })
   })
 
+  const buildTopicContentMixes = (): Map<string, TopicContentMix> => {
+    const mixes = new Map<string, TopicContentMix>()
+    for (const t of appDb.listTopics()) {
+      if (!t.enabled) continue
+      mixes.set(t.id, compileTopicIntent(t).contentMix)
+    }
+    return mixes
+  }
+
   // Stream & Briefing Queries
   app.get('/api/stream', (c) => {
     const topicId = c.req.query('topicId') || undefined
     const connectorType = (c.req.query('connectorType') || undefined) as
       | ConnectorType
       | undefined
+    const rawContentKind = c.req.query('contentKind') || undefined
+    const contentKind =
+      rawContentKind && contentKindEnum.safeParse(rawContentKind).success
+        ? (rawContentKind as ContentKind)
+        : undefined
     const sourceId = c.req.query('sourceId') || undefined
     const savedOnly = c.req.query('savedOnly') === 'true'
     const unreadOnly = c.req.query('unreadOnly') === 'true'
@@ -827,16 +874,19 @@ export function createServerApp(
     const profile = appDb.getProfile()
     const diversityMode = profile.uiPrefs.diversityMode ?? 'balanced'
     const explorationMode = profile.uiPrefs.explorationMode ?? 'low'
-    const skipExploration = Boolean(sourceId || savedOnly || searchQuery || showGated)
+    const skipExploration = Boolean(
+      sourceId || savedOnly || searchQuery || showGated || contentKind
+    )
     const shouldRerank =
       !savedOnly &&
       !searchQuery &&
       offset === 0 &&
       (diversityMode !== 'off' || (!skipExploration && explorationMode !== 'off'))
 
-    const fetchLimit = shouldRerank
-      ? Math.min(260, Math.max(limit * 2, 140))
-      : limit
+    const fetchLimit =
+      shouldRerank || contentKind
+        ? Math.min(260, Math.max(limit * 3, 180))
+        : limit
 
     let clusters = appDb.queryClusters({
       topicId,
@@ -850,6 +900,10 @@ export function createServerApp(
       limit: fetchLimit,
       offset,
     })
+
+    if (contentKind) {
+      clusters = clusters.filter((item) => item.contentKind === contentKind)
+    }
 
     if (shouldRerank && clusters.length > 1) {
       const effCfg = resolveEffectiveEmbeddingConfig(
@@ -895,9 +949,12 @@ export function createServerApp(
         skipTopicDiversity: Boolean(topicId),
         skipSourceDiversity: Boolean(sourceId),
         skipExploration,
+        topicContentMixes: contentKind ? undefined : buildTopicContentMixes(),
         positiveCentroids,
         sourceInteractionCounts,
       })
+    } else if (contentKind) {
+      clusters = clusters.slice(0, limit)
     }
 
     return c.json({
@@ -921,6 +978,7 @@ export function createServerApp(
           'arxiv',
         ])
         .optional(),
+      contentKind: contentKindEnum.optional(),
       sourceId: z.string().optional(),
       unreadOnly: z.boolean().optional(),
       showGated: z.boolean().optional(),
@@ -940,7 +998,9 @@ export function createServerApp(
     const profile = appDb.getProfile()
     const diversityMode = profile.uiPrefs.diversityMode ?? 'balanced'
     const explorationMode = profile.uiPrefs.explorationMode ?? 'low'
-    const skipExploration = Boolean(body.sourceId || body.q || body.showGated)
+    const skipExploration = Boolean(
+      body.sourceId || body.q || body.showGated || body.contentKind
+    )
     const shouldRerank =
       !body.q &&
       (diversityMode !== 'off' || (!skipExploration && explorationMode !== 'off'))
@@ -953,10 +1013,14 @@ export function createServerApp(
         unreadOnly: Boolean(body.unreadOnly),
         includeGated: Boolean(body.showGated),
         searchQuery: body.q || undefined,
-        limit: excludeSet.size + 80,
+        limit: excludeSet.size + 120,
         offset: 0,
       })
-      const remaining = pool.filter((item) => !excludeSet.has(item.id))
+      const remaining = pool.filter(
+        (item) =>
+          !excludeSet.has(item.id) &&
+          (!body.contentKind || item.contentKind === body.contentKind)
+      )
       if (!shouldRerank || remaining.length <= 1) {
         return remaining.slice(0, 25)
       }
@@ -1020,6 +1084,9 @@ export function createServerApp(
         skipTopicDiversity: Boolean(body.topicId),
         skipSourceDiversity: Boolean(body.sourceId),
         skipExploration,
+        topicContentMixes: body.contentKind
+          ? undefined
+          : buildTopicContentMixes(),
         positiveCentroids,
         sourceInteractionCounts,
         seedWindow,

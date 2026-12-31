@@ -7,6 +7,7 @@ import type {
   CleanArticleResponse,
   ClusterSourceBadge,
   ConnectorType,
+  ContentKind,
   EmbeddingConfig,
   FeedbackValue,
   ReaderLens,
@@ -18,6 +19,7 @@ import type {
   StagedSummary,
   StoryCluster,
   Topic,
+  TopicContentMix,
   UserProfile,
 } from '../../shared/types.ts'
 import { DEFAULT_CROSS_ENCODER_MODEL } from '../embeddings/crossEncoder.ts'
@@ -28,6 +30,7 @@ import {
 } from '../embeddings/provider.ts'
 import {
   buildClusterSignalBadges,
+  classifyClusterContentKind,
   extractClusterSignals,
   type RawItemSignalRow,
 } from '../pipeline/signals.ts'
@@ -42,6 +45,7 @@ import {
 export class AppDatabase {
   public readonly db: DatabaseSync
   public syncInProgress = false
+  private txDepth = 0
 
   constructor(dbPath?: string) {
     const legacyDbPath = path.resolve(process.cwd(), 'data', 'signal-feed.db')
@@ -66,12 +70,23 @@ export class AppDatabase {
       PRAGMA busy_timeout = 5000;
     `)
     this.migrate()
-    this.ensureSeeded()
-    this.reconcileCompiledResearchSources()
+    this.transaction(() => {
+      this.ensureSeeded()
+      this.reconcileCompiledResearchSources()
+    })
   }
 
   public transaction<T>(fn: () => T): T {
+    if (this.txDepth > 0) {
+      this.txDepth += 1
+      try {
+        return fn()
+      } finally {
+        this.txDepth -= 1
+      }
+    }
     this.db.exec('BEGIN IMMEDIATE')
+    this.txDepth = 1
     try {
       const result = fn()
       this.db.exec('COMMIT')
@@ -79,6 +94,8 @@ export class AppDatabase {
     } catch (err) {
       this.db.exec('ROLLBACK')
       throw err
+    } finally {
+      this.txDepth = 0
     }
   }
 
@@ -240,6 +257,7 @@ export class AppDatabase {
     this.ensureColumn('topics', 'adaptive_threshold', 'REAL NOT NULL DEFAULT 0.34')
     this.ensureColumn('topics', 'color', 'TEXT')
     this.ensureColumn('topics', 'lens', "TEXT NOT NULL DEFAULT 'auto'")
+    this.ensureColumn('topics', 'content_mix_json', 'TEXT')
     this.ensureColumn('sources', 'discovery_reason', 'TEXT')
     this.ensureColumn('sources', 'staged', 'INTEGER NOT NULL DEFAULT 0')
     this.ensureColumn('clusters', 'semantic_score', 'REAL NOT NULL DEFAULT 0')
@@ -393,6 +411,7 @@ export class AppDatabase {
           s.connector_type === 'arxiv' &&
           !s.url_or_query.startsWith('hf:') &&
           !s.url_or_query.startsWith('openreview:') &&
+          !s.url_or_query.startsWith('openreview-venues:') &&
           !s.url_or_query.startsWith('arxiv-vetted:')
         const isLegacyLowSignalHn =
           compiled.domain === 'ai_ml' &&
@@ -1030,19 +1049,31 @@ export class AppDatabase {
         rawLens === 'balanced'
           ? rawLens
           : 'auto'
-      return {
-        id: String(r.id),
-        name: String(r.name),
-        description: String(r.description),
-        keywords: JSON.parse(String(r.keywords_json ?? '[]')),
-        weight: Number(r.weight),
-        adaptiveThreshold: Number(r.adaptive_threshold ?? 0.34),
-        color: r.color ? String(r.color) : null,
-        lens,
-        enabled: Boolean(r.enabled),
-        createdAt: String(r.created_at),
-      }
-    })
+        let parsedContentMix: TopicContentMix | undefined
+        if (r.content_mix_json) {
+          try {
+            const parsed = JSON.parse(String(r.content_mix_json))
+            if (parsed && typeof parsed === 'object') {
+              parsedContentMix = parsed as TopicContentMix
+            }
+          } catch {
+            // ignore malformed JSON
+          }
+        }
+        return {
+          id: String(r.id),
+          name: String(r.name),
+          description: String(r.description),
+          keywords: JSON.parse(String(r.keywords_json ?? '[]')),
+          weight: Number(r.weight),
+          adaptiveThreshold: Number(r.adaptive_threshold ?? 0.34),
+          color: r.color ? String(r.color) : null,
+          lens,
+          contentMix: parsedContentMix,
+          enabled: Boolean(r.enabled),
+          createdAt: String(r.created_at),
+        }
+      })
   }
 
   public upsertTopic(input: {
@@ -1053,6 +1084,7 @@ export class AppDatabase {
     weight?: number
     color?: string | null
     lens?: ReaderLens
+    contentMix?: TopicContentMix | null
     enabled?: boolean
   }): Topic {
     const cleanName = input.name.trim()
@@ -1101,60 +1133,73 @@ export class AppDatabase {
         : 'auto'
     const nextLens: ReaderLens = input.lens ?? prevLens
 
+    const nextContentMixJson =
+      input.contentMix !== undefined
+        ? input.contentMix
+          ? JSON.stringify(input.contentMix)
+          : null
+        : existing?.content_mix_json
+        ? String(existing.content_mix_json)
+        : null
+
     const nextEnabled = existing
       ? (input.enabled ?? Boolean(existing.enabled))
       : (input.enabled ?? true)
 
-    if (existing) {
-      this.db
-        .prepare(
-          `UPDATE topics SET
-            name = ?, description = ?, keywords_json = ?, weight = ?, color = ?, lens = ?, enabled = ?
-           WHERE id = ?`
-        )
-        .run(
-          finalName,
-          cleanDesc,
-          JSON.stringify(keywords),
-          input.weight ?? Number(existing.weight),
-          nextColor,
-          nextLens,
-          nextEnabled ? 1 : 0,
-          id
-        )
-    } else {
-      this.db
-        .prepare(
-          `INSERT INTO topics (id, name, description, keywords_json, weight, color, lens, enabled, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
-        )
-        .run(
-          id,
-          cleanName,
-          cleanDesc,
-          JSON.stringify(keywords),
-          input.weight ?? 1.0,
-          nextColor,
-          nextLens,
-          nextEnabled ? 1 : 0,
-          new Date().toISOString()
-        )
-    }
+    return this.transaction(() => {
+      if (existing) {
+        this.db
+          .prepare(
+            `UPDATE topics SET
+              name = ?, description = ?, keywords_json = ?, weight = ?, color = ?, lens = ?, content_mix_json = ?, enabled = ?
+             WHERE id = ?`
+          )
+          .run(
+            finalName,
+            cleanDesc,
+            JSON.stringify(keywords),
+            input.weight ?? Number(existing.weight),
+            nextColor,
+            nextLens,
+            nextContentMixJson,
+            nextEnabled ? 1 : 0,
+            id
+          )
+      } else {
+        this.db
+          .prepare(
+            `INSERT INTO topics (id, name, description, keywords_json, weight, color, lens, content_mix_json, enabled, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .run(
+            id,
+            cleanName,
+            cleanDesc,
+            JSON.stringify(keywords),
+            input.weight ?? 1.0,
+            nextColor,
+            nextLens,
+            nextContentMixJson,
+            nextEnabled ? 1 : 0,
+            new Date().toISOString()
+          )
+      }
 
-    const updated = this.listTopics().find((t) => t.id === id)!
-    if (updated.enabled) {
-      this.provisionCatalogForTopics([updated])
-    } else {
-      // Immediately hide stories tagged solely under a paused topic (unless saved/upvoted)
-      this.db
-        .prepare(
-          `UPDATE clusters
-           SET is_gated = 1
-           WHERE primary_topic_id = ? AND feedback != 1 AND saved_at IS NULL`
-        )
-        .run(id)
-    }
-    return updated
+      const updated = this.listTopics().find((t) => t.id === id)!
+      if (updated.enabled) {
+        this.provisionCatalogForTopics([updated])
+      } else {
+        // Immediately hide stories tagged solely under a paused topic (unless saved/upvoted)
+        this.db
+          .prepare(
+            `UPDATE clusters
+             SET is_gated = 1
+             WHERE primary_topic_id = ? AND feedback != 1 AND saved_at IS NULL`
+          )
+          .run(id)
+      }
+      return updated
+    })
   }
 
   public updateTopicColor(id: string, color: string | null): Topic | null {
@@ -1251,6 +1296,7 @@ export class AppDatabase {
       keywords?: string[]
       weight?: number
       lens?: ReaderLens
+      contentMix?: TopicContentMix
       enabled?: boolean
     }>
   }): { topics: Topic[]; sources: Source[]; profile: UserProfile } {
@@ -1698,8 +1744,20 @@ export class AppDatabase {
     if (rows.length === 0) return []
 
     const clusterIds = rows.map((r) => String(r.id))
-    const { sourcesByCluster, signalBadgesByCluster } =
-      this.loadClusterBadges(clusterIds)
+    const clusterMetaById = new Map<
+      string,
+      { title: string; canonicalUrl: string }
+    >(
+      rows.map((r) => [
+        String(r.id),
+        {
+          title: String(r.representative_title ?? ''),
+          canonicalUrl: String(r.canonical_url ?? ''),
+        },
+      ])
+    )
+    const { sourcesByCluster, signalBadgesByCluster, contentKindByCluster } =
+      this.loadClusterBadges(clusterIds, clusterMetaById)
     const activeLensByTopicId = new Map<string, ResolvedReaderLens>()
     for (const topic of this.listTopics()) {
       activeLensByTopicId.set(topic.id, compileTopicIntent(topic).effectiveLens)
@@ -1712,7 +1770,8 @@ export class AppDatabase {
         r,
         sourcesByCluster.get(cid) ?? [],
         signalBadgesByCluster.get(cid) ?? [],
-        topicId ? activeLensByTopicId.get(topicId) : undefined
+        topicId ? activeLensByTopicId.get(topicId) : undefined,
+        contentKindByCluster.get(cid)
       )
     })
 
@@ -1735,9 +1794,17 @@ export class AppDatabase {
       .get(id) as Record<string, unknown> | undefined
 
     if (!row) return null
-    const { sourcesByCluster, signalBadgesByCluster } = this.loadClusterBadges([
-      id,
+    const clusterMetaById = new Map([
+      [
+        id,
+        {
+          title: String(row.representative_title ?? ''),
+          canonicalUrl: String(row.canonical_url ?? ''),
+        },
+      ],
     ])
+    const { sourcesByCluster, signalBadgesByCluster, contentKindByCluster } =
+      this.loadClusterBadges([id], clusterMetaById)
     const topicId = row.primary_topic_id ? String(row.primary_topic_id) : null
     const topic = topicId
       ? this.listTopics().find((t) => t.id === topicId)
@@ -1747,18 +1814,24 @@ export class AppDatabase {
       row,
       sourcesByCluster.get(id) ?? [],
       signalBadgesByCluster.get(id) ?? [],
-      activeLens
+      activeLens,
+      contentKindByCluster.get(id)
     )
   }
 
-  private loadClusterBadges(clusterIds: string[]): {
+  private loadClusterBadges(
+    clusterIds: string[],
+    clusterMetaById: Map<string, { title: string; canonicalUrl: string }>
+  ): {
     sourcesByCluster: Map<string, ClusterSourceBadge[]>
     signalBadgesByCluster: Map<string, SignalBadge[]>
+    contentKindByCluster: Map<string, ContentKind>
   } {
     const sourcesByCluster = new Map<string, ClusterSourceBadge[]>()
     const signalBadgesByCluster = new Map<string, SignalBadge[]>()
+    const contentKindByCluster = new Map<string, ContentKind>()
     if (clusterIds.length === 0) {
-      return { sourcesByCluster, signalBadgesByCluster }
+      return { sourcesByCluster, signalBadgesByCluster, contentKindByCluster }
     }
 
     const placeholders = clusterIds.map(() => '?').join(', ')
@@ -1825,9 +1898,21 @@ export class AppDatabase {
         cid,
         buildClusterSignalBadges(extracted, distinctCount)
       )
+      const meta = clusterMetaById.get(cid)
+      if (meta) {
+        contentKindByCluster.set(
+          cid,
+          classifyClusterContentKind(
+            meta.title,
+            meta.canonicalUrl,
+            sigRows,
+            extracted
+          )
+        )
+      }
     }
 
-    return { sourcesByCluster, signalBadgesByCluster }
+    return { sourcesByCluster, signalBadgesByCluster, contentKindByCluster }
   }
 
   public recordClusterInteraction(
@@ -2445,7 +2530,8 @@ export class AppDatabase {
     r: Record<string, unknown>,
     sources: ClusterSourceBadge[],
     signalBadges: SignalBadge[] = [],
-    activeLens?: ResolvedReaderLens
+    activeLens?: ResolvedReaderLens,
+    contentKind?: ContentKind
   ): StoryCluster {
     return {
       id: String(r.id),
@@ -2475,6 +2561,7 @@ export class AppDatabase {
       sources,
       signalBadges,
       activeLens,
+      contentKind,
     }
   }
 }

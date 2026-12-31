@@ -242,6 +242,22 @@ const CURATED_RESEARCH_RSS_HOSTS = new Set([
   'www.anthropic.com',
   'transformer-circuits.pub',
   'distill.pub',
+  'blog.iclr.cc',
+  'blog.neurips.cc',
+  'metr.org',
+  'epoch.ai',
+  'openai.com',
+  'huggingface.co',
+  'raw.githubusercontent.com',
+])
+
+const INDUSTRY_POLICY_RSS_HOSTS = new Set([
+  'deepmind.google',
+  'openai.com',
+  'anthropic.com',
+  'www.anthropic.com',
+  'epoch.ai',
+  'importai.substack.com',
 ])
 
 async function fetchForumGraphqlPosts(
@@ -382,14 +398,44 @@ export async function fetchRssSource(
   }
 
   if (CURATED_RESEARCH_RSS_HOSTS.has(sourceHost)) {
-    filteredItems = filteredItems.map((it) => ({
-      ...it,
-      rawMeta: {
-        ...it.rawMeta,
-        signalKind: 'specialist_endorsement',
-        editorialSource: source.name,
-      },
-    }))
+    const isAnthropicMirror =
+      sourceHost === 'raw.githubusercontent.com' &&
+      /anthropic/i.test(`${source.name} ${source.urlOrQuery}`)
+    const isPolicySource =
+      INDUSTRY_POLICY_RSS_HOSTS.has(sourceHost) || isAnthropicMirror
+    const isHfBlog =
+      sourceHost === 'huggingface.co' && /\/blog/i.test(source.urlOrQuery)
+    const isConferenceBlog =
+      sourceHost === 'blog.iclr.cc' || sourceHost === 'blog.neurips.cc'
+
+    filteredItems = filteredItems.map((it) => {
+      let contentKind:
+        | 'opportunity'
+        | 'essay'
+        | 'release'
+        | 'industry_policy' = 'essay'
+      if (
+        isConferenceBlog &&
+        /\b(submission|call for|cfp|prize|award|workshop|fellowship|grant|track|policy)\b/i.test(
+          it.title
+        )
+      ) {
+        contentKind = 'opportunity'
+      } else if (isHfBlog) {
+        contentKind = 'release'
+      } else if (isPolicySource) {
+        contentKind = 'industry_policy'
+      }
+      return {
+        ...it,
+        rawMeta: {
+          ...it.rawMeta,
+          signalKind: 'specialist_endorsement',
+          editorialSource: source.name,
+          contentKind,
+        },
+      }
+    })
   }
 
   return {

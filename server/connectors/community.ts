@@ -386,6 +386,11 @@ export async function fetchGitHubSource(
       publishedAt: safeIsoDate(repo.created_at ?? repo.pushed_at),
       scorePoints: Math.min(350, Math.round(Math.sqrt(stars) * 6)),
       commentCount: Number(repo.open_issues_count ?? 0),
+      rawMeta: {
+        signalKind: 'practitioner_adoption',
+        contentKind: 'release',
+        githubStars: stars,
+      },
     })
   }
 
@@ -637,11 +642,131 @@ function readOpenReviewField(
   return raw
 }
 
-// 6. OpenReview Peer-Review Search + ArXiv Venue-Parsed Search + Hugging Face Papers
+// 6. OpenReview Peer-Review & Active Venues Search + ArXiv Venue-Parsed Search + Hugging Face Papers
 export async function fetchArxivSource(
   source: Source
 ): Promise<FetchSourceResponse> {
   const q = source.urlOrQuery.trim()
+
+  // 6a-0. Active OpenReview Tier-1 Conferences, Workshops & Challenges (openreview-venues:...)
+  if (q.startsWith('openreview-venues:')) {
+    const res = await cleanHttpFetch(
+      'https://api2.openreview.net/groups?id=venues',
+      { accept: 'application/json', timeoutMs: 12000 }
+    )
+    if (!res.ok) throw new Error(`OpenReview venues HTTP ${res.status}`)
+    const payload = (await res.json()) as {
+      groups?: Array<{ members?: string[] }>
+    }
+    const members = payload.groups?.[0]?.members ?? []
+    const nowYear = new Date().getUTCFullYear()
+    const yearsRe = new RegExp(`(${nowYear}|${nowYear + 1})`)
+    const tierVenueRe =
+      /(ICLR|ICML|NeurIPS|ACL|EMNLP|CVPR|COLM|AAAI|IJCAI|CoRL|AISTATS|UAI|ECCV|KDD|TMLR|COLT)/i
+
+    const candidateIds = members
+      .filter((id) => tierVenueRe.test(id) && yearsRe.test(id))
+      .slice(-18)
+      .reverse()
+
+    const items: RawFetchedItem[] = []
+    const batchSize = 6
+    for (let i = 0; i < candidateIds.length; i += batchSize) {
+      const batch = candidateIds.slice(i, i + batchSize)
+      const fetched = await Promise.all(
+        batch.map(async (venueId): Promise<RawFetchedItem | null> => {
+          try {
+            const gRes = await cleanHttpFetch(
+              `https://api2.openreview.net/groups?id=${encodeURIComponent(
+                venueId
+              )}`,
+              { accept: 'application/json', timeoutMs: 8000 }
+            )
+            if (!gRes.ok) return null
+            const gPayload = (await gRes.json()) as {
+              groups?: Array<{
+                id?: string
+                cdate?: number
+                content?: Record<string, { value?: unknown }>
+              }>
+            }
+            const g = gPayload.groups?.[0]
+            if (!g) return null
+            const rawTitle = String(g.content?.title?.value ?? '').trim()
+            if (!rawTitle || rawTitle.length < 6) return null
+
+            const website = String(g.content?.website?.value ?? '').trim()
+            const targetUrl =
+              website && /^https?:\/\//i.test(website)
+                ? website
+                : `https://openreview.net/group?id=${encodeURIComponent(venueId)}`
+            const venueMatch = venueId.match(tierVenueRe)
+            const yearMatch = venueId.match(yearsRe)
+            const rawVenueToken = venueMatch?.[1] ?? 'OpenReview'
+            const canonicalVenue = /^neurips$/i.test(rawVenueToken)
+              ? 'NeurIPS'
+              : /^corl$/i.test(rawVenueToken)
+              ? 'CoRL'
+              : rawVenueToken === 'OpenReview'
+              ? 'OpenReview'
+              : rawVenueToken.toUpperCase()
+            const shortVenue = `${canonicalVenue} ${
+              yearMatch?.[1] ?? nowYear + 1
+            }`.trim()
+            const isChallenge = /challenge|competition|benchmark/i.test(
+              `${venueId} ${rawTitle}`
+            )
+            const isWorkshop = /workshop|symposium|tutorial/i.test(
+              `${venueId} ${rawTitle}`
+            )
+            const prefix = isChallenge
+              ? '[Challenge]'
+              : isWorkshop
+              ? '[CFP / Workshop]'
+              : '[CFP / Conference]'
+            const subtitle = String(g.content?.subtitle?.value ?? '').trim()
+            const location = String(g.content?.location?.value ?? '').trim()
+            const dateStr = String(g.content?.date?.value ?? '').trim()
+            const snippetParts = [
+              subtitle,
+              dateStr ? `Date: ${dateStr}` : '',
+              location ? `Location: ${location}` : '',
+              `OpenReview venue track: ${venueId}`,
+            ].filter(Boolean)
+
+            return {
+              externalId: `openreview-venue-${venueId}`,
+              url: targetUrl,
+              title: `${prefix} ${rawTitle}`,
+              author: shortVenue,
+              snippet: stripHtmlToSnippet(snippetParts.join(' · '), 380),
+              publishedAt: g.cdate
+                ? new Date(g.cdate).toISOString()
+                : new Date().toISOString(),
+              commentsUrl: `https://openreview.net/group?id=${encodeURIComponent(
+                venueId
+              )}`,
+              scorePoints: 0,
+              commentCount: 0,
+              rawMeta: {
+                signalKind: 'venue_call',
+                contentKind: 'opportunity',
+                venue: `CFP · ${shortVenue}`,
+                openreviewVenueId: venueId,
+              },
+            }
+          } catch {
+            return null
+          }
+        })
+      )
+      for (const it of fetched) {
+        if (it) items.push(it)
+      }
+    }
+
+    return { items }
+  }
 
   // 6a. OpenReview Peer-Reviewed Paper Search (openreview:<q1>||<q2>)
   if (q.startsWith('openreview:')) {
