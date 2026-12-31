@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import type { StoryCluster } from '../shared/types.ts'
 import { parseFeedPayload } from '../server/connectors/rss.ts'
 import { AppDatabase } from '../server/db/database.ts'
 import { createServerApp } from '../server/index.ts'
@@ -2131,8 +2132,167 @@ describe('Wirecut Core Pipeline & API', () => {
       appDb.db.close()
     }
   }, 15000)
+
+  it('normalizes engagement per channel so HN point scales do not bury Lobsters/RSS and breaks HN monoculture streaks in Stage-3 reranking', async () => {
+    const appDb = new AppDatabase(':memory:')
+    try {
+      for (const t of appDb.listTopics()) appDb.deleteTopic(t.id)
+      appDb.upsertTopic({
+        name: 'Systems & Databases',
+        description: 'Distributed databases, Linux kernel, storage engines, Rust',
+        keywords: ['databases', 'Linux', 'storage', 'Rust'],
+        lens: 'balanced',
+        enabled: true,
+      })
+
+      const hnSource = appDb.upsertSource({
+        connectorType: 'hackernews',
+        name: 'Hacker News (Frontpage)',
+        urlOrQuery: 'top',
+        siteUrl: 'https://news.ycombinator.com',
+        status: 'active',
+        trustScore: 0.72,
+      })
+      const lobstersSource = appDb.upsertSource({
+        connectorType: 'lobsters',
+        name: 'Lobsters (Hottest)',
+        urlOrQuery: 'hottest',
+        siteUrl: 'https://lobste.rs',
+        status: 'active',
+        trustScore: 0.72,
+      })
+
+      const nowIso = new Date(Date.now() - 4 * 3600 * 1000).toISOString()
+
+      // 5 distinct HN items spanning 200-500 pts (median ~350) + 5 distinct Lobsters items spanning 5-55 pts (standout at 55)
+      const hnTitles = [
+        'PostgreSQL B-Tree Vacuum Internals in Production',
+        'RocksDB Compaction Tuning for NVMe Clusters',
+        'Linux eBPF Socket Tracing Without Overhead',
+        'Rust Async Runtime Work-Stealing Scheduler Design',
+        'SQLite WAL Mode Checkpointing Under High Concurrency',
+      ]
+      ingestSourceItems(
+        appDb,
+        hnSource,
+        [200, 260, 320, 400, 500].map((pts, i) => ({
+          externalId: `hn-${i}`,
+          url: `https://hn-bench.example.org/storage-${i}`,
+          title: hnTitles[i],
+          snippet:
+            'Notes on distributed database write-ahead logs, Linux io_uring, and Rust storage engine internals.',
+          publishedAt: nowIso,
+          scorePoints: pts,
+          commentCount: Math.round(pts * 0.3),
+        }))
+      )
+
+      const lobTitles = [
+        'FreeBSD ZFS ARC Cache Eviction Strategies',
+        'DuckDB Vectorized Columnar Execution Engine Notes',
+        'Linux Kernel Page Cache Writeback Throttling Explained',
+        'FoundationDB Deterministic Simulation Testing Guide',
+        'TigerBeetle io_uring Storage Engine Benchmarks in Rust',
+      ]
+      ingestSourceItems(
+        appDb,
+        lobstersSource,
+        [5, 8, 12, 18, 55].map((pts, i) => ({
+          externalId: `lob-${i}`,
+          url: `https://lob-bench.example.org/storage-${i}`,
+          title: lobTitles[i],
+          snippet:
+            'Notes on distributed database write-ahead logs, Linux io_uring, and Rust storage engine internals.',
+          publishedAt: nowIso,
+          scorePoints: pts,
+          commentCount: Math.round(pts * 0.4),
+        }))
+      )
+
+      await recomputeAllClusterScores(appDb)
+      const ranked = appDb.queryClusters({ includeGated: true })
+      const topLobsters = ranked.find((c) =>
+        c.canonicalUrl.includes('lob-bench.example.org/storage-4')
+      )!
+      const midHn = ranked.find((c) =>
+        c.canonicalUrl.includes('hn-bench.example.org/storage-1')
+      )!
+
+      // Standout 55-pt Lobsters story (+1.8σ on Lobsters) must outrank below-median 260-pt HN story (-0.6σ on HN)
+      expect(topLobsters).toBeDefined()
+      expect(midHn).toBeDefined()
+      expect(topLobsters.finalScore).toBeGreaterThan(midHn.finalScore)
+
+      // Stage-3 connector diversity: 6 HN items with 6 distinct sourceIds + 3 RSS items slightly lower scored
+      const makeMockCluster = (
+        id: string,
+        connectorType: 'hackernews' | 'rss',
+        sourceId: string,
+        finalScore: number
+      ): StoryCluster => ({
+        id,
+        canonicalUrl: `https://example.org/${id}`,
+        representativeTitle: `Story ${id}`,
+        author: null,
+        snippet: 'Detailed technical analysis.',
+        summaryTakeaway: null,
+        whyItMatters: null,
+        primaryTopicId: 't1',
+        primaryTopicName: 'Systems',
+        semanticScore: 0.7,
+        isGated: false,
+        staged: false,
+        tier1Score: finalScore,
+        finalScore,
+        sourceCount: 1,
+        discussionPoints: connectorType === 'hackernews' ? 300 : 0,
+        commentCount: 50,
+        firstSeenAt: nowIso,
+        publishedAt: nowIso,
+        readAt: null,
+        savedAt: null,
+        feedback: 0,
+        sources: [
+          {
+            itemId: `i-${id}`,
+            sourceId,
+            sourceName: sourceId,
+            connectorType,
+            sourceStatus: 'active',
+            url: `https://example.org/${id}`,
+            commentsUrl: null,
+            scorePoints: 0,
+            commentCount: 0,
+          },
+        ],
+      })
+
+      const pool = [
+        makeMockCluster('hn-1', 'hackernews', 'hn-src-1', 84),
+        makeMockCluster('hn-2', 'hackernews', 'hn-src-2', 83.5),
+        makeMockCluster('hn-3', 'hackernews', 'hn-src-3', 83),
+        makeMockCluster('hn-4', 'hackernews', 'hn-src-4', 82.5),
+        makeMockCluster('hn-5', 'hackernews', 'hn-src-5', 82),
+        makeMockCluster('hn-6', 'hackernews', 'hn-src-6', 81.5),
+        makeMockCluster('rss-1', 'rss', 'rss-blog-1', 80.5),
+        makeMockCluster('rss-2', 'rss', 'rss-blog-2', 80.2),
+        makeMockCluster('rss-3', 'rss', 'rss-blog-3', 79.9),
+      ]
+
+      const mixed = diversifyClusters([...pool], new Map(), {
+        limit: 6,
+        mode: 'balanced',
+        explorationMode: 'off',
+        skipTopicDiversity: true,
+      })
+      const rssInTop6 = mixed.filter(
+        (c) => c.sources[0]?.connectorType === 'rss'
+      ).length
+      // Even though all 6 HN items have distinct sourceIds and higher raw scores, RSS must be interleaved
+      expect(mixed[0].id).toBe('hn-1')
+      expect(rssInTop6).toBeGreaterThanOrEqual(2)
+    } finally {
+      appDb.db.close()
+    }
+  }, 15000)
 })
-
-
-
-

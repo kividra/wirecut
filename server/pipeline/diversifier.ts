@@ -13,6 +13,7 @@ export interface DiversifyOptions {
   explorationMode?: ExplorationMode
   skipTopicDiversity?: boolean
   skipSourceDiversity?: boolean
+  skipConnectorDiversity?: boolean
   skipExploration?: boolean
   /** Per-topic content-mix quotas (primaryKind, primaryShare, enabledKinds) */
   topicContentMixes?: Map<string, TopicContentMix>
@@ -432,7 +433,7 @@ export function diversifyClusters(
         }
       }
 
-      // Axis 3: Source & Connector Fatigue
+      // Axis 3: Source & Connector Channel Fatigue
       let sourcePenalty = 0
       if (!opts.skipSourceDiversity) {
         const srcId = getPrimarySourceId(c)
@@ -449,9 +450,28 @@ export function diversifyClusters(
           if (hits5 > hits2) sourcePenalty += (hits5 - hits2) * 0.07
         }
 
-        const conn = getPrimaryConnector(c)
-        if (connectorStreak2 && conn && conn === tailConnector) {
-          sourcePenalty += 0.06
+        if (!opts.skipConnectorDiversity) {
+          const conn = getPrimaryConnector(c)
+          if (conn) {
+            let connHits5 = 0
+            for (const h of recentSource5) {
+              if (getPrimaryConnector(h) === conn) connHits5 += 1
+            }
+            if (conn === 'rss') {
+              // Independent blogs already carry distinct sourceIds; apply only a light RSS streak guard
+              if (connHits5 >= 3) sourcePenalty += (connHits5 - 2) * 0.05
+              if (connectorStreak2 && conn === tailConnector) {
+                sourcePenalty += 0.08
+              }
+            } else {
+              // Aggregator channels (HN, Reddit, Lobsters, Bluesky, GitHub, ArXiv) often span many
+              // synthetic query sourceIds; cap monoculture streaks across the 5-item sliding window
+              if (connHits5 >= 2) sourcePenalty += (connHits5 - 1) * 0.11
+              if (connectorStreak2 && conn === tailConnector) {
+                sourcePenalty += 0.22
+              }
+            }
+          }
         }
       }
 

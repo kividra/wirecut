@@ -964,6 +964,7 @@ export function createServerApp(
         explorationMode,
         skipTopicDiversity: Boolean(topicId),
         skipSourceDiversity: Boolean(sourceId),
+        skipConnectorDiversity: Boolean(connectorType),
         skipExploration,
         topicContentMixes: contentKind ? undefined : buildTopicContentMixes(),
         positiveCentroids,
@@ -1067,6 +1068,7 @@ export function createServerApp(
         explorationMode,
         skipTopicDiversity: Boolean(body.topicId),
         skipSourceDiversity: Boolean(body.sourceId),
+        skipConnectorDiversity: Boolean(body.connectorType),
         skipExploration,
         topicContentMixes: body.contentKind
           ? undefined

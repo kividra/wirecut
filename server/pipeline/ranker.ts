@@ -672,6 +672,9 @@ export async function recomputeAllClusterScores(
     rawCorroborationHeat: number
     hasCommunityHeat: boolean
     isUnvettedPreprint: boolean
+    primaryConnector: string
+    sourceCount: number
+    snippetLength: number
     sourceMetaRaw: string
     impressionsCount: number
     read: boolean
@@ -843,6 +846,12 @@ export async function recomputeAllClusterScores(
     )
     const isUnvettedPreprint = extracted.isUnvettedPreprint
     const hasCommunityHeat = extracted.hasExternalSignal
+    const primaryConnector =
+      sigRows[0]?.connectorType ??
+      String(r.connector_types ?? '').split(',')[0] ??
+      'rss'
+    const articleExcerptLen = String(r.article_excerpt ?? '').trim().length
+    const snippetLength = Math.max(snippet.trim().length, articleExcerptLen)
 
     drafts.push({
       id,
@@ -861,6 +870,9 @@ export async function recomputeAllClusterScores(
       rawCorroborationHeat,
       hasCommunityHeat,
       isUnvettedPreprint,
+      primaryConnector,
+      sourceCount,
+      snippetLength,
       sourceMetaRaw,
       impressionsCount: Number(r.impressions_count ?? 0),
       read: Boolean(r.read_at),
@@ -928,6 +940,33 @@ export async function recomputeAllClusterScores(
       : drafts.map((d) => d.rawCorroborationHeat)
   )
 
+  // Per-channel engagement normalization so high-volume point scales (HN 500 pts)
+  // never drown out smaller-scale communities (Lobsters 25 pts, Reddit 40 pts, Bluesky 15 likes)
+  const PER_CHANNEL_ENGAGEMENT_TYPES = new Set([
+    'hackernews',
+    'lobsters',
+    'reddit',
+    'bluesky',
+  ])
+  const channelHeatBuckets = new Map<string, number[]>()
+  for (const d of drafts) {
+    if (
+      d.hasCommunityHeat &&
+      d.sourceCount === 1 &&
+      PER_CHANNEL_ENGAGEMENT_TYPES.has(d.primaryConnector)
+    ) {
+      const arr = channelHeatBuckets.get(d.primaryConnector) ?? []
+      arr.push(d.rawCorroborationHeat)
+      channelHeatBuckets.set(d.primaryConnector, arr)
+    }
+  }
+  const channelHeatStats = new Map<string, ReturnType<typeof computeSeriesStats>>()
+  for (const [conn, vals] of channelHeatBuckets.entries()) {
+    if (vals.length >= 5) {
+      channelHeatStats.set(conn, computeSeriesStats(vals))
+    }
+  }
+
   const featureVectors = new Map<string, Record<RankingFeatureKey, number>>()
   const labeledSamples: LabeledRankingSample[] = []
 
@@ -948,11 +987,27 @@ export async function recomputeAllClusterScores(
         ? Math.max(0.15, d.crossEncoderProb)
         : Math.max(0.15, Math.min(1, (d.rawSemantic - 0.22) / 0.32))
     const rawTrustZ = zNormalize(d.rawTrust, trustStats)
-    const rawHeatZ = d.hasCommunityHeat
-      ? zNormalize(d.rawCorroborationHeat, heatStats)
-      : d.isUnvettedPreprint
-      ? -0.75
-      : 0
+    let rawHeatZ = 0
+    if (d.hasCommunityHeat) {
+      const perConnStats =
+        d.sourceCount === 1
+          ? channelHeatStats.get(d.primaryConnector)
+          : undefined
+      const baseZ = zNormalize(d.rawCorroborationHeat, perConnStats ?? heatStats)
+      const crossSourceBoost =
+        d.sourceCount > 1 ? Math.min(1.2, (d.sourceCount - 1) * 0.45) : 0
+      rawHeatZ = Math.max(-3, Math.min(3, baseZ + crossSourceBoost))
+    } else if (d.isUnvettedPreprint) {
+      rawHeatZ = -0.75
+    } else if (
+      d.primaryConnector === 'rss' &&
+      d.rawTrust >= 0.7 &&
+      d.snippetLength >= 60
+    ) {
+      // Substantive independent RSS essays lack a built-in upvote widget; give trusted
+      // publications a mild neutral-positive baseline so they compete fairly with aggregators
+      rawHeatZ = 0.25
+    }
     const rawNoveltyZ =
       rawNoveltyById.size > 0
         ? zNormalize(rawNoveltyById.get(d.id) ?? 0.5, noveltyStats)
@@ -1198,7 +1253,8 @@ export async function recomputeAllClusterScores(
  */
 export async function runCrossEncoderBackgroundPass(
   appDb: AppDatabase,
-  maxPairsPerTopic = 50
+  maxPairsPerTopic = 50,
+  maxTotalPairs?: number
 ): Promise<{ scoredPairs: number; modelId: string }> {
   if (crossEncoderInProgress) {
     return { scoredPairs: 0, modelId: DEFAULT_CROSS_ENCODER_MODEL }
@@ -1372,17 +1428,44 @@ export async function runCrossEncoderBackgroundPass(
       }
     }
 
-    if (pending.length === 0) {
+    const perTopicPending: Array<typeof pending> = []
+    for (const topic of topics) {
+      const topicBucket = pending.filter((p) => p.topicId === topic.id)
+      if (topicBucket.length > 0) perTopicPending.push(topicBucket)
+    }
+    let batch = pending
+    if (
+      typeof maxTotalPairs === 'number' &&
+      maxTotalPairs > 0 &&
+      pending.length > maxTotalPairs
+    ) {
+      const interleaved: typeof pending = []
+      let round = 0
+      while (interleaved.length < maxTotalPairs) {
+        let addedAny = false
+        for (const bucket of perTopicPending) {
+          if (round < bucket.length && interleaved.length < maxTotalPairs) {
+            interleaved.push(bucket[round])
+            addedAny = true
+          }
+        }
+        if (!addedAny) break
+        round += 1
+      }
+      batch = interleaved
+    }
+
+    if (batch.length === 0) {
       return { scoredPairs: 0, modelId: activeCEModel }
     }
 
     const probs = await scorePairsWithCrossEncoder(
-      pending.map((p) => ({ query: p.query, document: p.document })),
+      batch.map((p) => ({ query: p.query, document: p.document })),
       activeCEModel
     )
 
     appDb.saveCrossEncoderScoresBatch(
-      pending.map((p, idx) => ({
+      batch.map((p, idx) => ({
         topicId: p.topicId,
         clusterId: p.clusterId,
         modelId: activeCEModel,
@@ -1395,11 +1478,16 @@ export async function runCrossEncoderBackgroundPass(
     await scheduleRecomputeClusterScores(appDb)
 
     return {
-      scoredPairs: pending.length,
+      scoredPairs: batch.length,
       modelId: activeCEModel,
     }
   } catch (err) {
-    console.warn('[Wirecut] Cross-Encoder background pass failed:', err)
+    if (
+      !(err instanceof Error) ||
+      !err.message.includes('database is not open')
+    ) {
+      console.warn('[Wirecut] Cross-Encoder background pass failed:', err)
+    }
     return { scoredPairs: 0, modelId: DEFAULT_CROSS_ENCODER_MODEL }
   } finally {
     crossEncoderInProgress = false

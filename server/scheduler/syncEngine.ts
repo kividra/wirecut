@@ -249,10 +249,20 @@ export class SyncEngine {
         }
       }
 
-      await backfillMissingSnippets(this.appDb, 16).catch(() => 0)
+      const backfilled = await backfillMissingSnippets(this.appDb, 16).catch(
+        () => 0
+      )
+      if (backfilled > 0) {
+        clustersRanked = await recomputeAllClusterScores(this.appDb)
+      }
 
       this.appDb.updateProfile({ lastSyncAt: new Date().toISOString() })
-      // Fire-and-forget Cross-Encoder top-K scoring in background so Sync Feed stays fast
+      // Run a fast synchronous top-K Cross-Encoder pass on fresh non-staged syncs so
+      // cold-start clickbait/drama headlines are demoted before the first screen renders,
+      // then continue deeper candidates in the background.
+      if (!staged && firstPass.newItems > 0) {
+        await runCrossEncoderBackgroundPass(this.appDb, 5, 12).catch(() => null)
+      }
       void runCrossEncoderBackgroundPass(this.appDb, 40)
 
       let briefingGenerated = false
