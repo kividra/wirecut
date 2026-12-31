@@ -852,11 +852,11 @@ export async function fetchArxivSource(
 
   // 6d. Pure category list fast CDN shortcut
   const isPureCategoryList =
-    /^(?:cat:)?[a-z\-]+\.[A-Z]{2}(?:\s*,\s*(?:cat:)?[a-z\-]+\.[A-Z]{2})*$/.test(q)
+    /^(?:cat:)?[a-z-]+\.[A-Z]{2}(?:\s*,\s*(?:cat:)?[a-z-]+\.[A-Z]{2})*$/.test(q)
 
   if (isPureCategoryList) {
     const catMatches = Array.from(
-      q.matchAll(/\b([a-z\-]+\.[A-Z]{2})\b/g),
+      q.matchAll(/\b([a-z-]+\.[A-Z]{2})\b/g),
       (m) => m[1]
     )
     const combined: RawFetchedItem[] = []

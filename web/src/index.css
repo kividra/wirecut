@@ -254,16 +254,6 @@ a:hover {
   color: var(--accent-primary);
 }
 
-.x-nav-badge {
-  font-size: 0.75rem;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  padding: 1px 8px;
-  border-radius: var(--radius-pill);
-  background: var(--accent-soft);
-  color: var(--accent-primary);
-}
-
 .x-sync-cta {
   margin-top: 14px;
   width: 100%;
@@ -331,46 +321,6 @@ a:hover {
   border-bottom: 1px solid var(--border-subtle);
 }
 
-.x-tabs {
-  display: grid;
-  grid-template-columns: 1fr 1fr;
-}
-
-.x-tab-btn {
-  position: relative;
-  height: 53px;
-  border: none;
-  background: transparent;
-  color: var(--ink-muted);
-  font-size: 0.95rem;
-  font-weight: 500;
-  cursor: pointer;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  transition: background var(--transition-fast), color var(--transition-fast);
-}
-
-.x-tab-btn:hover {
-  background: var(--bg-hover);
-  color: var(--ink-primary);
-}
-
-.x-tab-btn.active {
-  color: var(--ink-primary);
-  font-weight: 700;
-}
-
-.x-tab-btn.active::after {
-  content: '';
-  position: absolute;
-  bottom: 0;
-  width: 64px;
-  height: 2.5px;
-  border-radius: 9999px;
-  background: var(--decor-tab);
-}
-
 .x-page-bar {
   display: flex;
   align-items: center;
@@ -388,28 +338,6 @@ a:hover {
 }
 
 .x-page-subtitle {
-  font-size: 0.82rem;
-  color: var(--ink-muted);
-  margin-top: 2px;
-}
-
-/* Slim, Calm Briefing Sub-Header */
-.x-briefing-bar {
-  padding: 14px 20px;
-  border-bottom: 1px solid var(--border-subtle);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-}
-
-.x-briefing-title {
-  font-size: 0.95rem;
-  font-weight: 700;
-  color: var(--ink-primary);
-}
-
-.x-briefing-meta {
   font-size: 0.82rem;
   color: var(--ink-muted);
   margin-top: 2px;

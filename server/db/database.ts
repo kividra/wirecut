@@ -549,7 +549,7 @@ export class AppDatabase {
     }
   }
 
-  public provisionCatalogForTopics(topics: Topic[]): Source[] {
+  private provisionCatalogForTopics(topics: Topic[]): Source[] {
     const activeTopics = topics.filter((t) => t.enabled)
     if (activeTopics.length === 0) return []
 
@@ -972,19 +972,19 @@ export class AppDatabase {
       mutedTerms: patch.mutedTerms ?? current.mutedTerms,
       briefingSchedule: {
         ...current.briefingSchedule,
-        ...(patch.briefingSchedule ?? {}),
+        ...patch.briefingSchedule,
       },
       llmConfig: {
         ...current.llmConfig,
-        ...(patch.llmConfig ?? {}),
+        ...patch.llmConfig,
       },
       embeddingConfig: {
         ...current.embeddingConfig,
-        ...(patch.embeddingConfig ?? {}),
+        ...patch.embeddingConfig,
       },
       uiPrefs: {
         ...current.uiPrefs,
-        ...(patch.uiPrefs ?? {}),
+        ...patch.uiPrefs,
       },
       lastSyncAt:
         patch.lastSyncAt !== undefined ? patch.lastSyncAt : current.lastSyncAt,
@@ -2515,7 +2515,7 @@ export function extractKeywordsFromText(text: string): string[] {
     .toLowerCase()
     .replace(/[^a-z0-9+#.\-\s]/g, ' ')
     .split(/\s+/)
-    .map((t) => t.replace(/^[.\-]+|[.\-]+$/g, ''))
+    .map((t) => t.replace(/^[.-]+|[.-]+$/g, ''))
     .filter((t) => t.length >= 3 && !STOP_WORDS.has(t))
 
   return Array.from(new Set(tokens)).slice(0, 14)

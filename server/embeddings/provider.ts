@@ -386,22 +386,6 @@ export function cosineSimilarity(a: Float32Array, b: Float32Array): number {
   return dot
 }
 
-export function computeCentroid(vectors: Float32Array[]): Float32Array | null {
-  if (vectors.length === 0) return null
-  const dims = vectors[0].length
-  const acc = new Float32Array(dims)
-  let count = 0
-  for (const v of vectors) {
-    if (v.length !== dims) continue
-    for (let i = 0; i < dims; i += 1) {
-      acc[i] += v[i]
-    }
-    count += 1
-  }
-  if (count === 0) return null
-  return l2Normalize(acc)
-}
-
 export function serializeVector(vec: Float32Array): Uint8Array {
   return new Uint8Array(vec.buffer, vec.byteOffset, vec.byteLength)
 }

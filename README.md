@@ -6,7 +6,7 @@
 ![Node 22+](https://img.shields.io/badge/Node.js-22%2B-339933)
 ![Local ONNX](https://img.shields.io/badge/Ranking-Local%20ONNX%20%2B%20SQLite-1f2937)
 
-Wirecut ingests **RSS / Atom / JSON Feeds, Hacker News, Lobsters, Reddit, GitHub Releases, Bluesky, and ArXiv** into a single local SQLite database, deduplicates cross-posted stories into clusters, and cuts through the static with a transparent 3-stage local ML pipeline — with **zero cloud lock-in, zero tracking, and zero engagement-bait algorithms**.
+Wirecut ingests **RSS / Atom / JSON Feeds, OpenReview, ArXiv, Hugging Face Papers, Hacker News, Lobsters, Reddit, GitHub Releases, and Bluesky** into a single local SQLite database, deduplicates cross-posted stories into clusters, and cuts through the static with a transparent 3-stage local ML pipeline — with **zero cloud lock-in, zero tracking, and zero engagement-bait algorithms**.
 
 ![Wirecut Obsidian Dark Reader](docs/screenshot-dark.png)
 
@@ -15,9 +15,10 @@ Wirecut ingests **RSS / Atom / JSON Feeds, Hacker News, Lobsters, Reddit, GitHub
 ## Why Wirecut?
 
 - **Local-First 3-Stage Ranking Engine**
-  - **Stage 1 (Bi-Encoder + BM25)**: Quantized local ONNX [`EmbeddingGemma 2`](https://huggingface.co/onnx-community/embeddinggemma-2-ONNX) (`q4`) + SQLite FTS5 lexical matching.
+  - **Stage 1 (Bi-Encoder + BM25)**: Quantized local ONNX [`EmbeddingGemma 2`](https://huggingface.co/onnx-community/embeddinggemma-2-ONNX) (`q4`) + SQLite FTS5 lexical matching with multi-facet topic compilation.
   - **Stage 2 (Cross-Encoder Reranker + Multi-Interest Taste)**: Local `ms-marco-MiniLM-L-6-v2` pairwise reranking, 14-day recency-weighted spherical k-means taste centroids, and L2-regularized online logistic learning strictly from **explicit** votes & saves (clicks never pollute your taste).
   - **Stage 3 (Diversity, Exploration & Impression Fatigue)**: Calibrated MMR topic/source diversity, UCB1 trial-source exploration, and viewport impression fatigue so unread scrolled-past stories gently yield to fresh signal.
+- **Transparent Signal Provenance & Per-Topic Reader Lenses**: Separates peer-reviewed venues (OpenReview / ArXiv), specialist endorsement (Alignment Forum / LessWrong karma & curated labs), practitioner adoption (Hugging Face upvotes / GitHub stars), and generalist discussion (HN) — with explicit selection-bias tooltips on every story card and switchable **Researcher**, **AI Engineer**, and **Balanced** lenses per topic.
 - **1-Click OPML 2.0 Migration**: Import your subscriptions from Feedly, Inoreader, Feedbin, NetNewsWire, or Miniflux in seconds (with automatic background fetch) — and export anytime.
 - **Clean Reader & Inline Discussions**: Extracts distraction-free article text with Mozilla Readability + strict HTML sanitization, alongside HN / Lobsters / Reddit discussions.
 - **Autonomous Source Trial & Auto-Decay**: New discovered feeds start in `trial`; upvoted/saved feeds promote to `active`, while noisy feeds automatically decay.
@@ -95,7 +96,7 @@ When `WIRECUT_PASSWORD` is unset, Wirecut opens directly with zero login frictio
 
 ```bash
 npm run build      # Type-checks server & Electron main, builds Vite frontend
-npm run lint       # Runs Oxlint on the web frontend
+npm run lint       # Runs Oxlint across server, shared, Electron, tests, and web
 npm test           # Runs Vitest unit & integration suite
 npm run dist:win   # Builds Windows x64 NSIS installer into release/
 ```

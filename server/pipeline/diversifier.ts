@@ -142,7 +142,7 @@ export function diversifyClusters(
 
   // 3. Greedy selection with sliding semantic, topic, source windows + controlled exploration slots
   const selected: StoryCluster[] = []
-  const history: StoryCluster[] = [...(opts.seedWindow ?? []).slice(-6)]
+  const history: StoryCluster[] = (opts.seedWindow ?? []).slice(-6)
   const used = new Uint8Array(n)
   const SEM_WINDOW = 6
 

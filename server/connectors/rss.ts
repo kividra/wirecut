@@ -385,7 +385,7 @@ export async function fetchRssSource(
     filteredItems = filteredItems.map((it) => ({
       ...it,
       rawMeta: {
-        ...(it.rawMeta ?? {}),
+        ...it.rawMeta,
         signalKind: 'specialist_endorsement',
         editorialSource: source.name,
       },

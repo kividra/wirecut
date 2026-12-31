@@ -86,7 +86,7 @@ function sphericalDispersion(
   centroids: Float32Array[]
 ): { dispersion: number; assignments: number[] } {
   let dispersion = 0
-  const assignments = new Array<number>(samples.length).fill(0)
+  const assignments = Array.from({ length: samples.length }, () => 0)
 
   for (let i = 0; i < samples.length; i += 1) {
     const s = samples[i]
@@ -201,7 +201,7 @@ export function clusterWeightedCentroids(
     assignments = finalStep.assignments
 
     // Verify every cluster has >= 2 items
-    const counts = new Array<number>(k).fill(0)
+    const counts = Array.from({ length: k }, () => 0)
     for (const a of assignments) counts[a] += 1
     const allHaveMinSize = counts.every((c) => c >= 2)
 
