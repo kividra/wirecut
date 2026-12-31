@@ -487,7 +487,7 @@ const TOP_RESEARCH_ORG_RE =
   /\b(google|deepmind|anthropic|openai|meta|fair|stanford|mit|berkeley|bair|cmu|carnegie mellon|harvard|eth zurich|oxford|cambridge|cohere|nvidia|microsoft|sakana|prime intellect|bytedance|tsinghua|alibaba|qwen|deepseek|allenai|allen institute|princeton|cornell|nyu|epfl|technion|max planck|duke|unc|university of north carolina|mila|apple|hugging face|mistral|xai)\b/i
 
 const PEER_REVIEW_VENUE_RE =
-  /\b(ICLR|NeurIPS|NIPS|ICML|COLT|ACL|EMNLP|NAACL|CVPR|ICCV|ECCV|AAAI|AISTATS|UAI|JMLR|TMLR|Nature|Science|STOC|FOCS|SODA|SOSP|OSDI|SIGCOMM|PLDI|POPL|ICSE|CHI|KDD|WWW)(?:\s*['’]?\s*(20\d{2}))?/i
+  /\b(ICLR|NeurIPS|NIPS|ICML|COLT|ACL|EMNLP|NAACL|CVPR|ICCV|ECCV|AAAI|AISTATS|UAI|JMLR|TMLR|Nature|Science|STOC|FOCS|SODA|SOSP|OSDI|SIGCOMM|PLDI|POPL|ICSE|CHI|KDD|TheWebConf|WWW(?!\.))(?:\s*['’]?\s*(20\d{2}))?/i
 
 export type PeerReviewTier = 'oral' | 'spotlight' | 'accepted' | 'under_review'
 
@@ -777,12 +777,56 @@ export async function fetchArxivSource(
       .filter(Boolean)
       .slice(0, 3)
     const nowMs = Date.now()
-    const maxAgeMs = 365 * 24 * 3600 * 1000
+    const maxAgeMs = 180 * 24 * 3600 * 1000
     const tierWeight: Record<PeerReviewTier, number> = {
       oral: 4,
       spotlight: 3,
       accepted: 2,
       under_review: 1,
+    }
+    const queryStopWords = new Set([
+      'the',
+      'and',
+      'for',
+      'with',
+      'from',
+      'into',
+      'that',
+      'this',
+      'using',
+      'via',
+      'models',
+      'model',
+      'language',
+      'learning',
+      'neural',
+      'deep',
+      'machine',
+      'research',
+      'papers',
+      'paper',
+    ])
+    const matchesQueryStrictly = (haystack: string, subQ: string): boolean => {
+      const normHay = haystack
+        .toLowerCase()
+        .replace(/[-_]/g, ' ')
+        .replace(/\s+/g, ' ')
+      const normQ = subQ
+        .toLowerCase()
+        .replace(/[-_]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+      if (!normQ) return true
+      if (normHay.includes(normQ)) return true
+      const tokens = normQ
+        .split(' ')
+        .filter((t) => t.length >= 3 && !queryStopWords.has(t))
+      if (tokens.length === 0) return true
+      return tokens.every((tok) =>
+        new RegExp(`\\b${tok.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'i').test(
+          normHay
+        )
+      )
     }
 
     const byForum = new Map<
@@ -826,6 +870,13 @@ export async function fetchArxivSource(
             const abstract = String(
               readOpenReviewField(note.content, 'abstract') ?? ''
             ).trim()
+            // Skip 1-sentence stubs or empty submissions lacking real substance
+            if (abstract.length < 160 && tldr.length < 100) continue
+            // Reject loose OR-bag-of-words false positives (e.g. matching only "self" from "recursive self-improvement")
+            if (!matchesQueryStrictly(`${titleRaw} ${tldr} ${abstract}`, subQ)) {
+              continue
+            }
+
             const authorsVal = readOpenReviewField(note.content, 'authors')
             const authors = Array.isArray(authorsVal)
               ? authorsVal.slice(0, 3).map(String).join(', ')
@@ -837,7 +888,7 @@ export async function fetchArxivSource(
               : new Date().toISOString()
             const ageDays = Math.max(0, (nowMs - ts) / (24 * 3600 * 1000))
             const rankScore =
-              tierWeight[extracted.tier] * 10 + Math.max(0, 5 - ageDays * 0.02)
+              tierWeight[extracted.tier] * 6 + Math.max(0, 16 - ageDays * 0.09)
 
             const item: RawFetchedItem = {
               externalId: `openreview-${forumId}`,
@@ -856,6 +907,7 @@ export async function fetchArxivSource(
                 venue: extracted.venue,
                 peerReviewTier: extracted.tier,
                 openreviewId: forumId,
+                openreviewAbstract: abstract || tldr,
               },
             }
 
@@ -872,7 +924,7 @@ export async function fetchArxivSource(
 
     const items = Array.from(byForum.values())
       .sort((a, b) => b.rankScore - a.rankScore)
-      .slice(0, 18)
+      .slice(0, 14)
       .map((e) => e.item)
 
     return { items }
@@ -886,7 +938,7 @@ export async function fetchArxivSource(
       .map((s) => s.trim())
       .filter(Boolean)
       .slice(0, 3)
-    const maxAgeMs = 270 * 24 * 3600 * 1000
+    const maxAgeMs = 150 * 24 * 3600 * 1000
     const nowMs = Date.now()
     const byId = new Map<
       string,
@@ -911,7 +963,13 @@ export async function fetchArxivSource(
               if (!Number.isNaN(pubMs) && nowMs - pubMs > maxAgeMs) continue
             }
             const formatted = formatHfPaperItem(row)
-            if (!formatted || !formatted.passesGate) continue
+            if (
+              !formatted ||
+              !formatted.passesGate ||
+              (formatted.item.snippet?.length ?? 0) < 90
+            ) {
+              continue
+            }
             const prev = byId.get(formatted.item.externalId)
             if (!prev || formatted.qualityScore > prev.qualityScore) {
               byId.set(formatted.item.externalId, {
@@ -928,7 +986,7 @@ export async function fetchArxivSource(
 
     const items = Array.from(byId.values())
       .sort((a, b) => b.qualityScore - a.qualityScore)
-      .slice(0, 18)
+      .slice(0, 14)
       .map((e) => e.item)
 
     return { items }
@@ -1038,13 +1096,41 @@ export async function fetchArxivSource(
       : [parsed.feed.entry]
     : []
 
+  // Extract unstemmed ti: terms so Lucene over-stemming (e.g. "generalization" matching "Generation") is rejected
+  const requiredTitleTerms: string[] = []
+  for (const m of arxivExpr.matchAll(/ti:(?:"([^"]+)"|([^\s()]+))/gi)) {
+    const rawTerm = (m[1] || m[2] || '').trim().toLowerCase()
+    if (rawTerm.length >= 3) requiredTitleTerms.push(rawTerm)
+  }
+  const matchesArxivTitleTerms = (titleStr: string, summaryStr: string): boolean => {
+    if (requiredTitleTerms.length === 0) return true
+    const hay = `${titleStr} ${summaryStr}`
+      .toLowerCase()
+      .replace(/[-_]/g, ' ')
+      .replace(/\s+/g, ' ')
+    return requiredTitleTerms.some((term) => {
+      const norm = term.replace(/[-_]/g, ' ').replace(/\s+/g, ' ').trim()
+      if (hay.includes(norm)) return true
+      // Allow morphological suffix for single research stems (generalization -> generalize/generalizing, NOT generation)
+      if (!norm.includes(' ') && norm.length >= 8 && norm.endsWith('ization')) {
+        return hay.includes(norm.slice(0, -5)) // e.g. "generaliz"
+      }
+      return false
+    })
+  }
+
   const acceptedItems: RawFetchedItem[] = []
   const preprintItems: RawFetchedItem[] = []
 
   for (const entry of rawEntries) {
     const idUrl = String(entry.id ?? '').trim()
     const title = stripHtmlToSnippet(entry.title ?? '', 240)
+    const rawSummary = stripHtmlToSnippet(entry.summary ?? '', 1200)
     if (!idUrl || !title) continue
+    if (isVettedMode) {
+      if (rawSummary.length < 120) continue
+      if (!matchesArxivTitleTerms(title, rawSummary)) continue
+    }
 
     const authorsRaw = entry.author
       ? Array.isArray(entry.author)
@@ -1076,7 +1162,7 @@ export async function fetchArxivSource(
       url: canonicalArxiv,
       title: `[Paper] ${title}`,
       author: authorNames || null,
-      snippet: stripHtmlToSnippet(entry.summary ?? '', 380),
+      snippet: rawSummary.slice(0, 380),
       publishedAt: safeIsoDate(entry.published ?? entry.updated),
       rawMeta: venueInfo
         ? {
@@ -1084,10 +1170,12 @@ export async function fetchArxivSource(
             venue: venueInfo.venue,
             peerReviewTier: venueInfo.tier,
             arxivComment: commentText.slice(0, 160),
+            arxivAbstract: rawSummary,
           }
         : {
             signalKind: 'unvetted_preprint',
             arxivComment: commentText ? commentText.slice(0, 120) : null,
+            arxivAbstract: rawSummary,
           },
     }
 

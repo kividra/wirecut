@@ -37,13 +37,13 @@ export const SIGNAL_DEFINITIONS: Record<SignalKind, SignalDefinition> = {
   },
   specialist_endorsement: {
     kind: 'specialist_endorsement',
-    shortLabel: 'Specialist Endorsement',
+    shortLabel: 'Specialist & Curator Signal',
     measures:
-      'Domain-expert forum karma (Alignment Forum, LessWrong) or editorial selection by dedicated research labs & thinkers (BAIR, DeepMind, Lil’Log, Interconnects).',
+      'Editorial selection and breakdowns by human AI research curators (DAIR.AI, Turing Post, The AI Timeline, Interconnects, Ahead of AI), domain-expert forum karma (Alignment Forum, LessWrong), or lab research blogs (BAIR, METR, Lil’Log).',
     goodFor:
-      'Researchers and conceptual thinkers evaluating ideas before formal citations accrue.',
+      'Researchers seeking human-vetted breakthroughs, first-principles explainers, and timely papers before conference cycles finish.',
     biasWarning:
-      'Biased toward established labs and specific intellectual circles; can miss independent outsiders.',
+      'Reflects each curator’s or community’s editorial taste and focus areas; can miss quiet niche theory or outsiders.',
   },
   practitioner_adoption: {
     kind: 'practitioner_adoption',
@@ -133,7 +133,7 @@ export const RANKING_FEATURE_META: Record<RankingFeatureKey, RankingFeatureMeta>
     freshness: {
       label: 'Intent-Aware Freshness',
       measures:
-        'Recency decay tuned by intent (~42d half-life / 270d window for research; ~2.8d / 60d for news & engineering).',
+        'Recency decay tuned by intent (~28d half-life / 150d window for research; ~2.8d / 60d for news & engineering).',
       blindSpot:
         'Measures timeliness, never quality — newer does not mean better.',
     },

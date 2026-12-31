@@ -30,6 +30,7 @@ export interface ExtractedClusterSignals {
   forumName: string | null
   forumKarma: number
   editorialSource: string | null
+  curatorNames: string[]
   specialistScore: number
   hfUpvotes: number
   githubStars: number
@@ -65,7 +66,7 @@ function formatCompactCount(n: number): string {
 
 /**
  * Extracts distinct, non-conflated signal dimensions from all items belonging to a cluster.
- * Keeps Peer Review, Specialist Endorsement, Practitioner Adoption (HF/GitHub), and
+ * Keeps Peer Review, Specialist & Curator Endorsement, Practitioner Adoption (HF/GitHub), and
  * Generalist Discussion (HN/Lobsters/Reddit) strictly separate.
  */
 export function extractClusterSignals(
@@ -78,6 +79,7 @@ export function extractClusterSignals(
   let forumName: string | null = null
   let forumKarma = 0
   let editorialSource: string | null = null
+  const curatorSet = new Set<string>()
   let hfUpvotes = 0
   let githubStars = 0
   let orgName: string | null = null
@@ -140,6 +142,16 @@ export function extractClusterSignals(
         forumName =
           typeof meta.forumName === 'string' ? meta.forumName : row.sourceName
       }
+      if (meta.curatorCited === true) {
+        const cName =
+          typeof meta.curatorName === 'string' && meta.curatorName.trim()
+            ? meta.curatorName.trim()
+            : typeof meta.editorialSource === 'string' &&
+              meta.editorialSource.trim()
+            ? meta.editorialSource.trim()
+            : row.sourceName
+        curatorSet.add(cName)
+      }
       if (typeof meta.editorialSource === 'string' && !editorialSource) {
         editorialSource = meta.editorialSource
       }
@@ -183,14 +195,14 @@ export function extractClusterSignals(
     }
   }
 
+  const curatorNames = Array.from(curatorSet)
   const peerReviewScore = peerReviewTier ? PEER_TIER_SCORE[peerReviewTier] : 0
   const venueCallScore = venueCallLabel ? 1.85 : 0
-  const specialistScore =
-    forumKarma > 0
-      ? Math.log1p(forumKarma) * 0.65
-      : editorialSource
-      ? 1.55
-      : 0
+  const curatorScore =
+    curatorNames.length > 0 ? 2.65 + (curatorNames.length - 1) * 1.15 : 0
+  const forumScore = forumKarma > 0 ? Math.log1p(forumKarma) * 0.65 : 0
+  const editorialScore = editorialSource ? 1.7 : 0
+  const specialistScore = Math.max(curatorScore, forumScore, editorialScore)
   const practitionerScore =
     hfUpvotes > 0 || githubStars > 0
       ? Math.log1p(hfUpvotes) * 0.55 + Math.log1p(githubStars) * 0.25
@@ -222,6 +234,7 @@ export function extractClusterSignals(
     forumName,
     forumKarma,
     editorialSource,
+    curatorNames,
     specialistScore,
     hfUpvotes,
     githubStars,
@@ -287,7 +300,23 @@ export function buildClusterSignalBadges(
     })
   }
 
-  if (signals.forumKarma > 0 && signals.forumName) {
+  if (signals.curatorNames.length > 0) {
+    const def = SIGNAL_DEFINITIONS.specialist_endorsement
+    const label =
+      signals.curatorNames.length === 1
+        ? `Cited by ${signals.curatorNames[0]}`
+        : `Curated by ${signals.curatorNames.slice(0, 2).join(' + ')}${
+            signals.curatorNames.length > 2
+              ? ` +${signals.curatorNames.length - 2}`
+              : ''
+          }`
+    badges.push({
+      kind: 'specialist_endorsement',
+      label,
+      meaning: def.measures,
+      biasWarning: def.biasWarning,
+    })
+  } else if (signals.forumKarma > 0 && signals.forumName) {
     const def = SIGNAL_DEFINITIONS.specialist_endorsement
     const shortForum =
       signals.forumName === 'Alignment Forum'
@@ -303,7 +332,7 @@ export function buildClusterSignalBadges(
     })
   } else if (signals.editorialSource) {
     const def = SIGNAL_DEFINITIONS.specialist_endorsement
-    const shortBlog = signals.editorialSource.split('(')[0].trim()
+    const shortBlog = signals.editorialSource.split(/[—(]/)[0].trim()
     badges.push({
       kind: 'specialist_endorsement',
       label: `Curated · ${shortBlog}`,
@@ -382,6 +411,9 @@ const ESSAY_BLOG_HOSTS = new Set([
   'interconnects.ai',
   'magazine.sebastianraschka.com',
   'thegradient.pub',
+  'nlp.elvissaravia.com',
+  'turingpost.com',
+  'mail.bycloud.ai',
   'dwarkesh.com',
   'metr.org',
   'blog.iclr.cc',

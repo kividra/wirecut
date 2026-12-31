@@ -1,4 +1,8 @@
 import { describe, expect, it } from 'vitest'
+import {
+  extractArxivIdFromHref,
+  extractCitedPapersFromIssueHtml,
+} from '../server/connectors/curatorPapers.ts'
 import { parseFeedPayload } from '../server/connectors/rss.ts'
 import { AppDatabase } from '../server/db/database.ts'
 import { createServerApp } from '../server/index.ts'
@@ -8,6 +12,11 @@ import {
   titleJaccardSimilarity,
 } from '../server/pipeline/clusterer.ts'
 import { diversifyClusters } from '../server/pipeline/diversifier.ts'
+import {
+  buildClusterSignalBadges,
+  extractClusterSignals,
+} from '../server/pipeline/signals.ts'
+import { compileTopicIntent } from '../server/pipeline/topicCompiler.ts'
 import {
   fitRegularizedLogisticModel,
   PRIOR_WEIGHTS,
@@ -2045,6 +2054,119 @@ describe('Wirecut Core Pipeline & API', () => {
       syncEngine.stop()
       appDb.db.close()
     }
+  }, 15000)
+
+  it('extracts cited ArXiv papers & curator breakdowns cleanly from digest HTML and stacks multi-curator provenance badges', () => {
+    expect(
+      extractArxivIdFromHref(
+        'https://academy.dair.ai/papers/from-failures-to-evolution-2612.33053'
+      )
+    ).toBe('2612.33053')
+    expect(
+      extractArxivIdFromHref(
+        'https://arxiv.org/abs/2612.35428?utm_source=mail.bycloud.ai'
+      )
+    ).toBe('2612.35428')
+    expect(
+      extractArxivIdFromHref('https://huggingface.co/papers/2612.37755')
+    ).toBe('2612.37755')
+
+    const issueHtml = `
+      <h3>1. From Failures to Evolution</h3>
+      <p>Researchers introduce behavioral rubrics derived from execution failures so self-evolving agent harnesses refine their policies without collapsing on out-of-distribution generalization benchmarks.</p>
+      <p>Why it matters: This closes the feedback loop between failure diagnosis and iterative self-improvement on real coding benchmarks.</p>
+      <p><a href="https://academy.dair.ai/papers/from-failures-to-evolution-2612.33053">Paper</a> | <a href="https://x.com/example">Tweet</a></p>
+      <p>Message from the Editor: Subscribe to our paid newsletter for bonus tutorials.</p>
+    `
+    const cited = extractCitedPapersFromIssueHtml({
+      html: issueHtml,
+      curatorName: 'DAIR.AI',
+      issueTitle: 'Top AI Papers of the Week',
+      issueUrl: 'https://nlp.elvissaravia.com/p/top-ai-papers',
+      issuePublishedAt: new Date().toISOString(),
+    })
+
+    expect(cited).toHaveLength(1)
+    expect(cited[0].arxivId).toBe('2612.33053')
+    expect(cited[0].curatorExcerpt).toContain('behavioral rubrics')
+    expect(cited[0].curatorExcerpt).not.toContain('Message from the Editor')
+
+    const multiSignals = extractClusterSignals(
+      [
+        {
+          connectorType: 'rss',
+          sourceName: 'DAIR.AI — Top AI Papers of the Week',
+          scorePoints: 0,
+          commentCount: 0,
+          rawMetaJson: JSON.stringify({
+            signalKind: 'specialist_endorsement',
+            contentKind: 'paper',
+            curatorCited: true,
+            curatorName: 'DAIR.AI',
+          }),
+        },
+        {
+          connectorType: 'rss',
+          sourceName: 'The AI Timeline (bycloud)',
+          scorePoints: 0,
+          commentCount: 0,
+          rawMetaJson: JSON.stringify({
+            signalKind: 'specialist_endorsement',
+            contentKind: 'paper',
+            curatorCited: true,
+            curatorName: 'The AI Timeline',
+          }),
+        },
+      ],
+      2
+    )
+    expect(multiSignals.curatorNames).toEqual(['DAIR.AI', 'The AI Timeline'])
+    expect(multiSignals.specialistScore).toBeGreaterThan(3.5)
+    const badges = buildClusterSignalBadges(multiSignals, 2)
+    expect(
+      badges.some(
+        (b) =>
+          b.kind === 'specialist_endorsement' &&
+          b.label === 'Curated by DAIR.AI + The AI Timeline'
+      )
+    ).toBe(true)
+  })
+
+  it('prioritizes explicit topic keywords over prose descriptions so generic words never leak into OpenReview queries, and wires curated digests', () => {
+    const compiled = compileTopicIntent({
+      id: 't-ai-res',
+      name: 'AI & LLM Research',
+      description: 'AI research papers on generalization and RSI',
+      keywords: ['Generalization', 'RSI'],
+      weight: 1,
+      adaptiveThreshold: 0.34,
+      color: null,
+      lens: 'auto',
+      enabled: true,
+      createdAt: new Date().toISOString(),
+    })
+
+    expect(compiled.facets.map((f) => f.raw)).toEqual(['Generalization', 'RSI'])
+    expect(
+      compiled.synthesizedSources.some((s) =>
+        s.urlOrQuery.toLowerCase().includes('ai research papers')
+      )
+    ).toBe(false)
+    expect(
+      compiled.synthesizedSources.some(
+        (s) => s.urlOrQuery === 'https://nlp.elvissaravia.com/feed'
+      )
+    ).toBe(true)
+    expect(
+      compiled.synthesizedSources.some(
+        (s) => s.urlOrQuery === 'https://mail.bycloud.ai/feed'
+      )
+    ).toBe(true)
+    expect(
+      compiled.synthesizedSources.some(
+        (s) => s.urlOrQuery === 'https://www.turingpost.com/feed'
+      )
+    ).toBe(true)
   })
 })
 

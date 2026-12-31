@@ -391,9 +391,14 @@ export class AppDatabase {
       const facetBag = compiled.facets
         .flatMap((f) => [f.raw, ...f.expandedTerms])
         .join(' ')
+      const expectedCompiledKeys = new Set(
+        compiled.synthesizedSources.map(
+          (spec) => `${spec.connectorType}|${spec.urlOrQuery}`
+        )
+      )
       const linked = this.db
         .prepare(
-          "SELECT id, connector_type, url_or_query, status, stats_json FROM sources WHERE topic_id = ? AND status NOT IN ('pinned', 'muted')"
+          "SELECT id, connector_type, url_or_query, status, stats_json, discovery_reason FROM sources WHERE topic_id = ? AND status NOT IN ('pinned', 'muted')"
         )
         .all(topic.id) as Array<{
         id: string
@@ -401,6 +406,7 @@ export class AppDatabase {
         url_or_query: string
         status: string
         stats_json: string | null
+        discovery_reason: string | null
       }>
 
       for (const s of linked) {
@@ -417,8 +423,19 @@ export class AppDatabase {
           compiled.domain === 'ai_ml' &&
           s.connector_type === 'hackernews' &&
           s.url_or_query.startsWith('search:')
+        const isBloatedProseQuery =
+          Boolean(s.discovery_reason) &&
+          !expectedCompiledKeys.has(key) &&
+          /\b(research\s+papers?|articles?|studies)\s+(on|about|in)\b/i.test(
+            s.url_or_query
+          )
 
-        if (!isLegacyBroad && !isLegacyUnvettedAiArxiv && !isLegacyLowSignalHn) {
+        if (
+          !isLegacyBroad &&
+          !isLegacyUnvettedAiArxiv &&
+          !isLegacyLowSignalHn &&
+          !isBloatedProseQuery
+        ) {
           continue
         }
 
@@ -1168,8 +1185,16 @@ export class AppDatabase {
       }
 
       const updated = this.listTopics().find((t) => t.id === id)!
+      const focusChanged =
+        !existing ||
+        String(existing.name) !== updated.name ||
+        String(existing.description) !== updated.description ||
+        String(existing.keywords_json) !== JSON.stringify(updated.keywords)
       if (updated.enabled) {
         this.provisionCatalogForTopics([updated])
+        if (focusChanged) {
+          this.reconcileCompiledResearchSources()
+        }
       } else {
         // Immediately hide stories tagged solely under a paused topic (unless saved/upvoted)
         this.db

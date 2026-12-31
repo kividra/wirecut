@@ -43,7 +43,7 @@ import {
 } from './topicCompiler.ts'
 
 export const MAX_FEED_AGE_DAYS = 60
-export const MAX_RESEARCH_AGE_DAYS = 270
+export const MAX_RESEARCH_AGE_DAYS = 150
 
 let crossEncoderInProgress = false
 
@@ -829,10 +829,11 @@ export async function recomputeAllClusterScores(
         (bestCompiled.intent === 'research' || activeLens === 'researcher')
     )
     // Intent-aware freshness decay:
-    // - Research topics: ~42-day half-life (270d horizon) so peer-reviewed papers beat 1-hour-old drafts
+    // - Research topics: ~28-day half-life (150d horizon) so fresh curator-vetted breakthroughs
+    //   naturally lead the feed without letting 3-month-old conference batches squat at #1-#5
     // - News/Engineering topics: ~2.8-day half-life (60d horizon)
     const rawFreshness = isResearchTopic
-      ? Math.exp(-ageDays / 60) - (ageDays > 180 ? (ageDays - 180) * 0.01 : 0)
+      ? Math.exp(-ageDays / 40) - (ageDays > 75 ? (ageDays - 75) * 0.01 : 0)
       : Math.exp(-ageHours / 96) - (ageDays > 30 ? (ageDays - 30) * 0.05 : 0)
 
     const rawCorroborationHeat = computeLensWeightedSignal(extracted, activeLens)

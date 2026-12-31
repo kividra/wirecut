@@ -1193,7 +1193,23 @@ export function createServerApp(
       }
     }
 
-    const extracted = await extractCleanArticleAndDiscussions(cluster)
+    const rawMetaRows = appDb.db
+      .prepare('SELECT raw_meta_json FROM items WHERE cluster_id = ?')
+      .all(id) as Array<{ raw_meta_json: string | null }>
+    const rawMetas: Array<Record<string, unknown>> = []
+    for (const row of rawMetaRows) {
+      if (!row.raw_meta_json) continue
+      try {
+        const parsed = JSON.parse(row.raw_meta_json)
+        if (parsed && typeof parsed === 'object') {
+          rawMetas.push(parsed as Record<string, unknown>)
+        }
+      } catch {
+        // ignore malformed metadata
+      }
+    }
+
+    const extracted = await extractCleanArticleAndDiscussions(cluster, rawMetas)
     appDb.saveCachedArticle(extracted)
     // Refresh embedding & scores asynchronously with the newly extracted clean article lead
     void scheduleRecomputeClusterScores(appDb)

@@ -2,6 +2,13 @@ import { XMLParser } from 'fast-xml-parser'
 import { parseHTML } from 'linkedom'
 import type { DiscoveredFeedCandidate, Source } from '../../shared/types.ts'
 import {
+  type CitedPaperCandidate,
+  extractCitedPapersFromIssueHtml,
+  extractRichLeadFromHtml,
+  getCuratorPublicationName,
+  resolveCuratedPaperItems,
+} from './curatorPapers.ts'
+import {
   cleanHttpFetch,
   type FetchSourceResponse,
   type RawFetchedItem,
@@ -44,8 +51,35 @@ function resolveUrlMaybe(href: string, baseUrl: string): string {
 export function parseFeedPayload(
   body: string,
   feedUrl: string
-): { feedTitle?: string; siteUrl?: string; items: RawFetchedItem[] } {
+): {
+  feedTitle?: string
+  siteUrl?: string
+  items: RawFetchedItem[]
+  itemHtmlByExternalId?: Map<string, string>
+} {
   const trimmed = body.trim()
+  const itemHtmlByExternalId = new Map<string, string>()
+
+  const pickBestSnippet = (
+    rawSummary: string,
+    fullHtml: string,
+    title: string
+  ): string => {
+    const cleanSummary = stripHtmlToSnippet(rawSummary)
+    const normTitle = title.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
+    const normSum = cleanSummary.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
+    const looksLikeTitleOrTeaser =
+      cleanSummary.length < 95 ||
+      normSum === normTitle ||
+      (normTitle.length > 12 && normSum.includes(normTitle) && cleanSummary.length < title.length + 45)
+    if (looksLikeTitleOrTeaser && fullHtml.length > 160) {
+      const richLead = extractRichLeadFromHtml(fullHtml, title)
+      if (richLead.length > cleanSummary.length + 25) {
+        return richLead
+      }
+    }
+    return cleanSummary
+  }
 
   // 1. Check JSON Feed 1.0 / 1.1
   if (trimmed.startsWith('{')) {
@@ -75,14 +109,19 @@ export function parseFeedPayload(
         const authorObj =
           asArray(entry.authors as Record<string, unknown>[])[0] ??
           (entry.author as Record<string, unknown> | undefined)
+        const externalId = String(entry.id ?? url)
+        const contentHtml = String(entry.content_html ?? '')
+        if (contentHtml) itemHtmlByExternalId.set(externalId, contentHtml)
 
         items.push({
-          externalId: String(entry.id ?? url),
+          externalId,
           url,
           title,
           author: authorObj?.name ? String(authorObj.name) : null,
-          snippet: stripHtmlToSnippet(
-            entry.summary ?? entry.content_text ?? entry.content_html ?? ''
+          snippet: pickBestSnippet(
+            String(entry.summary ?? entry.content_text ?? contentHtml),
+            contentHtml,
+            title
           ),
           publishedAt: safeIsoDate(entry.date_published ?? entry.date_modified),
         })
@@ -91,6 +130,7 @@ export function parseFeedPayload(
         feedTitle: json.title ? String(json.title) : undefined,
         siteUrl: json.home_page_url ? String(json.home_page_url) : feedUrl,
         items,
+        itemHtmlByExternalId,
       }
     }
   }
@@ -132,19 +172,22 @@ export function parseFeedPayload(
       const title = stripHtmlToSnippet(readText(entry.title), 220)
       if (!url || !title) continue
 
+      const externalId = readText(entry.id) || url
       const authorNode = asArray(entry.author as Record<string, unknown>[])[0]
       const author = authorNode ? readText(authorNode.name) : readText(entry['dc:creator'])
+      const fullContent = readText(entry.content)
       const summaryRaw =
         readText(entry.summary) ||
-        readText(entry.content) ||
+        fullContent ||
         readText(entry['media:group'] && (entry['media:group'] as Record<string, unknown>)['media:description'])
+      if (fullContent) itemHtmlByExternalId.set(externalId, fullContent)
 
       items.push({
-        externalId: readText(entry.id) || url,
+        externalId,
         url,
         title,
         author: author || null,
-        snippet: stripHtmlToSnippet(summaryRaw),
+        snippet: pickBestSnippet(summaryRaw, fullContent, title),
         publishedAt: safeIsoDate(
           readText(entry.published) || readText(entry.updated)
         ),
@@ -155,6 +198,7 @@ export function parseFeedPayload(
       feedTitle: feedTitle || undefined,
       siteUrl: resolveUrlMaybe(String(altSite), feedUrl),
       items,
+      itemHtmlByExternalId,
     }
   }
 
@@ -195,18 +239,20 @@ export function parseFeedPayload(
       const title = stripHtmlToSnippet(readText(item.title), 220)
       if (!url || !title) continue
 
+      const externalId = readText(item.guid) || url
       const commentsUrl = readText(item.comments) || null
       const author =
         readText(item['dc:creator']) || readText(item.author) || null
-      const desc =
-        readText(item.description) || readText(item['content:encoded'])
+      const encodedHtml = readText(item['content:encoded'])
+      const desc = readText(item.description) || encodedHtml
+      if (encodedHtml) itemHtmlByExternalId.set(externalId, encodedHtml)
 
       items.push({
-        externalId: readText(item.guid) || url,
+        externalId,
         url,
         title,
         author,
-        snippet: stripHtmlToSnippet(desc),
+        snippet: pickBestSnippet(desc, encodedHtml, title),
         publishedAt: safeIsoDate(
           readText(item.pubDate) ||
             readText(item['dc:date']) ||
@@ -220,6 +266,7 @@ export function parseFeedPayload(
       feedTitle: feedTitle || undefined,
       siteUrl: resolveUrlMaybe(siteLink, feedUrl),
       items,
+      itemHtmlByExternalId,
     }
   }
 
@@ -238,6 +285,10 @@ const CURATED_RESEARCH_RSS_HOSTS = new Set([
   'magazine.sebastianraschka.com',
   'importai.substack.com',
   'thegradient.pub',
+  'nlp.elvissaravia.com',
+  'turingpost.com',
+  'www.turingpost.com',
+  'mail.bycloud.ai',
   'anthropic.com',
   'www.anthropic.com',
   'transformer-circuits.pub',
@@ -436,6 +487,40 @@ export async function fetchRssSource(
         },
       }
     })
+  }
+
+  // Extract human-curated ArXiv paper citations & editorial breakdowns from research digests/newsletters
+  const curatorName =
+    getCuratorPublicationName(source.urlOrQuery) ??
+    getCuratorPublicationName(source.siteUrl)
+  if (curatorName && parsed.itemHtmlByExternalId && parsed.itemHtmlByExternalId.size > 0) {
+    const candidates: CitedPaperCandidate[] = []
+    const recentForExtraction = [...filteredItems]
+      .sort(
+        (a, b) =>
+          new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime()
+      )
+      .slice(0, 6)
+
+    for (const issue of recentForExtraction) {
+      const html = parsed.itemHtmlByExternalId.get(issue.externalId)
+      if (!html) continue
+      const extracted = extractCitedPapersFromIssueHtml({
+        html,
+        curatorName,
+        issueTitle: issue.title,
+        issueUrl: issue.url,
+        issuePublishedAt: issue.publishedAt,
+      })
+      candidates.push(...extracted)
+    }
+
+    if (candidates.length > 0) {
+      const paperItems = await resolveCuratedPaperItems(candidates)
+      if (paperItems.length > 0) {
+        filteredItems = [...filteredItems, ...paperItems]
+      }
+    }
   }
 
   return {

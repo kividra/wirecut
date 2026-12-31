@@ -7,6 +7,7 @@ import {
   recomputeAllClusterScores,
   runCrossEncoderBackgroundPass,
 } from '../pipeline/ranker.ts'
+import { backfillMissingSnippets } from '../reader/extractor.ts'
 
 export interface SyncRunSummary {
   sourcesChecked: number
@@ -247,6 +248,8 @@ export class SyncEngine {
           clustersRanked = await recomputeAllClusterScores(this.appDb)
         }
       }
+
+      await backfillMissingSnippets(this.appDb, 8).catch(() => 0)
 
       this.appDb.updateProfile({ lastSyncAt: new Date().toISOString() })
       // Fire-and-forget Cross-Encoder top-K scoring in background so Sync Feed stays fast

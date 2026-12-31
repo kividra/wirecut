@@ -239,56 +239,66 @@ function selectArxivCategories(
 function cleanFacetCandidate(raw: string): string {
   return raw
     .replace(/^[\s•\-*]+/, '')
-    .replace(/\b(focus\s+on|interested\s+in|especially|specifically|such\s+as|including|about|topics?:?)\b/gi, '')
+    .replace(
+      /^(?:(?:latest|recent|new|top|key|core|deep|frontier)\s+)?(?:(?:ai|ml|llm|llms|machine\s+learning|deep\s+learning)\s+)?(?:research\s+)?(?:papers?|articles?|studies|work|methods?|advances?|topics?)\s+(?:on|about|in|for|regarding|covering)\s+/i,
+      ''
+    )
+    .replace(
+      /\b(focus\s+on|interested\s+in|especially|specifically|such\s+as|including|about|topics?:?)\b/gi,
+      ''
+    )
     .replace(/[.!?]+$/g, '')
     .replace(/\s+/g, ' ')
     .trim()
 }
 
 /**
- * Splits a user's topic description / keywords into clean, distinct focus facets.
- * Preserves multi-word phrases (e.g. "recursive self-improvement", "out-of-distribution generalization")
- * while separating comma/semicolon/slash/newline/"and"-delimited concepts.
+ * Splits a user's topic keywords & description into clean, distinct focus facets.
+ * Explicit user-entered keywords take priority so prose descriptions like
+ * "AI research papers on generalization and RSI" never leak generic words
+ * ("AI research papers") into OpenReview/ArXiv search queries.
  */
 function extractRawFocusFacets(topic: Topic): string[] {
   const nameLower = topic.name.trim().toLowerCase()
+  const titleWords = new Set(
+    nameLower
+      .replace(/[^a-z0-9\s-]/g, ' ')
+      .split(/\s+/)
+      .filter(Boolean)
+  )
   const desc = topic.description.trim()
   const candidates: string[] = []
 
-  if (desc && desc.toLowerCase() !== nameLower) {
-    // Split on structural delimiters (, ; \n / |) and conjunctions (" and ", " & ")
+  // 1. Prioritize explicit non-generic user keywords first
+  if (topic.keywords.length > 0) {
+    for (const kw of topic.keywords) {
+      const clean = cleanFacetCandidate(kw)
+      const low = clean.toLowerCase()
+      if (
+        clean.length >= 2 &&
+        clean.length <= 64 &&
+        !GENERIC_FACET_WORDS.has(low) &&
+        !titleWords.has(low) &&
+        low !== nameLower
+      ) {
+        candidates.push(clean)
+      }
+      if (candidates.length >= 5) break
+    }
+  }
+
+  // 2. Fall back to structured comma/conjunction phrases from description when no explicit specific keywords exist
+  if (candidates.length === 0 && desc && desc.toLowerCase() !== nameLower) {
     const chunks = desc
       .split(/[,;\n/|]+|\s+(?:and|&)\s+/i)
       .map(cleanFacetCandidate)
       .filter((c) => c.length >= 2 && c.length <= 64)
 
     for (const chunk of chunks) {
-      // Skip full prose sentences (>6 words) as raw search facets; extract meaningful phrases instead
-      const wordCount = chunk.split(/\s+/).length
-      if (wordCount <= 6) {
+      const words = chunk.split(/\s+/)
+      if (words.length <= 4) {
         candidates.push(chunk)
       }
-    }
-  }
-
-  // If the user explicitly passed keywords that aren't just the generic title words, include concise ones
-  if (candidates.length === 0 && topic.keywords.length > 0) {
-    const titleWords = new Set(
-      nameLower
-        .replace(/[^a-z0-9\s-]/g, ' ')
-        .split(/\s+/)
-        .filter(Boolean)
-    )
-    for (const kw of topic.keywords) {
-      const clean = cleanFacetCandidate(kw)
-      if (
-        clean.length >= 2 &&
-        !GENERIC_FACET_WORDS.has(clean.toLowerCase()) &&
-        !titleWords.has(clean.toLowerCase())
-      ) {
-        candidates.push(clean)
-      }
-      if (candidates.length >= 5) break
     }
   }
 
@@ -610,7 +620,41 @@ export function compileTopicIntent(topic: Topic): CompiledTopicIntent {
         })
       }
 
-      // 4. Hugging Face Daily Papers (active for Engineer/Balanced, trial for Researcher)
+      // 4. Human-curated AI research publications (also automatically extract cited ArXiv papers & breakdowns)
+      if (
+        contentMix.enabledKinds.includes('paper') ||
+        contentMix.enabledKinds.includes('essay')
+      ) {
+        synthesizedSources.push({
+          connectorType: 'rss',
+          name: 'DAIR.AI — Top AI Papers of the Week',
+          urlOrQuery: 'https://nlp.elvissaravia.com/feed',
+          siteUrl: 'https://nlp.elvissaravia.com',
+          status: 'active',
+          trustScore: 0.82,
+          discoveryReason: `Human-curated weekly AI paper selections & breakdowns for ${topic.name}`,
+        })
+        synthesizedSources.push({
+          connectorType: 'rss',
+          name: 'The AI Timeline (bycloud)',
+          urlOrQuery: 'https://mail.bycloud.ai/feed',
+          siteUrl: 'https://mail.bycloud.ai',
+          status: 'active',
+          trustScore: 0.82,
+          discoveryReason: `Weekly cutting-edge AI paper breakdowns & cited preprints for ${topic.name}`,
+        })
+        synthesizedSources.push({
+          connectorType: 'rss',
+          name: 'Turing Post',
+          urlOrQuery: 'https://www.turingpost.com/feed',
+          siteUrl: 'https://www.turingpost.com',
+          status: 'active',
+          trustScore: 0.8,
+          discoveryReason: `First-principles AI 101 guides, deep dives & research maps for ${topic.name}`,
+        })
+      }
+
+      // 4a. Hugging Face Daily Papers (active for Engineer/Balanced, trial for Researcher)
       if (effectiveLens !== 'researcher') {
         synthesizedSources.push({
           connectorType: 'arxiv',

@@ -7,7 +7,9 @@ import type {
   DiscussionComment,
   StoryCluster,
 } from '../../shared/types.ts'
+import { fetchArxivMetadataBatch } from '../connectors/curatorPapers.ts'
 import { cleanHttpFetch, stripHtmlToSnippet } from '../connectors/types.ts'
+import type { AppDatabase } from '../db/database.ts'
 
 const ALLOWED_ARTICLE_TAGS = [
   'h1',
@@ -38,6 +40,15 @@ const ALLOWED_ARTICLE_TAGS = [
   'hr',
   'br',
 ]
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+}
 
 export function sanitizeCleanHtml(dirty: string): string {
   return sanitizeHtml(dirty, {
@@ -88,10 +99,11 @@ function absolutizeDocumentUrls(doc: Document, baseUrl: string): void {
 }
 
 export async function extractCleanArticleAndDiscussions(
-  cluster: StoryCluster
+  cluster: StoryCluster,
+  rawMetas: Array<Record<string, unknown>> = []
 ): Promise<CleanArticleResponse> {
   const [articlePart, discussions] = await Promise.all([
-    extractArticleBody(cluster),
+    extractArticleBody(cluster, rawMetas),
     fetchInlineDiscussions(cluster.sources),
   ])
 
@@ -111,7 +123,206 @@ export async function extractCleanArticleAndDiscussions(
   }
 }
 
-async function extractArticleBody(cluster: StoryCluster): Promise<{
+interface CuratorNoteInfo {
+  curatorName: string
+  excerpt: string
+  issueTitle: string | null
+  issueUrl: string | null
+}
+
+function collectCuratorNotes(
+  rawMetas: Array<Record<string, unknown>>
+): CuratorNoteInfo[] {
+  const byName = new Map<string, CuratorNoteInfo>()
+  for (const meta of rawMetas) {
+    if (meta.curatorCited !== true) continue
+    const curatorName =
+      typeof meta.curatorName === 'string' && meta.curatorName.trim()
+        ? meta.curatorName.trim()
+        : typeof meta.editorialSource === 'string' && meta.editorialSource.trim()
+        ? meta.editorialSource.trim()
+        : ''
+    const excerpt =
+      typeof meta.curatorExcerpt === 'string' ? meta.curatorExcerpt.trim() : ''
+    if (!curatorName) continue
+    const prev = byName.get(curatorName)
+    if (!prev || excerpt.length > prev.excerpt.length) {
+      byName.set(curatorName, {
+        curatorName,
+        excerpt,
+        issueTitle:
+          typeof meta.curatorIssueTitle === 'string'
+            ? meta.curatorIssueTitle.trim()
+            : null,
+        issueUrl:
+          typeof meta.curatorIssueUrl === 'string'
+            ? meta.curatorIssueUrl.trim()
+            : null,
+      })
+    }
+  }
+  return Array.from(byName.values())
+}
+
+async function buildStructuredPaperBody(
+  cluster: StoryCluster,
+  rawMetas: Array<Record<string, unknown>>
+): Promise<{
+  title: string
+  byline: string | null
+  siteName: string | null
+  cleanHtml: string
+  excerpt: string | null
+  wordCount: number
+  extractionFallback: boolean
+} | null> {
+  const url = cluster.canonicalUrl
+  const arxivMatch = url.match(/arxiv\.org\/abs\/(\d{4}\.\d{4,5})/i)
+  const openReviewMatch = url.match(/openreview\.net\/forum\?id=([A-Za-z0-9_-]+)/i)
+  if (!arxivMatch && !openReviewMatch) return null
+
+  const curatorNotes = collectCuratorNotes(rawMetas)
+  let title = cluster.representativeTitle.replace(/^\[Paper\]\s*/i, '').trim()
+  let byline = cluster.author
+  let abstract = ''
+  let venueLabel: string | null = null
+  const links: Array<{ label: string; href: string }> = []
+
+  for (const meta of rawMetas) {
+    if (!abstract && typeof meta.arxivAbstract === 'string' && meta.arxivAbstract.length > 80) {
+      abstract = meta.arxivAbstract
+    }
+    if (!abstract && typeof meta.openreviewAbstract === 'string' && meta.openreviewAbstract.length > 80) {
+      abstract = meta.openreviewAbstract
+    }
+    if (!venueLabel && typeof meta.venue === 'string' && meta.venue.trim()) {
+      venueLabel = meta.venue.trim()
+    }
+  }
+
+  if (arxivMatch) {
+    const arxivId = arxivMatch[1]
+    if (!abstract || abstract.length < 160) {
+      const batch = await fetchArxivMetadataBatch([arxivId])
+      const meta = batch.get(arxivId)
+      if (meta) {
+        title = meta.title || title
+        byline = meta.authors || byline
+        abstract = meta.abstract || abstract
+        venueLabel = venueLabel || meta.venue
+      }
+    }
+    links.push(
+      { label: 'Read PDF on ArXiv', href: `https://arxiv.org/pdf/${arxivId}.pdf` },
+      { label: 'Full HTML Paper (arXiv)', href: `https://arxiv.org/html/${arxivId}` },
+      { label: 'Full HTML Paper (ar5iv)', href: `https://ar5iv.labs.arxiv.org/html/${arxivId}` },
+      { label: 'ArXiv Abstract Page', href: `https://arxiv.org/abs/${arxivId}` }
+    )
+  } else if (openReviewMatch) {
+    const forumId = openReviewMatch[1]
+    if (!abstract || abstract.length < 160) {
+      try {
+        const res = await cleanHttpFetch(
+          `https://api2.openreview.net/notes?id=${encodeURIComponent(forumId)}`,
+          { accept: 'application/json', timeoutMs: 8000 }
+        )
+        if (res.ok) {
+          const payload = (await res.json()) as {
+            notes?: Array<{ content?: Record<string, { value?: unknown } | unknown> }>
+          }
+          const content = payload.notes?.[0]?.content
+          const readVal = (k: string) => {
+            const v = content?.[k]
+            if (v && typeof v === 'object' && 'value' in (v as Record<string, unknown>)) {
+              return (v as Record<string, unknown>).value
+            }
+            return v
+          }
+          const absVal = String(readVal('abstract') ?? '').trim()
+          const tldrVal = String(readVal('TLDR') ?? '').trim()
+          if (absVal.length > abstract.length) abstract = absVal
+          else if (!abstract && tldrVal) abstract = tldrVal
+          const vVal = String(readVal('venue') ?? '').trim()
+          if (!venueLabel && vVal) venueLabel = vVal
+          const aVal = readVal('authors')
+          if (!byline && Array.isArray(aVal)) {
+            byline = aVal.slice(0, 5).map(String).join(', ')
+          }
+        }
+      } catch {
+        // fall back to existing snippet
+      }
+    }
+    links.push(
+      { label: 'Read PDF on OpenReview', href: `https://openreview.net/pdf?id=${forumId}` },
+      { label: 'Reviews & Discussion on OpenReview', href: `https://openreview.net/forum?id=${forumId}` }
+    )
+  }
+
+  if (!abstract) {
+    abstract = cluster.snippet || ''
+  }
+
+  const sections: string[] = []
+  if (curatorNotes.length > 0) {
+    for (const note of curatorNotes) {
+      const issueLink = note.issueUrl
+        ? ` — <a href="${escapeHtml(note.issueUrl)}">${escapeHtml(
+            note.issueTitle || 'Read full curator issue'
+          )}</a>`
+        : ''
+      const bodyText = note.excerpt
+        ? `<p>${escapeHtml(note.excerpt)}</p>`
+        : '<p>Highlighted in this curator’s curated research selection.</p>'
+      sections.push(
+        `<blockquote><p><strong>Curator Breakdown · ${escapeHtml(
+          note.curatorName
+        )}</strong>${issueLink}</p>${bodyText}</blockquote>`
+      )
+    }
+  }
+
+  if (venueLabel) {
+    sections.push(`<p><strong>Venue / Status:</strong> ${escapeHtml(venueLabel)}</p>`)
+  }
+
+  if (abstract) {
+    sections.push(`<h3>Abstract</h3><p>${escapeHtml(abstract)}</p>`)
+  }
+
+  if (links.length > 0) {
+    const linkItems = links
+      .map(
+        (l) => `<li><a href="${escapeHtml(l.href)}">${escapeHtml(l.label)}</a></li>`
+      )
+      .join('')
+    sections.push(`<h3>Read Full Paper</h3><ul>${linkItems}</ul>`)
+  }
+
+  const html = sanitizeCleanHtml(sections.join('\n'))
+  const plainText = [
+    ...curatorNotes.map((n) => n.excerpt),
+    abstract,
+  ]
+    .join(' ')
+    .trim()
+  const wordCount = Math.max(20, plainText.split(/\s+/).filter(Boolean).length)
+
+  return {
+    title,
+    byline,
+    siteName: arxivMatch ? 'arXiv' : 'OpenReview',
+    cleanHtml: html,
+    excerpt: curatorNotes[0]?.excerpt || abstract.slice(0, 320) || null,
+    wordCount,
+    extractionFallback: false,
+  }
+}
+
+async function extractArticleBody(
+  cluster: StoryCluster,
+  rawMetas: Array<Record<string, unknown>> = []
+): Promise<{
   title: string
   byline: string | null
   siteName: string | null
@@ -120,6 +331,10 @@ async function extractArticleBody(cluster: StoryCluster): Promise<{
   wordCount: number
   extractionFallback: boolean
 }> {
+  // Structured paper dossier for ArXiv / OpenReview (prevents broken Readability scraping of abstract stubs/JS shells)
+  const paperBody = await buildStructuredPaperBody(cluster, rawMetas)
+  if (paperBody) return paperBody
+
   const targetUrl = cluster.canonicalUrl
   const fallbackHtml = `<p>${sanitizeCleanHtml(
     cluster.summaryTakeaway ||
@@ -196,6 +411,119 @@ async function extractArticleBody(cluster: StoryCluster): Promise<{
       extractionFallback: true,
     }
   }
+}
+
+/**
+ * Lightweight post-sync enrichment for top ungated clusters with blank/terse snippets
+ * (especially HN link posts), extracting clean meta description or lead paragraph.
+ */
+export async function backfillMissingSnippets(
+  appDb: AppDatabase,
+  maxClusters = 8
+): Promise<number> {
+  const candidates = appDb.db
+    .prepare(
+      `SELECT id, canonical_url, representative_title, author
+       FROM clusters
+       WHERE is_gated = 0
+         AND feedback >= 0
+         AND length(trim(coalesce(snippet, ''))) < 25
+         AND coalesce(summary_takeaway, '') = ''
+       ORDER BY final_score DESC
+       LIMIT ?`
+    )
+    .all(maxClusters) as Array<{
+    id: string
+    canonical_url: string
+    representative_title: string
+    author: string | null
+  }>
+
+  if (candidates.length === 0) return 0
+
+  const resolved: Array<{
+    id: string
+    title: string
+    author: string
+    snippet: string
+  }> = []
+
+  await Promise.all(
+    candidates.map(async (c) => {
+      const url = c.canonical_url
+      if (
+        !url.startsWith('http') ||
+        url.includes('news.ycombinator.com/item') ||
+        /\.pdf($|\?)/i.test(url)
+      ) {
+        return
+      }
+      try {
+        const res = await cleanHttpFetch(url, {
+          accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5',
+          timeoutMs: 4000,
+        })
+        if (!res.ok) return
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase()
+        if (!ct.includes('html')) return
+        const html = (await res.text()).slice(0, 90000)
+        const { document } = parseHTML(html)
+        const metaDesc =
+          document
+            .querySelector('meta[property="og:description"]')
+            ?.getAttribute('content') ||
+          document
+            .querySelector('meta[name="description"]')
+            ?.getAttribute('content') ||
+          document
+            .querySelector('meta[name="twitter:description"]')
+            ?.getAttribute('content') ||
+          ''
+        let snippet = stripHtmlToSnippet(metaDesc, 340)
+        if (snippet.length < 45) {
+          for (const p of Array.from(document.querySelectorAll('article p, main p, p'))) {
+            const text = stripHtmlToSnippet(p.textContent ?? '', 340)
+            if (
+              text.length >= 60 &&
+              !/^(?:cookie|subscribe|sign in|log in|javascript|we use cookies)/i.test(
+                text
+              )
+            ) {
+              snippet = text
+              break
+            }
+          }
+        }
+        if (snippet.length >= 35) {
+          resolved.push({
+            id: c.id,
+            title: c.representative_title,
+            author: c.author ?? '',
+            snippet,
+          })
+        }
+      } catch {
+        // non-fatal per-URL failure
+      }
+    })
+  )
+
+  if (resolved.length === 0) return 0
+
+  appDb.transaction(() => {
+    const upd = appDb.db.prepare('UPDATE clusters SET snippet = ? WHERE id = ?')
+    const delFts = appDb.db.prepare('DELETE FROM clusters_fts WHERE cluster_id = ?')
+    const insFts = appDb.db.prepare(
+      'INSERT INTO clusters_fts (cluster_id, title, snippet, author) VALUES (?, ?, ?, ?)'
+    )
+    for (const r of resolved) {
+      upd.run(r.snippet, r.id)
+      delFts.run(r.id)
+      insFts.run(r.id, r.title, r.snippet, r.author)
+    }
+  })
+
+  return resolved.length
 }
 
 async function fetchInlineDiscussions(

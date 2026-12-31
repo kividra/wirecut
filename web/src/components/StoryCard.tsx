@@ -42,10 +42,7 @@ export const StoryCard = memo(function StoryCard({
   const primarySource = cluster.sources[0]
   const displayName =
     primarySource?.sourceName || getHostname(cluster.canonicalUrl)
-  const displaySnippet =
-    mode === 'briefing'
-      ? cluster.summaryTakeaway || cluster.snippet
-      : cluster.snippet || cluster.summaryTakeaway
+  const displaySnippet = cluster.summaryTakeaway || cluster.snippet
 
   const otherSourcesCount = Math.max(0, cluster.sources.length - 1)
   const faviconUrl = getFaviconUrl(cluster.canonicalUrl)
@@ -56,9 +53,9 @@ export const StoryCard = memo(function StoryCard({
   return (
     <article
       id={`story-card-${cluster.id}`}
-      className={`story-card ${focused ? 'focused' : ''} ${
-        cluster.readAt ? 'is-read' : ''
-      }`}
+      className={`story-card ${mode === 'briefing' ? 'is-briefing' : ''} ${
+        focused ? 'focused' : ''
+      } ${cluster.readAt ? 'is-read' : ''}`}
       style={
         topicPalette
           ? ({ '--topic-color': topicPalette.dot } as React.CSSProperties)
