@@ -21,6 +21,7 @@ import type {
   UserProfile,
 } from '@shared/types.ts'
 import { api } from '../api.ts'
+import { LlmModelSelector } from './LlmModelSelector.tsx'
 
 const ROLE_META: Record<
   SourceEpistemicRole,
@@ -57,6 +58,7 @@ interface SourceScoutModalProps {
   initialTopicId?: string | null
   onClose: () => void
   onOpenSettings: () => void
+  onProfileUpdated?: (profile: UserProfile) => void
   onSourcesApplied: (
     sources: Source[],
     meta: { addedCount: number; mutedCount: number }
@@ -69,6 +71,7 @@ export function SourceScoutModal({
   initialTopicId = null,
   onClose,
   onOpenSettings,
+  onProfileUpdated,
   onSourcesApplied,
 }: SourceScoutModalProps) {
   const enabledTopics = topics.filter((t) => t.enabled)
@@ -76,6 +79,8 @@ export function SourceScoutModal({
     initialTopicId ?? ''
   )
   const [depth, setDepth] = useState<ScoutDepth>('deep')
+  const [modelOverride, setModelOverride] = useState<string | null>(null)
+  const [savingDefaultModel, setSavingDefaultModel] = useState(false)
   const [includeTasteHistory, setIncludeTasteHistory] = useState(true)
   const [steeringNote, setSteeringNote] = useState('')
   const [running, setRunning] = useState(false)
@@ -94,6 +99,33 @@ export function SourceScoutModal({
   const [showDiscarded, setShowDiscarded] = useState(false)
 
   const llmConfigured = isLlmReady(profile)
+  const savedModel = (profile.llmConfig.model ?? '').trim()
+  const scoutModel = modelOverride ?? (profile.llmConfig.model ?? '')
+  const modelModified =
+    scoutModel.trim().length > 0 && scoutModel.trim() !== savedModel
+
+  const handleSaveDefaultModel = async () => {
+    const trimmed = scoutModel.trim()
+    if (!trimmed || savingDefaultModel) return
+    setSavingDefaultModel(true)
+    setError(null)
+    try {
+      const res = await api.updateProfile({
+        llmConfig: {
+          ...profile.llmConfig,
+          model: trimmed,
+        },
+      })
+      setModelOverride(null)
+      onProfileUpdated?.(res.profile)
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Could not save default model.'
+      )
+    } finally {
+      setSavingDefaultModel(false)
+    }
+  }
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -118,6 +150,7 @@ export function SourceScoutModal({
         depth,
         includeTasteHistory,
         steeringNote: steeringNote.trim() || undefined,
+        model: scoutModel.trim() || undefined,
       })
       setResult(res)
       const initSelected: Record<string, boolean> = {}
@@ -342,6 +375,48 @@ export function SourceScoutModal({
                     </button>
                   </div>
                 </div>
+              </div>
+
+              <div style={{ marginTop: 10 }}>
+                <LlmModelSelector
+                  idPrefix="scout-model"
+                  provider={profile.llmConfig.provider}
+                  value={scoutModel}
+                  onChange={setModelOverride}
+                  disabled={running}
+                  label={`Model (${profile.llmConfig.provider})`}
+                  autoFetch={true}
+                  headerAction={
+                    <>
+                      {modelModified && (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          disabled={running || savingDefaultModel}
+                          onClick={() => void handleSaveDefaultModel()}
+                          style={{ padding: '2px 8px', fontSize: '0.73rem' }}
+                          title="Save this model as your default in Settings"
+                        >
+                          {savingDefaultModel ? 'Saving…' : 'Save as default'}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        disabled={running}
+                        onClick={() => {
+                          onClose()
+                          onOpenSettings()
+                        }}
+                        style={{ padding: '2px 8px', fontSize: '0.73rem' }}
+                        title="Change LLM provider or API key in Settings"
+                      >
+                        <Settings size={11} />
+                        <span>Provider / Key</span>
+                      </button>
+                    </>
+                  }
+                />
               </div>
 
               <div style={{ marginTop: 10 }}>

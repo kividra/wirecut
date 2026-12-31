@@ -878,11 +878,15 @@ export async function runWebSearchScout(
   const depth: ScoutDepth = req.depth === 'fast' ? 'fast' : 'deep'
   const callLlm = deps?.callLlm ?? callLlmWithWebSearch
   const verifyFn = deps?.verifyCandidate ?? verifyAndAuditScoutCandidate
+  const overrideModel = req.model?.trim()
+  const effectiveLlmConfig = overrideModel
+    ? { ...profile.llmConfig, model: overrideModel }
+    : profile.llmConfig
 
   // Pass 1: Multi-angle web search across all 4 epistemic roles
   const pass1Prompts = buildPass1Prompts(ctx)
   const res1: WebSearchCallResult = await callLlm(
-    profile.llmConfig,
+    effectiveLlmConfig,
     pass1Prompts.system,
     pass1Prompts.user,
     { timeoutMs: 75000, maxTokens: 16384 }
@@ -898,7 +902,7 @@ export async function runWebSearchScout(
     try {
       const pass2Prompts = buildPass2Prompts(ctx, parsed1)
       const res2 = await callLlm(
-        profile.llmConfig,
+        effectiveLlmConfig,
         pass2Prompts.system,
         pass2Prompts.user,
         { timeoutMs: 75000, maxTokens: 16384 }

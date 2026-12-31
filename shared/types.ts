@@ -293,6 +293,21 @@ export interface RankingModelState {
   updatedAt: string | null
 }
 
+export interface LlmModelOption {
+  id: string
+  label: string
+  description?: string
+  supportsWebSearch?: boolean
+  recommended?: boolean
+}
+
+export interface LlmModelListResponse {
+  provider: LlmProviderType
+  models: LlmModelOption[]
+  source: 'live' | 'preset'
+  warning?: string | null
+}
+
 export type ScoutDepth = 'fast' | 'deep'
 
 export interface ScoutRequest {
@@ -301,6 +316,8 @@ export interface ScoutRequest {
   depth?: ScoutDepth
   includeTasteHistory?: boolean
   steeringNote?: string
+  /** Optional per-run model ID override (uses profile.llmConfig.model when omitted) */
+  model?: string
 }
 
 export type ScoutCandidateStatus =

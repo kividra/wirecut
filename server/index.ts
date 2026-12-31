@@ -27,7 +27,10 @@ import {
   resolveEffectiveEmbeddingConfig,
   verifyLocalEmbeddingModel,
 } from './embeddings/provider.ts'
-import { generateBriefingEdition } from './llm/adapter.ts'
+import {
+  generateBriefingEdition,
+  listAvailableLlmModels,
+} from './llm/adapter.ts'
 import { digDeeperForStream } from './pipeline/deepFetch.ts'
 import { runAutonomousDiscovery } from './pipeline/discovery.ts'
 import { diversifyClusters } from './pipeline/diversifier.ts'
@@ -758,6 +761,67 @@ export function createServerApp(
     })
   })
 
+  // List curated + live models available for the active or candidate LLM provider
+  app.post('/api/llm/models', async (c) => {
+    const schema = z.object({
+      provider: z
+        .enum([
+          'none',
+          'gemini',
+          'openai',
+          'anthropic',
+          'openrouter',
+          'perplexity',
+          'cheaperinference',
+          'ollama',
+        ])
+        .optional(),
+      apiKey: z.string().max(400).optional(),
+      baseUrl: z.string().max(400).optional(),
+    })
+    const input = schema.parse(await c.req.json().catch(() => ({})))
+    const saved = appDb.getProfile().llmConfig
+    const provider = input.provider ?? saved.provider
+    const sameProvider = provider === saved.provider
+    const apiKey =
+      input.apiKey !== undefined && input.apiKey.trim().length > 0
+        ? input.apiKey.trim()
+        : sameProvider
+        ? saved.apiKey
+        : ''
+    const baseUrl =
+      input.baseUrl !== undefined
+        ? input.baseUrl.trim() || undefined
+        : sameProvider
+        ? saved.baseUrl
+        : undefined
+
+    if (baseUrl && provider !== 'ollama') {
+      try {
+        await assertSafeOutboundUrl(baseUrl)
+      } catch (err) {
+        return c.json(
+          {
+            error:
+              err instanceof Error
+                ? err.message
+                : 'Invalid or blocked LLM base URL.',
+          },
+          400
+        )
+      }
+    }
+
+    const res = await listAvailableLlmModels({
+      provider,
+      apiKey,
+      model: sameProvider ? saved.model : '',
+      baseUrl,
+      webSearchEnabled: saved.webSearchEnabled,
+    })
+    return c.json(res)
+  })
+
   // Deep Web-Search LLM Source Scout + Local Verification Audit
   app.post('/api/sources/scout', async (c) => {
     const schema = z.object({
@@ -765,6 +829,7 @@ export function createServerApp(
       depth: z.enum(['fast', 'deep']).optional(),
       includeTasteHistory: z.boolean().optional(),
       steeringNote: z.string().max(400).optional(),
+      model: z.string().trim().max(160).optional(),
     })
     const input = schema.parse(await c.req.json().catch(() => ({})))
     try {

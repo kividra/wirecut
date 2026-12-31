@@ -2718,4 +2718,100 @@ describe('Wirecut Core Pipeline & API', () => {
       appDb.db.close()
     }
   })
+
+  it('lists configurable LLM models via /api/llm/models, blocks SSRF base URLs, and honors per-run scout model overrides', async () => {
+    const { runWebSearchScout } = await import('../server/pipeline/sourceScout.ts')
+    const appDb = new AppDatabase(':memory:')
+    const { app, syncEngine } = createServerApp(appDb)
+    try {
+      // 1. Perplexity preset listing (no /models endpoint on Perplexity)
+      const pplxRes = await app.request('/api/llm/models', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider: 'perplexity' }),
+      })
+      expect(pplxRes.status).toBe(200)
+      const pplxData = (await pplxRes.json()) as {
+        provider: string
+        source: string
+        models: Array<{ id: string }>
+      }
+      expect(pplxData.provider).toBe('perplexity')
+      expect(pplxData.source).toBe('preset')
+      expect(pplxData.models.map((m) => m.id)).toContain('sonar-pro')
+      expect(pplxData.models.map((m) => m.id)).toContain('sonar-deep-research')
+
+      // 2. Provider without key falls back cleanly to curated presets
+      const openaiRes = await app.request('/api/llm/models', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ provider: 'openai', apiKey: '' }),
+      })
+      expect(openaiRes.status).toBe(200)
+      const openaiData = (await openaiRes.json()) as {
+        models: Array<{ id: string }>
+        source: string
+      }
+      expect(openaiData.source).toBe('preset')
+      expect(openaiData.models.map((m) => m.id)).toContain('gpt-4o-mini')
+
+      // 3. SSRF protection on custom non-Ollama baseUrl
+      const ssrfRes = await app.request('/api/llm/models', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: 'cheaperinference',
+          apiKey: 'sk-test-123456',
+          baseUrl: 'http://127.0.0.1:8080/v1',
+        }),
+      })
+      expect(ssrfRes.status).toBe(400)
+
+      // 4. Per-run model override in runWebSearchScout does not overwrite saved default model
+      appDb.updateProfile({
+        llmConfig: {
+          provider: 'gemini',
+          model: 'gemini-flash-latest',
+          apiKey: 'test-key-1234567890',
+          webSearchEnabled: true,
+        },
+      })
+      const topic = appDb.upsertTopic({
+        name: 'Compilers',
+        description: 'LLVM, register allocation, IR design',
+        enabled: true,
+      })
+
+      const seenModels: string[] = []
+      const run = await runWebSearchScout(
+        appDb,
+        {
+          topicId: topic.id,
+          depth: 'fast',
+          model: 'gemini-2.5-pro',
+        },
+        {
+          callLlm: async (cfg) => {
+            seenModels.push(cfg.model)
+            return {
+              text: JSON.stringify({
+                blindspotSummary: 'Needs compiler backend practitioners.',
+                candidates: [],
+              }),
+              usedWebSearch: true,
+              model: cfg.model,
+              citations: [],
+            }
+          },
+        }
+      )
+
+      expect(seenModels).toEqual(['gemini-2.5-pro'])
+      expect(run.model).toBe('gemini-2.5-pro')
+      expect(appDb.getProfile().llmConfig.model).toBe('gemini-flash-latest')
+    } finally {
+      syncEngine.stop()
+      appDb.db.close()
+    }
+  })
 })

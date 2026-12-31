@@ -1932,6 +1932,12 @@ export default function App() {
           initialTopicId={scoutModal.topicId}
           onClose={() => setScoutModal({ open: false, topicId: null })}
           onOpenSettings={() => setShowSettings(true)}
+          onProfileUpdated={(nextProfile) => {
+            setProfile(nextProfile)
+            pushToast(
+              `Saved default model: ${nextProfile.llmConfig.model || nextProfile.llmConfig.provider}`
+            )
+          }}
           onSourcesApplied={(nextSources, { addedCount, mutedCount }) => {
             setSources(nextSources)
             invalidateStreamCache()

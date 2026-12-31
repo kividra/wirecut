@@ -18,6 +18,7 @@ import type {
 } from '@shared/types.ts'
 import { api } from '../api.ts'
 import { HelpTip } from './HelpTip.tsx'
+import { LlmModelSelector } from './LlmModelSelector.tsx'
 
 const FEATURE_KEYS = Object.keys(RANKING_FEATURE_META) as RankingFeatureKey[]
 const SIGNAL_GUIDE_ORDER: SignalKind[] = [
@@ -947,33 +948,6 @@ export function SettingsModal({
                 </select>
               </div>
 
-              {llmProvider !== 'none' && (
-                <div>
-                  <label htmlFor="llm-model-input" className="field-label">
-                    Model
-                  </label>
-                  <input
-                    id="llm-model-input"
-                    className="text-input"
-                    placeholder={
-                      llmProvider === 'openrouter'
-                        ? 'google/gemini-2.5-flash:online or perplexity/sonar-pro'
-                        : llmProvider === 'perplexity'
-                        ? 'sonar-pro or sonar-deep-research'
-                        : llmProvider === 'gemini'
-                        ? 'gemini-flash-latest'
-                        : llmProvider === 'openai'
-                        ? 'gpt-4o-mini'
-                        : llmProvider === 'anthropic'
-                        ? 'claude-3-5-haiku-latest'
-                        : 'llama3.2'
-                    }
-                    value={llmModel}
-                    onChange={(e) => setLlmModel(e.target.value)}
-                  />
-                </div>
-              )}
-
               {llmProvider !== 'none' && llmProvider !== 'ollama' && (
                 <div>
                   <label htmlFor="llm-apikey-input" className="field-label">
@@ -1017,6 +991,22 @@ export function SettingsModal({
                     onChange={(e) => setLlmBaseUrl(e.target.value)}
                   />
                 </div>
+              )}
+
+              {llmProvider !== 'none' && (
+                <LlmModelSelector
+                  idPrefix="llm-model"
+                  provider={llmProvider}
+                  value={llmModel}
+                  onChange={setLlmModel}
+                  apiKey={llmApiKey}
+                  baseUrl={llmBaseUrl}
+                  autoFetch={
+                    llmProvider === 'ollama' ||
+                    (llmProvider === profile.llmConfig.provider &&
+                      Boolean(profile.llmConfig.apiKey?.trim()))
+                  }
+                />
               )}
             </div>
 

@@ -5,6 +5,8 @@ import type {
   ContentKind,
   DiscoveredFeedCandidate,
   FeedbackValue,
+  LlmModelListResponse,
+  LlmProviderType,
   RankingModelState,
   ReaderLens,
   ScoutApplyRequest,
@@ -143,6 +145,16 @@ export const api = {
     }>('/api/sources/scout/apply', {
       method: 'POST',
       body: JSON.stringify(req),
+    }),
+
+  listLlmModels: (payload?: {
+    provider?: LlmProviderType
+    apiKey?: string
+    baseUrl?: string
+  }) =>
+    jsonRequest<LlmModelListResponse>('/api/llm/models', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
     }),
 
   fetchStream: (params: {
