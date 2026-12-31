@@ -262,7 +262,7 @@ export async function runAutonomousDiscovery(
       }
 
       const verifiedCatalog = topCandidates.filter(
-        (c) => c.hasSpecificTag || (ceProbByCandidate.get(c) ?? 0) >= 0.65
+        (c) => c.hasSpecificTag || (ceProbByCandidate.get(c) ?? 0) >= 0.5
       )
 
       for (const match of verifiedCatalog) {
@@ -487,8 +487,9 @@ export async function runAutonomousDiscovery(
             profile.llmConfig
           )
 
-          const bestPostScores: Array<{ sim: number; topic: Topic }> = []
-          for (const pVec of postVecs) {
+          const bestPostScores: Array<{ sim: number; topic: Topic; idx: number }> = []
+          for (let pIdx = 0; pIdx < postVecs.length; pIdx += 1) {
+            const pVec = postVecs[pIdx]
             let bestSim = 0
             let bestTopic: Topic | null = null
             for (const t of topics) {
@@ -501,7 +502,7 @@ export async function runAutonomousDiscovery(
               }
             }
             if (bestTopic) {
-              bestPostScores.push({ sim: bestSim, topic: bestTopic })
+              bestPostScores.push({ sim: bestSim, topic: bestTopic, idx: pIdx })
             }
           }
 
@@ -513,9 +514,33 @@ export async function runAutonomousDiscovery(
               : 0
           const primaryMatchTopic = topSlice[0]?.topic
 
+          let passesRelevance = false
+          if (primaryMatchTopic && topSlice.length > 0) {
+            try {
+              const ceModel =
+                profile.embeddingConfig.crossEncoderModel ||
+                DEFAULT_CROSS_ENCODER_MODEL
+              const topicQuery = `${primaryMatchTopic.name}. ${primaryMatchTopic.description}`.trim()
+              const ceProbs = await scorePairsWithCrossEncoder(
+                topSlice.map((entry) => {
+                  const p = samplePosts[entry.idx]
+                  return {
+                    query: topicQuery,
+                    document: `${p.title}. ${(p.snippet || '').slice(0, 200)}`,
+                  }
+                }),
+                ceModel
+              )
+              passesRelevance =
+                ceProbs.length > 0 && Math.max(...ceProbs) >= 0.5
+            } catch {
+              passesRelevance = avgTopSim >= primaryMatchTopic.adaptiveThreshold
+            }
+          }
+
           if (
             primaryMatchTopic &&
-            avgTopSim >= primaryMatchTopic.adaptiveThreshold &&
+            passesRelevance &&
             addedSources.length < maxNew &&
             !existingKeys.has(key)
           ) {

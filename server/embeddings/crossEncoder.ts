@@ -56,12 +56,16 @@ async function getCrossEncoder(modelName: string): Promise<CrossEncoderBundle> {
 }
 
 /**
- * Calibrates raw MS-MARCO MiniLM logits (~[-11, +8]) into a clean [0, 1]
- * relevance probability where ~0 logit maps to ~0.58 and strong negatives (<-4) map <0.15.
+ * Converts a raw Cross-Encoder relevance logit into a standard [0, 1] logistic probability
+ * (logit = 0 maps to 0.50) without model-specific temperature/bias hacks.
  */
 export function calibrateCrossEncoderLogit(logit: number): number {
-  const z = (logit + 0.8) * 0.45
-  return 1 / (1 + Math.exp(-z))
+  if (logit >= 0) {
+    const e = Math.exp(-logit)
+    return 1 / (1 + e)
+  }
+  const e = Math.exp(logit)
+  return e / (1 + e)
 }
 
 async function runCrossEncoderScoring(

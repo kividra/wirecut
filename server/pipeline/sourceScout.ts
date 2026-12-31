@@ -832,9 +832,42 @@ export async function verifyAndAuditScoutCandidate(
         })
 
       semanticAlignment = Number(topTopicScore.toFixed(3))
-      if (mutedHitInSamples || (antiVector && meanAntiSim > topTopicScore + 0.12)) {
+      if (mutedHitInSamples) {
         antiInterestWarning =
-          'Recent posts overlap with your anti-interests — review sample titles before adding.'
+          'Recent posts match your muted terms — review sample titles before adding.'
+      } else if (antiVector && bestMatchedTopic && meanAntiSim > topTopicScore) {
+        // Only run a pairwise Cross-Encoder check when bi-encoder anti-interest similarity
+        // exceeds topic similarity, eliminating raw-cosine margin magic numbers.
+        try {
+          const ceModel =
+            profile.embeddingConfig.crossEncoderModel ||
+            DEFAULT_CROSS_ENCODER_MODEL
+          const topicQuery = `${bestMatchedTopic.name}. ${bestMatchedTopic.description}`.trim()
+          const sampleDocs = texts
+          const [topicCe, antiCe] = await Promise.all([
+            scorePairsWithCrossEncoder(
+              sampleDocs.map((doc) => ({ query: topicQuery, document: doc })),
+              ceModel
+            ),
+            scorePairsWithCrossEncoder(
+              sampleDocs.map((doc) => ({
+                query: ctx.antiInterestsText,
+                document: doc,
+              })),
+              ceModel
+            ),
+          ])
+          const meanTopicCe =
+            topicCe.reduce((s, v) => s + v, 0) / Math.max(1, topicCe.length)
+          const meanAntiCe =
+            antiCe.reduce((s, v) => s + v, 0) / Math.max(1, antiCe.length)
+          if (meanAntiCe > meanTopicCe && meanAntiCe >= 0.5) {
+            antiInterestWarning =
+              'Recent posts overlap with your anti-interests — review sample titles before adding.'
+          }
+        } catch {
+          // Non-fatal if Cross-Encoder unavailable
+        }
       }
     } catch {
       // Non-fatal if embeddings unavailable
@@ -905,7 +938,8 @@ export async function verifyAndAuditScoutCandidate(
         // Non-fatal if Cross-Encoder unavailable
       }
 
-      if (maxCeProb !== null && maxCeProb < 0.12) {
+      // Reject when zero sampled posts match lexically AND none cross the natural logit >= 0 (0.5) boundary
+      if (maxCeProb !== null && maxCeProb < 0.5) {
         return baseResult({
           connectorType: resolved.connectorType,
           name: resolved.name,

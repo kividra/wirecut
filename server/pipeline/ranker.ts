@@ -702,6 +702,24 @@ export async function recomputeAllClusterScores(
   const drafts: ClusterSignalDraft[] = []
   const signalRowsByCluster = loadActiveSignalRowsByCluster(appDb)
 
+  // Compute one global similarity spread across all (cluster, topic) pairs so
+  // source-topic provenance tie-breaking scales cleanly with any embedding model's geometry
+  // without per-topic z-score distortion when one topic has fewer matching sources.
+  let globalTopicSimStd = 0.05
+  if (hasSemantic && topics.length > 1) {
+    const allTopicSims: number[] = []
+    for (const topic of topics) {
+      const tVec = topicVectors.get(topic.id)
+      if (!tVec) continue
+      for (const cVec of clusterVectors.values()) {
+        allTopicSims.push(cosineSimilarity(cVec, tVec))
+      }
+    }
+    if (allTopicSims.length >= 4) {
+      globalTopicSimStd = Math.max(computeSeriesStats(allTopicSims).std, 0.02)
+    }
+  }
+
   for (const r of rows) {
     const id = String(r.id)
     const canonicalUrl = String(r.canonical_url ?? '')
@@ -735,7 +753,7 @@ export async function recomputeAllClusterScores(
 
     let bestTopic: Topic | null = null
     let bestSemantic = 0
-    let bestWeighted = -1
+    let bestWeighted = -Infinity
     let bestCrossProb: number | null = null
     let bestKindAllowed = true
 
@@ -751,9 +769,6 @@ export async function recomputeAllClusterScores(
           ? compiled.contentMix.enabledKinds.includes(contentKind)
           : true
 
-        // Multi-facet matching: prioritize max focus facet affinity (65%) for broad firehoses,
-        // while allowing curated (pinned/scouted) primary sources and domain-wide complementary kinds
-        // to match the full parent topic so deep blindspot-covering posts aren't starved by 2-3 narrow keywords.
         const facetEntries = topicFacetVectors.get(topic.id) ?? []
         let bestFacet: CompiledFacet | null = null
         let maxFacetSim = -1
@@ -766,23 +781,12 @@ export async function recomputeAllClusterScores(
         }
 
         const facetBlendedSim =
-          bestFacet !== null
-            ? 0.35 * topicSim + 0.65 * maxFacetSim
-            : topicSim
-        const isDomainBroadKind =
-          contentKind === 'opportunity' ||
-          contentKind === 'industry_policy' ||
-          contentKind === 'release'
+          bestFacet !== null ? Math.max(topicSim, maxFacetSim) : topicSim
         const baseSim =
           contentKind === 'opportunity' && kindAllowed
-            ? Math.max(facetBlendedSim, topicSim, domainSim)
-            : (isDomainBroadKind && kindAllowed) || hasCuratedSource
-            ? Math.max(facetBlendedSim, topicSim)
+            ? Math.max(facetBlendedSim, domainSim)
             : facetBlendedSim
-        const bm25Aux = bm25ByCluster.get(id)?.get(topic.id) ?? 0
-        const combinedRel = baseSim + bm25Aux * 0.08
 
-        const isScoutedOrCurated = hasCuratedSource || hasScoutedAggregator
         const useParentCeQuery =
           contentKind === 'opportunity' ||
           contentKind === 'industry_policy' ||
@@ -800,19 +804,16 @@ export async function recomputeAllClusterScores(
             ? ceHit.prob
             : null
 
-        // Topic classification uses pure topical affinity (+ source-topic provenance tie-breaker);
-        // topic.weight governs feed ranking priority rather than mis-classifying articles into higher-weight topics.
-        const sourceTopicBonus = sourceTopicIds.has(topic.id) ? 0.08 : 0
-        const selectionScore =
-          ((ceProb !== null && !isScoutedOrCurated
-            ? ceProb * 0.65 + combinedRel * 0.35
-            : combinedRel) +
-            sourceTopicBonus) *
-          (kindAllowed ? 1 : 0.4)
+        // Direct same-model similarity comparison with a 1σ_global provenance tie-breaker
+        // (independent of topic.weight and immune to empty-topic z-score inflation).
+        const baseSelection =
+          baseSim +
+          (sourceTopicIds.has(topic.id) ? globalTopicSimStd : 0) -
+          (kindAllowed ? 0 : globalTopicSimStd)
 
-        if (selectionScore > bestWeighted) {
-          bestWeighted = selectionScore
-          bestSemantic = combinedRel
+        if (baseSelection > bestWeighted) {
+          bestWeighted = baseSelection
+          bestSemantic = baseSim
           bestTopic = topic
           bestCrossProb = ceProb
           bestKindAllowed = kindAllowed
@@ -1062,8 +1063,16 @@ export async function recomputeAllClusterScores(
       tStatsEntry && tStatsEntry.count >= 3 && tStatsEntry.stats.std > 0.01
         ? tStatsEntry.stats
         : semanticStats
-    const semanticZ = zNormalize(d.rawSemantic, activeSemStats)
-    const antiZ = zNormalize(d.antiSim, antiStats)
+    // Smooth variance floor prevents near-identical cosine batches (std ~ 0.004)
+    // from amplifying tiny phrasing wobble into extreme z-scores without an abrupt zero cliff.
+    const semanticZ = zNormalize(d.rawSemantic, {
+      mean: activeSemStats.mean,
+      std: Math.max(activeSemStats.std, 0.02),
+    })
+    const antiZ = zNormalize(d.antiSim, {
+      mean: antiStats.mean,
+      std: Math.max(antiStats.std, 0.02),
+    })
     const isScoutedOrCurated = d.hasCuratedSource || d.hasScoutedAggregator
     const tCeEntry = d.bestTopic ? topicCeStats.get(d.bestTopic.id) : undefined
     const activeCeEntry =
@@ -1072,7 +1081,8 @@ export async function recomputeAllClusterScores(
         : globalCeStats.count >= 4 && globalCeStats.stats.std > 0.25
         ? globalCeStats
         : null
-    // Zero-centered cross-encoder feature aligned with unscored semanticZ imputation
+    // Zero-centered cross-encoder feature: missing values impute to the neutral
+    // distribution mean (0) instead of double-counting semanticZ.
     const crossFeature =
       d.crossEncoderProb !== null
         ? activeCeEntry
@@ -1084,16 +1094,16 @@ export async function recomputeAllClusterScores(
               )
             )
           : isScoutedOrCurated
-          ? Math.max(-2, Math.min(2, semanticZ * 0.65))
-          : (d.crossEncoderProb - 0.5) * 4
-        : Math.max(-2, Math.min(2, semanticZ * 0.65))
+          ? 0
+          : Math.max(-2, Math.min(2, toCeLogit(d.crossEncoderProb) / 2))
+        : 0
 
-    // Relevance-gated amplification: source trust, momentum & novelty boost genuinely
-    // relevant stories without letting off-topic outliers override interest relevance
+    // On broad uncurated feeds with Cross-Encoder scores, damp positive trust/heat/novelty
+    // by the calibrated Cross-Encoder probability so off-topic viral hits cannot override relevance.
     const relAmp =
       d.crossEncoderProb !== null && !isScoutedOrCurated
-        ? Math.max(0.15, d.crossEncoderProb)
-        : Math.max(0.15, Math.min(1, (d.rawSemantic - 0.22) / 0.32))
+        ? d.crossEncoderProb
+        : 1
     const rawTrustZ = zNormalize(d.rawTrust, trustStats)
     let rawHeatZ = 0
     if (d.hasCommunityHeat) {
@@ -1132,8 +1142,10 @@ export async function recomputeAllClusterScores(
         tasteProfile.negativeCentroids.length > 0
           ? zNormalize(d.negSim, negStats)
           : 0,
-      // Distribution-aware anti-interest: penalize only above-corpus-mean matches (model-agnostic)
-      antiInterest: antiVector ? Math.max(0, antiZ) : 0,
+      // Only penalize anti-interest when anti-interest affinity actually exceeds topic affinity
+      // so clean on-topic corpora never randomly penalize half of all valid articles above mean noise.
+      antiInterest:
+        antiVector && d.antiSim > d.rawSemantic ? Math.max(0, antiZ) : 0,
       sourceTrust: rawTrustZ > 0 ? rawTrustZ * relAmp : rawTrustZ,
       freshness: zNormalize(d.rawFreshness, freshStats),
       corroborationHeat: rawHeatZ > 0 ? rawHeatZ * relAmp : rawHeatZ,
@@ -1162,8 +1174,7 @@ export async function recomputeAllClusterScores(
     negativeSamples: fittedModel.negativeSamples,
   })
 
-  // 7. Apply Strict Cross-Encoder Override Gate + Staleness Gate + Learned Score + Spread-Aware UCB1 & Persist
-  const useDistributionGate = drafts.length >= 10 && semanticStats.std > 0.01
+  // 7. Apply Scale-Free Outlier/Cross-Encoder Gate + Staleness Gate + Learned Score + UCB1 & Persist
   const useAntiDistGate = drafts.length >= 10 && antiStats.std > 0.01
 
   // Pass 7a: Compute gates and learned scores first so Layer A UCB1 scales with exact corpus scoreStd
@@ -1175,19 +1186,25 @@ export async function recomputeAllClusterScores(
     const hasTopicSpread =
       Boolean(tStatsEntry && tStatsEntry.count >= 3 && tStatsEntry.stats.std > 0.01)
     const activeSemStats = hasTopicSpread ? tStatsEntry!.stats : semanticStats
-    const semanticZ = zNormalize(d.rawSemantic, activeSemStats)
-    const antiZ = zNormalize(d.antiSim, antiStats)
+    const semanticZ = zNormalize(d.rawSemantic, {
+      mean: activeSemStats.mean,
+      std: Math.max(activeSemStats.std, 0.02),
+    })
+    const antiZ = zNormalize(d.antiSim, {
+      mean: antiStats.mean,
+      std: Math.max(antiStats.std, 0.02),
+    })
+    const hasSpread =
+      hasTopicSpread || (drafts.length >= 2 && semanticStats.std > 0.01)
 
     let isGated = 0
-    // Require a clear anti-interest dominance margin so domain-noun overlap
-    // (e.g. "earthquake" in "doomsday earthquake clickbait") never false-gates real specialist posts.
-    const antiMargin = d.hasCuratedSource ? 0.12 : 0.06
-    const antiZFloor = d.hasCuratedSource ? 2.5 : 2.2
+    // Scale-free anti-interest dominance in z-score units (zero raw-cosine margins):
+    // requires antiZ >= 2σ AND clear dominance over topic relevance (+2σ curated / +1σ general).
     const strongAntiHit =
       antiVector !== null &&
       (useAntiDistGate
-        ? antiZ >= antiZFloor && d.antiSim > d.rawSemantic + antiMargin
-        : d.antiSim > d.rawSemantic + antiMargin)
+        ? antiZ >= 2 && antiZ > semanticZ + (d.hasCuratedSource ? 2 : 1)
+        : !d.hasCuratedSource && d.antiSim > d.rawSemantic)
 
     const maxAllowedAgeDays = d.hasCuratedSource
       ? MAX_CURATED_AGE_DAYS
@@ -1202,73 +1219,29 @@ export async function recomputeAllClusterScores(
         d.mutedHit ||
         strongAntiHit ||
         d.ageDays > maxAllowedAgeDays ||
-        !d.kindAllowedByTopic
+        !d.kindAllowedByTopic ||
+        !d.bestTopic
       ) {
-        isGated = 1
-      } else if (!d.bestTopic) {
         isGated = 1
       } else {
         const gate = d.bestTopic.adaptiveThreshold ?? 0.34
         if (d.isOpportunity && hasSemantic) {
-          // Opportunities (CFPs, workshops, fellowships) are evaluated against the topic's
-          // parent-domain floor so narrow paper keywords never starve genuine domain calls.
-          if (d.rawSemantic < Math.max(0.32, gate)) {
-            isGated = 1
-          }
+          // Opportunities (CFPs, workshops, fellowships): only drop lower-tail outliers
+          if (hasSpread && semanticZ < -1) isGated = 1
         } else if (d.hasCuratedSource) {
-          // User-approved dedicated publications/blogs (RSS/Bluesky) already passed source-level
-          // vetting: let the Cross-Encoder rank their posts without hard-gating niche domain
-          // vocabulary; only gate clear per-topic negative bi-encoder outliers (model-agnostic).
-          if (hasSemantic) {
-            const minAbsoluteFloor = Math.min(0.24, gate * 0.72)
-            const hasSpread =
-              hasTopicSpread || (drafts.length >= 3 && semanticStats.std > 0.01)
-            if (
-              d.rawSemantic < minAbsoluteFloor ||
-              (hasSpread && semanticZ < -1.75)
-            ) {
-              isGated = 1
-            }
-          }
+          // Dedicated curated publications (RSS/Bluesky): only drop 2σ lower-tail outliers
+          if (hasSemantic && hasSpread && semanticZ < -2) isGated = 1
         } else if (d.hasScoutedAggregator) {
-          // Scouted category/community aggregators (ArXiv categories, Lobsters tags, subreddits)
-          // carry many subfields: avoid MS-MARCO hard kill-switches on niche science terms,
-          // while filtering out off-topic subfield posts via per-topic facet bi-encoder distribution.
-          if (hasSemantic) {
-            const minAbsoluteFloor = Math.min(0.24, gate * 0.72)
-            const hasSpread =
-              hasTopicSpread || (drafts.length >= 3 && semanticStats.std > 0.01)
-            if (
-              d.rawSemantic < minAbsoluteFloor ||
-              (hasSpread && semanticZ < -0.25)
-            ) {
-              isGated = 1
-            }
-          }
+          // Scouted multi-subfield aggregators (ArXiv categories, Lobsters tags, subreddits):
+          // keep upper half (semanticZ >= 0) without MS-MARCO hard kill-switches
+          if (hasSemantic && hasSpread && semanticZ < 0) isGated = 1
         } else if (d.crossEncoderProb !== null) {
-          // Authoritative Cross-Encoder override: demotes bi-encoder false positives on broad firehoses
-          if (d.crossEncoderProb < gate) {
-            isGated = 1
-          }
-        } else if (hasSemantic) {
-          // Distribution-calibrated pre-Cross-Encoder bi-encoder gate (model-agnostic!)
-          // Plus a minimum absolute similarity floor so completely off-topic corpora
-          // cannot leak into the live feed via relative z-scores alone.
-          const minAbsoluteFloor = Math.min(0.24, gate * 0.72)
-          if (d.rawSemantic < minAbsoluteFloor) {
-            isGated = 1
-          } else if (useDistributionGate) {
-            const gateZ = (gate - 0.34) * 3.5 + 0.2
-            if (semanticZ < gateZ) {
-              isGated = 1
-            }
-          } else {
-            // Small corpus fallback (< 10 clusters): gate by cosine mean or fixed floor
-            const smallFloor = Math.max(gate, activeSemStats.mean)
-            if (d.rawSemantic < smallFloor) {
-              isGated = 1
-            }
-          }
+          // Authoritative Cross-Encoder gate on uncurated broad firehoses
+          if (d.crossEncoderProb < gate) isGated = 1
+        } else if (hasSemantic && hasSpread) {
+          // Pre-Cross-Encoder broad firehose fallback: above corpus mean shifted by adaptive gate
+          const adaptiveShiftZ = (gate - 0.34) * 2
+          if (semanticZ < adaptiveShiftZ) isGated = 1
         }
       }
     }
@@ -1540,16 +1513,8 @@ export async function runCrossEncoderBackgroundPass(
               bestFacet = entry.facet
             }
           }
-          const facetBlended =
-            bestFacet !== null
-              ? 0.35 * topicSim + 0.65 * maxFacetSim
-              : topicSim
-          const isDomainBroadKind =
-            cKind === 'industry_policy' || cKind === 'release'
           biSim =
-            isDomainBroadKind || hasCuratedSource
-              ? Math.max(facetBlended, topicSim)
-              : facetBlended
+            bestFacet !== null ? Math.max(topicSim, maxFacetSim) : topicSim
           if (bestFacet && cKind !== 'industry_policy' && !hasCuratedSource) {
             ceQuery = bestFacet.queryText
           }
