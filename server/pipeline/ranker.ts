@@ -330,6 +330,7 @@ export async function recomputeAllClusterScores(
         ac.clean_html AS article_html,
         MAX(s.trust_score) AS max_trust,
         MAX(CASE WHEN s.status = 'pinned' THEN 1 ELSE 0 END) AS has_pinned,
+        MAX(CASE WHEN s.scout_meta_json IS NOT NULL OR (s.status = 'pinned' AND s.connector_type NOT IN ('hackernews', 'reddit')) THEN 1 ELSE 0 END) AS has_curated_source,
         GROUP_CONCAT(DISTINCT i.source_id || '|' || s.status) AS source_meta,
         GROUP_CONCAT(DISTINCT s.connector_type) AS connector_types
        FROM clusters c
@@ -676,6 +677,7 @@ export async function recomputeAllClusterScores(
     sourceCount: number
     snippetLength: number
     sourceMetaRaw: string
+    hasCuratedSource: boolean
     impressionsCount: number
     read: boolean
     mutedHit: boolean
@@ -696,6 +698,7 @@ export async function recomputeAllClusterScores(
     const cVec = clusterVectors.get(id)
     const cText = crossEncoderTexts.get(id) ?? title
     const sourceCount = Number(r.source_count ?? 1)
+    const hasCuratedSource = Number(r.has_curated_source ?? 0) > 0
     const sigRows = signalRowsByCluster.get(id) ?? []
     const extracted = extractClusterSignals(sigRows, sourceCount)
     const contentKind = classifyClusterContentKind(
@@ -728,9 +731,9 @@ export async function recomputeAllClusterScores(
           ? compiled.contentMix.enabledKinds.includes(contentKind)
           : true
 
-        // Multi-facet matching: prioritize max focus facet affinity (65%) for primary research papers,
-        // while allowing domain-wide complementary kinds (opportunities/CFPs, lab policy, releases)
-        // to match the parent domain when enabled so CFPs & frontier updates aren't starved by narrow paper keywords.
+        // Multi-facet matching: prioritize max focus facet affinity (65%) for broad firehoses,
+        // while allowing curated (pinned/scouted) primary sources and domain-wide complementary kinds
+        // to match the full parent topic so deep blindspot-covering posts aren't starved by 2-3 narrow keywords.
         const facetEntries = topicFacetVectors.get(topic.id) ?? []
         let bestFacet: CompiledFacet | null = null
         let maxFacetSim = -1
@@ -753,14 +756,16 @@ export async function recomputeAllClusterScores(
         const baseSim =
           contentKind === 'opportunity' && kindAllowed
             ? Math.max(facetBlendedSim, topicSim, domainSim)
-            : isDomainBroadKind && kindAllowed
+            : (isDomainBroadKind && kindAllowed) || hasCuratedSource
             ? Math.max(facetBlendedSim, topicSim)
             : facetBlendedSim
         const bm25Aux = bm25ByCluster.get(id)?.get(topic.id) ?? 0
         const combinedRel = baseSim + bm25Aux * 0.08
 
         const useParentCeQuery =
-          contentKind === 'opportunity' || contentKind === 'industry_policy'
+          contentKind === 'opportunity' ||
+          contentKind === 'industry_policy' ||
+          hasCuratedSource
         const ceQuery =
           !useParentCeQuery && bestFacet
             ? bestFacet.queryText
@@ -874,6 +879,7 @@ export async function recomputeAllClusterScores(
       sourceCount,
       snippetLength,
       sourceMetaRaw,
+      hasCuratedSource,
       impressionsCount: Number(r.impressions_count ?? 0),
       read: Boolean(r.read_at),
       mutedHit,
@@ -1095,6 +1101,24 @@ export async function recomputeAllClusterScores(
           if (d.rawSemantic < Math.max(0.32, gate)) {
             isGated = 1
           }
+        } else if (d.hasCuratedSource) {
+          // User-approved curated sources (Source Scout or pinned indie feeds) already passed
+          // source-level vetting: keep deep adjacent work (never culling at corpus-mean +0.2),
+          // while still filtering extreme off-topic personal/hobby/political outliers.
+          if (d.crossEncoderProb !== null) {
+            if (d.crossEncoderProb < Math.min(0.14, gate * 0.45)) {
+              isGated = 1
+            }
+          } else if (hasSemantic) {
+            const curatedFloor = Math.max(0.54, Math.min(0.58, gate + 0.20))
+            const hasCuratedSpread = drafts.length >= 3 && semanticStats.std > 0.01
+            if (
+              d.rawSemantic < curatedFloor ||
+              (hasCuratedSpread && semanticZ < -1.25)
+            ) {
+              isGated = 1
+            }
+          }
         } else if (d.crossEncoderProb !== null) {
           // Authoritative Cross-Encoder override: demotes bi-encoder false positives
           if (d.crossEncoderProb < gate) {
@@ -1287,11 +1311,15 @@ export async function runCrossEncoderBackgroundPass(
            c.representative_title,
            c.snippet,
            c.published_at,
-           ac.excerpt AS article_excerpt
+           ac.excerpt AS article_excerpt,
+           MAX(CASE WHEN s.scout_meta_json IS NOT NULL OR (s.status = 'pinned' AND s.connector_type NOT IN ('hackernews', 'reddit')) THEN 1 ELSE 0 END) AS has_curated_source
          FROM clusters c
+         JOIN items i ON i.cluster_id = c.id
+         JOIN sources s ON s.id = i.source_id
          LEFT JOIN articles_cache ac
            ON ac.cluster_id = c.id AND ac.extraction_fallback = 0
-         WHERE c.feedback >= 0
+         WHERE c.feedback >= 0 AND s.status != 'muted'
+         GROUP BY c.id
          ORDER BY c.published_at DESC
          LIMIT 500`
       )
@@ -1302,6 +1330,7 @@ export async function runCrossEncoderBackgroundPass(
       snippet: string
       published_at: string
       article_excerpt: string | null
+      has_curated_source: number
     }>
 
     const ceSignalByCluster = loadActiveSignalRowsByCluster(appDb)
@@ -1367,6 +1396,7 @@ export async function runCrossEncoderBackgroundPass(
         )
 
         const cVec = clusterVecs.get(r.id)?.vector
+        const hasCuratedSource = Number(r.has_curated_source ?? 0) > 0
         let biSim = 0
         let ceQuery = fallbackQuery
         if (tVec && cVec) {
@@ -1386,10 +1416,11 @@ export async function runCrossEncoderBackgroundPass(
               : topicSim
           const isDomainBroadKind =
             cKind === 'industry_policy' || cKind === 'release'
-          biSim = isDomainBroadKind
-            ? Math.max(facetBlended, topicSim)
-            : facetBlended
-          if (bestFacet && cKind !== 'industry_policy') {
+          biSim =
+            isDomainBroadKind || hasCuratedSource
+              ? Math.max(facetBlended, topicSim)
+              : facetBlended
+          if (bestFacet && cKind !== 'industry_policy' && !hasCuratedSource) {
             ceQuery = bestFacet.queryText
           }
         }

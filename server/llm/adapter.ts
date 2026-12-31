@@ -86,6 +86,12 @@ export const CURATED_LLM_MODELS: Record<LlmProviderType, LlmModelOption[]> = {
       recommended: true,
     },
     {
+      id: 'gemini-helium',
+      label: 'gemini-helium',
+      description: 'High-efficiency Gemini Helium model',
+      supportsWebSearch: true,
+    },
+    {
       id: 'gemini-pro-latest',
       label: 'gemini-pro-latest',
       description: 'Stronger reasoning for specialized research fields',

@@ -621,21 +621,29 @@ export async function verifyAndAuditScoutCandidate(
   } | null = null
 
   for (const target of probeTargets) {
-    try {
-      const discovered = await discoverFeedsFromUrl(target)
-      if (discovered.length > 0) {
-        const best = discovered[0]
-        resolved = {
-          connectorType: best.connectorType,
-          name: raw.name.trim() || best.name,
-          urlOrQuery: best.urlOrQuery,
-          siteUrl: best.siteUrl || raw.siteUrl.trim(),
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        const discovered = await discoverFeedsFromUrl(target)
+        if (discovered.length > 0) {
+          const best = discovered[0]
+          resolved = {
+            connectorType: best.connectorType,
+            name: raw.name.trim() || best.name,
+            urlOrQuery: best.urlOrQuery,
+            siteUrl: best.siteUrl || raw.siteUrl.trim(),
+          }
+          break
+        }
+        // Only retry if an explicit feed URL returned empty (transient timeout/blip)
+        if (attempt === 0 && /\.(?:xml|rss|atom|json)(?:\?|$)/i.test(target)) {
+          continue
         }
         break
+      } catch {
+        if (attempt === 0) continue
       }
-    } catch {
-      // Try next URL candidate
     }
+    if (resolved) break
   }
 
   if (!resolved) {
@@ -716,7 +724,10 @@ export async function verifyAndAuditScoutCandidate(
       urlOrQuery: resolved.urlOrQuery,
       siteUrl: resolved.siteUrl,
       status: 'rejected_low_quality',
-      rejectionReason: 'Feed parsed cleanly but returned 0 recent items.',
+      rejectionReason:
+        resolved.connectorType === 'rss'
+          ? 'No posts published in the last 6 months (feed appears dormant).'
+          : 'Feed parsed cleanly but returned 0 recent items.',
     })
   }
 
@@ -782,7 +793,7 @@ export async function verifyAndAuditScoutCandidate(
       )
 
       const perTopicBest = new Map<string, number[]>()
-      let maxAntiSim = 0
+      const antiSims: number[] = []
       for (const vec of vectors) {
         for (const t of ctx.targetTopics) {
           const tVec = topicVectors.get(t.id)
@@ -793,27 +804,43 @@ export async function verifyAndAuditScoutCandidate(
           perTopicBest.set(t.id, arr)
         }
         if (antiVector) {
-          const aSim = cosineSimilarity(vec, antiVector)
-          if (aSim > maxAntiSim) maxAntiSim = aSim
+          antiSims.push(cosineSimilarity(vec, antiVector))
         }
       }
 
+      const isSocialStream = resolved.connectorType === 'bluesky'
       let topTopicScore = 0
       for (const t of ctx.targetTopics) {
         const scores = (perTopicBest.get(t.id) ?? []).sort((a, b) => b - a)
-        const top2 = scores.slice(0, 2)
-        if (top2.length === 0) continue
-        const avg = top2.reduce((s, v) => s + v, 0) / top2.length
-        if (avg > topTopicScore) {
-          topTopicScore = avg
+        if (scores.length === 0) continue
+        // Social accounts often drift into off-topic personal/political threads, so score by
+        // median across recent posts; indie blogs use top-2 average so 1 announcement doesn't skew.
+        const aggregate = isSocialStream
+          ? scores[Math.floor(scores.length / 2)]
+          : scores.slice(0, 2).reduce((s, v) => s + v, 0) /
+            Math.min(2, scores.length)
+        if (aggregate > topTopicScore) {
+          topTopicScore = aggregate
           bestMatchedTopic = t
         }
       }
 
+      const meanAntiSim =
+        antiSims.length > 0
+          ? antiSims.reduce((s, v) => s + v, 0) / antiSims.length
+          : 0
+
       semanticAlignment = Number(topTopicScore.toFixed(3))
-      if (antiVector && maxAntiSim > topTopicScore + 0.06 && maxAntiSim >= 0.45) {
+      if (
+        antiVector &&
+        meanAntiSim > topTopicScore + 0.08 &&
+        meanAntiSim >= 0.56
+      ) {
         antiInterestWarning =
           'Recent posts overlap with your anti-interests — review sample titles before adding.'
+      } else if (isSocialStream && topTopicScore < 0.55) {
+        antiInterestWarning =
+          'Recent social timeline looks mostly off-topic — check sample posts before adding.'
       }
     } catch {
       // Non-fatal if embeddings unavailable

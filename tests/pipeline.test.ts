@@ -2814,4 +2814,94 @@ describe('Wirecut Core Pipeline & API', () => {
       appDb.db.close()
     }
   })
+
+  it('prevents curated scouted primary sources from being starved by narrow-keyword z-score gating while still gating off-topic chatter', async () => {
+    const appDb = new AppDatabase(':memory:')
+    try {
+      for (const t of appDb.listTopics()) appDb.deleteTopic(t.id)
+      const topic = appDb.upsertTopic({
+        name: 'Distributed Storage & Databases',
+        description:
+          'Consensus protocols, LSM-trees, storage engine internals, deterministic simulation testing, formal verification',
+        keywords: ['Consensus', 'LSM-tree', 'Jepsen'],
+        lens: 'researcher',
+        enabled: true,
+      })
+
+      const scoutedBlog = appDb.upsertSource({
+        connectorType: 'rss',
+        name: 'Murat Demirbas Blog',
+        urlOrQuery: 'https://muratbuffalo.blogspot.com/feeds/posts/default',
+        siteUrl: 'https://muratbuffalo.blogspot.com/',
+        topicId: topic.id,
+        status: 'active',
+        trustScore: 0.78,
+        scoutMeta: {
+          epistemicRole: 'research_frontier',
+          rationale: 'Deep paper critiques of distributed systems and formal methods.',
+          blindspotCovered: 'Formal verification and TLA+ modeling',
+          knownBias: 'Academic systems focus',
+          scoutedAt: new Date().toISOString(),
+        },
+      })
+
+      const nowIso = new Date().toISOString()
+      // Ingest 12 distinct realistic items: 10 exact keyword matches + 1 deep adjacent
+      // formal-verification post + 1 blatantly off-topic baking post
+      const exactTitles = [
+        'LSM-tree Compaction Strategies for Write-Heavy Workloads',
+        'Raft Consensus Leader Election Under Asymmetric Network Partitions',
+        'Jepsen Linearizability Analysis of Distributed Key-Value Stores',
+        'Tuning Bloom Filters and SSTable Levels in Embedded LSM Engines',
+        'Multi-Paxos Quorum Leases and Clock Drift Safety Proofs',
+        'Jepsen Snapshot Isolation Failure Modes in Cloud SQL Databases',
+        'Write-Ahead Log Group Commit Optimization in LSM-tree Storage',
+        'Viewstamped Replication Revisited Versus Raft Consensus Latency',
+        'Leveled vs Tiered Compaction Space Amplification Benchmarks',
+        'Byzantine and Crash-Fault Consensus Protocols in Storage Clusters',
+      ]
+      const exactItems = exactTitles.map((title, idx) => ({
+        externalId: `lsm-${idx}`,
+        url: `https://db.example.org/post-${idx}`,
+        title,
+        snippet:
+          'Deep dive into LSM-tree storage internals, Raft consensus safety, and Jepsen consistency testing.',
+        publishedAt: nowIso,
+      }))
+
+      ingestSourceItems(appDb, scoutedBlog, [
+        ...exactItems,
+        {
+          externalId: 'adjacent-tla',
+          url: 'https://muratbuffalo.blogspot.com/tla-stardom',
+          title: 'TLA+ Formal Specification and Model Checking for Distributed Systems',
+          snippet:
+            'How formal verification and model checkers catch subtle concurrency and safety bugs in real-world distributed protocols.',
+          publishedAt: nowIso,
+        },
+        {
+          externalId: 'offtopic-baking',
+          url: 'https://muratbuffalo.blogspot.com/sourdough-recipe',
+          title: 'Best Chocolate Chip Cookie and Sourdough Bread Baking Recipes',
+          snippet:
+            'How to brown butter, chill cookie dough overnight, and bake flaky pastries in a home oven.',
+          publishedAt: nowIso,
+        },
+      ])
+
+      await recomputeAllClusterScores(appDb)
+      const visibleTitles = appDb
+        .queryClusters({ limit: 30 })
+        .map((c) => c.representativeTitle)
+
+      expect(visibleTitles).toContain(
+        'TLA+ Formal Specification and Model Checking for Distributed Systems'
+      )
+      expect(visibleTitles).not.toContain(
+        'Best Chocolate Chip Cookie and Sourdough Bread Baking Recipes'
+      )
+    } finally {
+      appDb.db.close()
+    }
+  })
 })

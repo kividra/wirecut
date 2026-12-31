@@ -44,6 +44,11 @@ const FALLBACK_PRESETS: Record<LlmProviderType, LlmModelOption[]> = {
       recommended: true,
     },
     {
+      id: 'gemini-helium',
+      label: 'gemini-helium',
+      description: 'High-efficiency Gemini Helium model',
+    },
+    {
       id: 'gemini-pro-latest',
       label: 'gemini-pro-latest',
       description: 'Stronger reasoning for specialized fields',
