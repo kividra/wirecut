@@ -82,6 +82,25 @@ export interface UserProfile {
   syncInProgress: boolean
 }
 
+export type ReaderLens = 'auto' | 'researcher' | 'engineer' | 'balanced'
+
+export type ResolvedReaderLens = 'researcher' | 'engineer' | 'balanced'
+
+export type SignalKind =
+  | 'peer_review'
+  | 'specialist_endorsement'
+  | 'practitioner_adoption'
+  | 'generalist_discussion'
+  | 'multi_source'
+  | 'unvetted_preprint'
+
+export interface SignalBadge {
+  kind: SignalKind
+  label: string
+  meaning: string
+  biasWarning: string
+}
+
 export interface Topic {
   id: string
   name: string
@@ -90,6 +109,7 @@ export interface Topic {
   weight: number
   adaptiveThreshold: number
   color: string | null
+  lens: ReaderLens
   enabled: boolean
   createdAt: string
 }
@@ -160,6 +180,8 @@ export interface StoryCluster {
   savedAt: string | null
   feedback: FeedbackValue
   sources: ClusterSourceBadge[]
+  signalBadges?: SignalBadge[]
+  activeLens?: ResolvedReaderLens
   isExplorationPick?: boolean
 }
 

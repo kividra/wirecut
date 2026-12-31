@@ -229,6 +229,7 @@ export const api = {
       description: string
       enabled: boolean
       weight?: number
+      lens?: import('@shared/types.ts').ReaderLens
     }>
   }) =>
     jsonRequest<{
@@ -254,6 +255,7 @@ export const api = {
     description: string
     weight?: number
     color?: string | null
+    lens?: import('@shared/types.ts').ReaderLens
     enabled?: boolean
   }) =>
     jsonRequest<{

@@ -1413,11 +1413,11 @@ describe('Wirecut Core Pipeline & API', () => {
     }
   })
 
-  it('compiles research topics into domain-expanded facets, synthesizes ArXiv/HF/HN sources, and blocks broad firehoses', async () => {
+  it('compiles research topics into domain-expanded facets, synthesizes lens-matched OpenReview/ArXiv/HF/HN sources, and blocks broad firehoses', async () => {
     const { compileTopicIntent } = await import('../server/pipeline/topicCompiler.ts')
     const now = new Date().toISOString()
 
-    // 1. AI & LLM Research with "Generalization, RSI" expands RSI -> recursive self-improvement
+    // 1. AI & LLM Research with "Generalization, RSI" resolves to Researcher lens (OpenReview + ArXiv Venues + HN Research; HF Papers as trial)
     const aiCompiled = compileTopicIntent({
       id: 'topic-ai-research',
       name: 'AI & LLM Research',
@@ -1426,12 +1426,14 @@ describe('Wirecut Core Pipeline & API', () => {
       weight: 1.2,
       adaptiveThreshold: 0.34,
       color: null,
+      lens: 'auto',
       enabled: true,
       createdAt: now,
     })
 
     expect(aiCompiled.domain).toBe('ai_ml')
     expect(aiCompiled.intent).toBe('research')
+    expect(aiCompiled.effectiveLens).toBe('researcher')
     expect(aiCompiled.hasNarrowFocus).toBe(true)
     expect(aiCompiled.facets.map((f) => f.canonical)).toContain('Generalization')
     expect(aiCompiled.facets.map((f) => f.canonical)).toContain(
@@ -1444,13 +1446,24 @@ describe('Wirecut Core Pipeline & API', () => {
       aiCompiled.synthesizedSources.some(
         (s) =>
           s.connectorType === 'arxiv' &&
-          s.urlOrQuery.startsWith('hf:search:') &&
-          s.urlOrQuery.toLowerCase().includes('recursive self-improvement')
+          s.urlOrQuery.startsWith('openreview:') &&
+          s.status === 'active'
       )
     ).toBe(true)
     expect(
       aiCompiled.synthesizedSources.some(
-        (s) => s.connectorType === 'arxiv' && s.urlOrQuery === 'hf:daily'
+        (s) =>
+          s.connectorType === 'arxiv' &&
+          s.urlOrQuery.startsWith('arxiv-vetted:') &&
+          s.status === 'active'
+      )
+    ).toBe(true)
+    expect(
+      aiCompiled.synthesizedSources.some(
+        (s) =>
+          s.connectorType === 'arxiv' &&
+          s.urlOrQuery.startsWith('hf:search:') &&
+          s.status === 'trial'
       )
     ).toBe(true)
     expect(
@@ -1462,7 +1475,7 @@ describe('Wirecut Core Pipeline & API', () => {
       )
     ).toBe(true)
 
-    // Non-AI research domain uses title-scoped ArXiv (ti:) to avoid abstract noise
+    // Non-AI research domain uses title-scoped ArXiv (ti:) with venue extraction
     const physCompiled = compileTopicIntent({
       id: 'topic-phys',
       name: 'Quantum Computing Research',
@@ -1471,6 +1484,7 @@ describe('Wirecut Core Pipeline & API', () => {
       weight: 1.0,
       adaptiveThreshold: 0.34,
       color: null,
+      lens: 'auto',
       enabled: true,
       createdAt: now,
     })
@@ -1490,6 +1504,7 @@ describe('Wirecut Core Pipeline & API', () => {
       weight: 1.0,
       adaptiveThreshold: 0.34,
       color: null,
+      lens: 'auto',
       enabled: true,
       createdAt: now,
     })
@@ -1524,12 +1539,12 @@ describe('Wirecut Core Pipeline & API', () => {
         sources: Array<{ name: string; connectorType: string; urlOrQuery: string }>
       }
 
-      // Compiled peer-vetted paper + high-signal discussion sources exist
+      // Compiled OpenReview + ArXiv Venues + HF Papers trial sources exist
       expect(
         json.sources.some(
           (s) =>
             s.connectorType === 'arxiv' &&
-            s.urlOrQuery.startsWith('hf:search:') &&
+            s.urlOrQuery.startsWith('openreview:') &&
             s.urlOrQuery.toLowerCase().includes('generalization')
         )
       ).toBe(true)
@@ -1537,13 +1552,8 @@ describe('Wirecut Core Pipeline & API', () => {
         json.sources.some(
           (s) =>
             s.connectorType === 'arxiv' &&
-            s.urlOrQuery.startsWith('hf:search:') &&
+            s.urlOrQuery.startsWith('arxiv-vetted:') &&
             s.urlOrQuery.toLowerCase().includes('recursive self-improvement')
-        )
-      ).toBe(true)
-      expect(
-        json.sources.some(
-          (s) => s.connectorType === 'arxiv' && s.urlOrQuery === 'hf:daily'
         )
       ).toBe(true)
 
@@ -1558,7 +1568,7 @@ describe('Wirecut Core Pipeline & API', () => {
     }
   })
 
-  it('automatically upgrades existing narrow research topics on DB reopen by adding peer-vetted sources and muting legacy broad/raw firehoses', async () => {
+  it('automatically upgrades existing narrow research topics on DB reopen by adding peer-reviewed sources and muting legacy broad/raw firehoses', async () => {
     const fs = await import('node:fs')
     const os = await import('node:os')
     const path = await import('node:path')
@@ -1576,7 +1586,7 @@ describe('Wirecut Core Pipeline & API', () => {
         keywords: ['Generalization', 'RSI'],
         enabled: true,
       })
-      // Remove compiled hf: sources and manually attach legacy broad HN Frontpage + raw unvetted ArXiv
+      // Remove compiled sources and manually attach legacy broad HN Frontpage + raw unvetted ArXiv
       db1.db
         .prepare("DELETE FROM sources WHERE connector_type = 'arxiv'")
         .run()
@@ -1615,8 +1625,7 @@ describe('Wirecut Core Pipeline & API', () => {
         sources.some(
           (s) =>
             s.connectorType === 'arxiv' &&
-            s.urlOrQuery.startsWith('hf:search:') &&
-            s.urlOrQuery.toLowerCase().includes('recursive self-improvement') &&
+            s.urlOrQuery.startsWith('openreview:') &&
             s.status === 'active'
         )
       ).toBe(true)
@@ -1624,7 +1633,7 @@ describe('Wirecut Core Pipeline & API', () => {
         sources.some(
           (s) =>
             s.connectorType === 'arxiv' &&
-            s.urlOrQuery === 'hf:daily' &&
+            s.urlOrQuery.startsWith('arxiv-vetted:') &&
             s.status === 'active'
         )
       ).toBe(true)
@@ -1634,9 +1643,15 @@ describe('Wirecut Core Pipeline & API', () => {
     }
   })
 
-  it('ranks peer-vetted focus-facet papers above unvetted preprints and generic news while gating ancient research (>270d)', async () => {
+  it('separates peer review from engineer adoption (HF/GitHub), flips ranking between Researcher and AI Engineer lenses, and attaches transparent signal badges', async () => {
+    const { extractVenueFromText } = await import('../server/connectors/community.ts')
+    expect(extractVenueFromText('Accepted to ICLR 2026 (Oral)')).toEqual({
+      venue: 'ICLR 2026 Oral',
+      tier: 'oral',
+    })
+    expect(extractVenueFromText('Withdrawn submission to ICLR 2026')).toBeNull()
+
     const appDb = new AppDatabase(':memory:')
-    // Start clean with ONLY "AI & LLM Research" ("Generalization, RSI")
     for (const t of appDb.listTopics()) {
       appDb.deleteTopic(t.id)
     }
@@ -1644,6 +1659,7 @@ describe('Wirecut Core Pipeline & API', () => {
       name: 'AI & LLM Research',
       description: 'Generalization, RSI',
       keywords: ['Generalization', 'RSI'],
+      lens: 'researcher',
       enabled: true,
     })
 
@@ -1652,123 +1668,146 @@ describe('Wirecut Core Pipeline & API', () => {
       .find(
         (s) =>
           s.connectorType === 'arxiv' &&
-          s.urlOrQuery.toLowerCase().includes('generalization')
+          s.urlOrQuery.startsWith('openreview:')
       )!
     expect(paperSrc).toBeDefined()
 
-    const hnSrc = appDb.upsertSource({
-      connectorType: 'hackernews',
-      name: 'HN Research: AI',
-      urlOrQuery: 'hn-research:"recursive self-improvement"',
-      siteUrl: 'https://news.ycombinator.com',
-      topicId: researchTopic.id,
-      status: 'active',
-      trustScore: 0.78,
-    })
-
     const nowMs = Date.now()
-    const hoursAgo = (h: number) => new Date(nowMs - h * 3600 * 1000).toISOString()
     const daysAgo = (d: number) => new Date(nowMs - d * 24 * 3600 * 1000).toISOString()
 
-    // 1. Peer-vetted landmark RSI paper (45 days old, 160 HF upvotes + top lab stars)
+    // Ingest 5 items: two topically matched RSI + Generalization papers with different metric provenance
+    // (ICLR 2026 Oral vs HF 220↑ / 3.5k★), an unvetted draft, a stale 320d archive, and an off-topic distractor
     ingestSourceItems(appDb, paperSrc, [
       {
-        externalId: 'hf-rsi-vetted',
-        url: 'https://arxiv.org/abs/2611.90001',
+        externalId: 'iclr-oral-rsi',
+        url: 'https://openreview.net/forum?id=iclr2026oralrsi',
         title:
-          '[Paper] Regularized Recursive Self-Improvement in Language Models via Self-Play Verification',
+          '[Paper] Recursive Self-Improvement and Generalization in Language Models (Oral Paper)',
         snippet:
-          '[Google · 163↑ · 1.9k★] We study recursive self-improvement where self-improving AI agents iteratively synthesize verifiable training curricula.',
-        publishedAt: daysAgo(45),
-        scorePoints: 215,
-        commentCount: 12,
-      },
-      // 2. Peer-vetted Generalization paper (20 days old, 45 upvotes)
-      {
-        externalId: 'hf-gen-vetted',
-        url: 'https://arxiv.org/abs/2612.90002',
-        title:
-          '[Paper] Compositional and Out-of-Distribution Generalization in Transformer Grokking',
-        snippet:
-          '[Stanford NLP · 45↑ · 320★] Theoretical and empirical study of generalization bounds, grokking phase transitions, and out-of-distribution generalization in neural networks.',
-        publishedAt: daysAgo(20),
-        scorePoints: 95,
-        commentCount: 6,
-      },
-      // 3. Raw unvetted 0-point ArXiv preprint uploaded 2 hours ago (same topic, zero validation!)
-      {
-        externalId: 'arxiv-rsi-unvetted',
-        url: 'https://arxiv.org/abs/2612.99999',
-        title:
-          '[Paper] Iterative Prompt Refinement for Recursive Self-Improvement in Toy Benchmarks',
-        snippet:
-          'We evaluate a recursive self-improvement heuristic on small synthetic prompts without human labels.',
-        publishedAt: hoursAgo(2),
+          'We analyze recursive self-improvement and out-of-distribution generalization in language models across iterative self-training loops.',
+        publishedAt: daysAgo(25),
         scorePoints: 0,
         commentCount: 0,
+        rawMeta: {
+          signalKind: 'peer_review',
+          venue: 'ICLR 2026 Oral',
+          peerReviewTier: 'oral',
+        },
       },
-      // 4. Ancient 320-day-old archive paper (must be hard-gated beyond 270d research horizon!)
+      {
+        externalId: 'hf-harness-popular',
+        url: 'https://arxiv.org/abs/2612.88001',
+        title:
+          '[Paper] Recursive Self-Improvement and Generalization in Language Models (Open Weights)',
+        snippet:
+          'We analyze recursive self-improvement and out-of-distribution generalization in language models across iterative self-training loops.',
+        publishedAt: daysAgo(25),
+        scorePoints: 220,
+        commentCount: 8,
+        rawMeta: {
+          signalKind: 'practitioner_adoption',
+          hfUpvotes: 220,
+          githubStars: 3500,
+          orgName: 'OpenLab',
+        },
+      },
+      {
+        externalId: 'arxiv-unvetted-draft',
+        url: 'https://arxiv.org/abs/2612.99999',
+        title:
+          '[Paper] Preliminary Notes on Recursive Self-Improvement Prompts in Toy Tasks',
+        snippet:
+          'Draft notes evaluating recursive self-improvement heuristics on synthetic tasks.',
+        publishedAt: daysAgo(2),
+        scorePoints: 0,
+        commentCount: 0,
+        rawMeta: { signalKind: 'unvetted_preprint' },
+      },
       {
         externalId: 'arxiv-stale-320d',
         url: 'https://arxiv.org/abs/2602.00001',
         title:
-          '[Paper] Recursive Self-Improvement and Generalization Survey (Old Archive)',
+          '[Paper] Recursive Self-Improvement Survey (Old Archive)',
         snippet:
-          'Survey on recursive self-improvement and out-of-distribution generalization published nearly a year ago.',
+          'Survey on recursive self-improvement published over 300 days ago.',
         publishedAt: daysAgo(320),
         scorePoints: 50,
+        rawMeta: {
+          signalKind: 'peer_review',
+          venue: 'ICML 2025',
+          peerReviewTier: 'accepted',
+        },
       },
-    ])
-
-    // 5. Generic high-point HN AI startup/product news (high points + high source trust, off-facet)
-    ingestSourceItems(appDb, hnSrc, [
       {
-        externalId: 'hn-generic-product',
-        url: 'https://news.example.org/ai-pricing-tier',
-        title: 'AI Startup Announces New Enterprise Billing Tier and Dark Mode Dashboard',
+        externalId: 'off-topic-distractor',
+        url: 'https://news.example.org/sourdough-hydration',
+        title: 'Sourdough Bread Hydration Ratios for Crispy Artisan Crusts',
         snippet:
-          'The enterprise software company launched a redesigned billing dashboard, seat pricing discounts, and Slack webhook alerts for customer support teams.',
-        publishedAt: hoursAgo(4),
-        scorePoints: 640,
-        commentCount: 280,
+          'Baking tips for wild yeast fermentation, flour protein percentage, and Dutch oven steam.',
+        publishedAt: daysAgo(1),
+        scorePoints: 10,
       },
     ])
 
+    // Pass 1: Researcher lens -> ICLR 2026 Oral MUST outrank HF 220↑ paper & unvetted draft!
     await recomputeAllClusterScores(appDb)
-
-    const visible = appDb.queryClusters({})
-    const allClusters = appDb.queryClusters({ includeGated: true })
-
-    // The 320-day-old post must be gated out of the active stream
-    const staleCluster = allClusters.find((c) =>
+    const researcherAll = appDb.queryClusters({ includeGated: true })
+    const oralUnderRes = researcherAll.find((c) =>
+      c.representativeTitle.includes('(Oral Paper)')
+    )!
+    const hfUnderRes = researcherAll.find((c) =>
+      c.representativeTitle.includes('(Open Weights)')
+    )!
+    const draftUnderRes = researcherAll.find((c) =>
+      c.representativeTitle.includes('Toy Tasks')
+    )!
+    const staleUnderRes = researcherAll.find((c) =>
       c.representativeTitle.includes('Old Archive')
-    )
-    expect(staleCluster?.isGated).toBe(true)
-    expect(visible.some((c) => c.id === staleCluster?.id)).toBe(false)
+    )!
 
-    const vettedRsi = allClusters.find((c) =>
-      c.representativeTitle.includes('Regularized Recursive Self-Improvement')
-    )
-    const unvettedRsi = allClusters.find((c) =>
-      c.representativeTitle.includes('Toy Benchmarks')
-    )
-    const vettedGen = allClusters.find((c) =>
-      c.representativeTitle.includes('Out-of-Distribution Generalization')
-    )
-    const genericCluster = allClusters.find((c) =>
-      c.representativeTitle.includes('Enterprise Billing Tier')
-    )
+    expect(staleUnderRes.isGated).toBe(true)
+    expect(oralUnderRes.finalScore).toBeGreaterThan(hfUnderRes.finalScore)
+    expect(oralUnderRes.finalScore).toBeGreaterThan(draftUnderRes.finalScore)
 
-    expect(vettedRsi).toBeDefined()
-    expect(unvettedRsi).toBeDefined()
-    expect(vettedGen).toBeDefined()
-    expect(genericCluster).toBeDefined()
-    expect(vettedRsi!.isGated).toBe(false)
-    expect(vettedGen!.isGated).toBe(false)
-    // Peer-vetted 45-day-old Google paper must beat BOTH 2-hour-old unvetted 0-point preprint AND 640-pt generic news!
-    expect(vettedRsi!.finalScore).toBeGreaterThan(unvettedRsi!.finalScore)
-    expect(vettedRsi!.finalScore).toBeGreaterThan(genericCluster!.finalScore)
-    expect(vettedGen!.finalScore).toBeGreaterThan(genericCluster!.finalScore)
+    // Verify transparent self-explaining signal badges are hydrated on every cluster
+    expect(oralUnderRes.activeLens).toBe('researcher')
+    expect(
+      oralUnderRes.signalBadges?.some(
+        (b) => b.kind === 'peer_review' && b.label === 'ICLR 2026 Oral'
+      )
+    ).toBe(true)
+    expect(
+      hfUnderRes.signalBadges?.some(
+        (b) =>
+          b.kind === 'practitioner_adoption' &&
+          b.label.includes('HF 220↑') &&
+          b.biasWarning.toLowerCase().includes('theory')
+      )
+    ).toBe(true)
+    expect(
+      draftUnderRes.signalBadges?.some((b) => b.kind === 'unvetted_preprint')
+    ).toBe(true)
+
+    // Pass 2: Switch the EXACT same topic to AI Engineer lens -> HF 220↑ / 3.5k★ now outranks Oral!
+    appDb.upsertTopic({
+      id: researchTopic.id,
+      name: researchTopic.name,
+      description: researchTopic.description,
+      keywords: researchTopic.keywords,
+      lens: 'engineer',
+      enabled: true,
+    })
+    await recomputeAllClusterScores(appDb)
+    const engAll = appDb.queryClusters({ includeGated: true })
+    const oralUnderEng = engAll.find((c) =>
+      c.representativeTitle.includes('(Oral Paper)')
+    )!
+    const hfUnderEng = engAll.find((c) =>
+      c.representativeTitle.includes('(Open Weights)')
+    )!
+    expect(hfUnderEng.activeLens).toBe('engineer')
+    expect(hfUnderEng.finalScore).toBeGreaterThan(hfUnderRes.finalScore)
+    expect(hfUnderEng.finalScore).toBeGreaterThan(oralUnderEng.finalScore)
   })
 })
 

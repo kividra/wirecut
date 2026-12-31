@@ -1,0 +1,213 @@
+import type {
+  RankingFeatureKey,
+  ReaderLens,
+  ResolvedReaderLens,
+  SignalKind,
+} from './types.ts'
+
+export interface SignalDefinition {
+  kind: SignalKind
+  shortLabel: string
+  measures: string
+  goodFor: string
+  biasWarning: string
+}
+
+export const SIGNAL_DEFINITIONS: Record<SignalKind, SignalDefinition> = {
+  peer_review: {
+    kind: 'peer_review',
+    shortLabel: 'Peer Review',
+    measures:
+      'Peer-reviewed conference or journal acceptance (e.g. ICLR, NeurIPS, ICML, COLT, JMLR Oral/Spotlight/Poster) or OpenReview review status.',
+    goodFor: 'AI & ML researchers seeking vetted scientific rigor and novelty.',
+    biasWarning:
+      'Lags 3–6 months behind preprints due to review cycles and can reflect conference reviewing variance.',
+  },
+  specialist_endorsement: {
+    kind: 'specialist_endorsement',
+    shortLabel: 'Specialist Endorsement',
+    measures:
+      'Domain-expert forum karma (Alignment Forum, LessWrong) or editorial selection by dedicated research labs & thinkers (BAIR, DeepMind, Lil’Log, Interconnects).',
+    goodFor:
+      'Researchers and conceptual thinkers evaluating ideas before formal citations accrue.',
+    biasWarning:
+      'Biased toward established labs and specific intellectual circles; can miss independent outsiders.',
+  },
+  practitioner_adoption: {
+    kind: 'practitioner_adoption',
+    shortLabel: 'Engineer Adoption',
+    measures:
+      'Hugging Face paper upvotes and GitHub repository stars from practitioners and open-weights builders.',
+    goodFor:
+      'AI engineers looking for immediately runnable models, datasets, benchmarks, and agent harnesses.',
+    biasWarning:
+      'Heavily favors runnable artifacts and demos; weak or blind on pure theory, proofs, negative results, and conceptual papers without weights.',
+  },
+  generalist_discussion: {
+    kind: 'generalist_discussion',
+    shortLabel: 'Generalist Discussion',
+    measures:
+      'Broad tech-community attention and comment volume (Hacker News, Lobsters, Reddit).',
+    goodFor:
+      'Industry debates, accessible lab announcements, and cross-disciplinary engineering discussions.',
+    biasWarning:
+      'Biased toward accessible narratives, controversy, and launches; weak on dense formal or specialized research.',
+  },
+  multi_source: {
+    kind: 'multi_source',
+    shortLabel: 'Corroborated',
+    measures:
+      'Independent appearance of the same paper or article across multiple distinct sources.',
+    goodFor: 'Confirming a story broke out of a single echo chamber.',
+    biasWarning:
+      'Correlates with publicity and cross-posting, not necessarily technical depth.',
+  },
+  unvetted_preprint: {
+    kind: 'unvetted_preprint',
+    shortLabel: 'Unvetted Preprint',
+    measures:
+      'Fresh ArXiv upload matched by title/topic with no peer-review acceptance, specialist endorsement, or community vetting yet.',
+    goodFor: 'Bleeding-edge tracking when you are willing to evaluate rigor yourself.',
+    biasWarning:
+      'Unreviewed — quality ranges from breakthrough preprints to incremental or flawed drafts.',
+  },
+}
+
+export interface RankingFeatureMeta {
+  label: string
+  measures: string
+  blindSpot: string
+}
+
+export const RANKING_FEATURE_META: Record<RankingFeatureKey, RankingFeatureMeta> =
+  {
+    crossEncoderProb: {
+      label: 'Cross-Encoder Precision',
+      measures:
+        'Deep query-document relevance match against your topic’s expanded focus facets.',
+      blindSpot:
+        'Measures topical match to your wording — not scientific rigor, novelty, or truth.',
+    },
+    semanticRelevance: {
+      label: 'Bi-Encoder Facet Match',
+      measures:
+        'Multi-facet embedding similarity (65% best focus facet + 35% parent topic).',
+      blindSpot:
+        'Captures semantic proximity, not whether the paper or article is actually worth reading.',
+    },
+    positiveTaste: {
+      label: 'Upvoted / Saved Taste',
+      measures: 'Similarity to stories you explicitly upvoted or bookmarked.',
+      blindSpot:
+        'Can narrow into a filter bubble if you only upvote one sub-style.',
+    },
+    negativeTaste: {
+      label: 'Downvoted Avoidance',
+      measures: 'Distance from stories you explicitly downvoted.',
+      blindSpot: 'Applies broadly to similar phrasing as well as substance.',
+    },
+    antiInterest: {
+      label: 'Anti-Interest Penalty',
+      measures: 'Similarity to your explicit anti-interests and muted phrases.',
+      blindSpot: 'Literal phrase mutes can occasionally catch meta-discussions.',
+    },
+    sourceTrust: {
+      label: 'Source Track Record',
+      measures:
+        'Your historical upvote/save ratio on this source plus pinned status.',
+      blindSpot:
+        'Established sources start with an advantage over newly discovered ones.',
+    },
+    freshness: {
+      label: 'Intent-Aware Freshness',
+      measures:
+        'Recency decay tuned by intent (~42d half-life / 270d window for research; ~2.8d / 60d for news & engineering).',
+      blindSpot:
+        'Measures timeliness, never quality — newer does not mean better.',
+    },
+    corroborationHeat: {
+      label: 'Lens-Weighted Signals',
+      measures:
+        'Relevance-gated composite of Peer Review, Specialist Endorsement, Engineer Adoption (HF/GitHub), and Generalist Discussion (HN), weighted by each topic’s Reader Lens.',
+      blindSpot:
+        'Every external metric reflects its community’s bias — inspect per-card badges and pick the right Reader Lens per topic.',
+    },
+  }
+
+export interface ReaderLensMeta {
+  id: ReaderLens
+  label: string
+  summary: string
+  prioritizes: string
+  discounts: string
+}
+
+export const READER_LENS_META: Record<ReaderLens, ReaderLensMeta> = {
+  auto: {
+    id: 'auto',
+    label: 'Auto',
+    summary:
+      'Automatically chooses Researcher lens for research/theory topics and AI Engineer lens for engineering/systems topics.',
+    prioritizes: 'Matches the topic’s detected intent.',
+    discounts: 'Avoids applying engineer adoption metrics blindly to research topics.',
+  },
+  researcher: {
+    id: 'researcher',
+    label: 'Researcher',
+    summary:
+      'Optimized for scientific depth, peer-reviewed rigor, and conceptual clarity.',
+    prioritizes:
+      'Peer-reviewed venues (ICLR/NeurIPS/ICML/COLT/JMLR via OpenReview & ArXiv comments), specialist forums (Alignment Forum/LessWrong karma), and lab research blogs.',
+    discounts:
+      'Hugging Face upvotes & GitHub stars (shown as badges, heavily discounted because they favor runnable artifacts over theory) and generalist hype.',
+  },
+  engineer: {
+    id: 'engineer',
+    label: 'AI Engineer',
+    summary:
+      'Optimized for adoptable models, benchmarks, harnesses, systems engineering, and practitioner discussion.',
+    prioritizes:
+      'Hugging Face upvotes, GitHub stars, runnable code/weights, and high-signal HN/Lobsters engineering discussions.',
+    discounts:
+      'Slow conference review cycles when practical open-weights releases move faster.',
+  },
+  balanced: {
+    id: 'balanced',
+    label: 'Balanced',
+    summary:
+      'Blends peer-reviewed scholarship, specialist writing, practitioner traction, and broad discussion evenly.',
+    prioritizes: 'Cross-cutting work validated by both researchers and builders.',
+    discounts: 'Single-signal spikes without topical facet relevance.',
+  },
+}
+
+export interface LensSignalWeights {
+  peerReview: number
+  specialistEndorsement: number
+  practitionerAdoption: number
+  generalistDiscussion: number
+}
+
+export const LENS_SIGNAL_WEIGHTS: Record<
+  ResolvedReaderLens,
+  LensSignalWeights
+> = {
+  researcher: {
+    peerReview: 1.0,
+    specialistEndorsement: 0.95,
+    generalistDiscussion: 0.4,
+    practitionerAdoption: 0.15,
+  },
+  engineer: {
+    peerReview: 0.45,
+    specialistEndorsement: 0.55,
+    generalistDiscussion: 0.85,
+    practitionerAdoption: 1.0,
+  },
+  balanced: {
+    peerReview: 0.75,
+    specialistEndorsement: 0.75,
+    generalistDiscussion: 0.7,
+    practitionerAdoption: 0.65,
+  },
+}

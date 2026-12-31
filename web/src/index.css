@@ -2001,4 +2001,69 @@ a:hover {
   box-shadow: 0 0 0 1.5px var(--signal-danger);
 }
 
+/* Transparent Signal Provenance Pills */
+.signal-badge-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.signal-pill {
+  display: inline-flex;
+  align-items: center;
+  font-size: 0.72rem;
+  font-weight: 600;
+  line-height: 1.25;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--ink-secondary);
+  cursor: help;
+}
+
+.signal-pill--peer_review {
+  color: var(--signal-positive);
+  background: var(--signal-positive-soft);
+  border-color: color-mix(in srgb, var(--signal-positive) 35%, transparent);
+}
+
+.signal-pill--specialist_endorsement {
+  color: var(--accent-primary);
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent-primary) 30%, transparent);
+}
+
+.signal-pill--practitioner_adoption {
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.3);
+}
+
+[data-theme='dark'] .signal-pill--practitioner_adoption {
+  color: #fbbf24;
+  background: rgba(251, 191, 36, 0.12);
+  border-color: rgba(251, 191, 36, 0.28);
+}
+
+.signal-pill--unvetted_preprint {
+  color: var(--ink-muted);
+  background: transparent;
+  border-style: dashed;
+}
+
+.lens-select-inline {
+  padding: 4px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--ink-primary);
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+
 

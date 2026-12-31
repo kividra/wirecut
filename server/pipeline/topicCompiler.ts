@@ -1,4 +1,8 @@
-import type { ConnectorType, Topic } from '../../shared/types.ts'
+import type {
+  ConnectorType,
+  ResolvedReaderLens,
+  Topic,
+} from '../../shared/types.ts'
 
 export type TopicDomainContext =
   | 'ai_ml'
@@ -35,6 +39,8 @@ export interface CompiledTopicIntent {
   topicId: string
   domain: TopicDomainContext
   intent: TopicIntent
+  /** Resolved reader lens governing which external metrics are prioritized vs discounted */
+  effectiveLens: ResolvedReaderLens
   /** True when the user supplied specific sub-topics / focus keywords beyond the broad domain title */
   hasNarrowFocus: boolean
   /** ArXiv categories matching this topic's domain (when research-oriented) */
@@ -43,7 +49,7 @@ export interface CompiledTopicIntent {
   facets: CompiledFacet[]
   /** Expanded topic text for bi-encoder embeddings (acronyms expanded in domain context) */
   expandedTopicText: string
-  /** Targeted retrieval sources synthesized directly from the user's interest facets */
+  /** Targeted retrieval sources synthesized directly from the user's interest facets & reader lens */
   synthesizedSources: CompiledSourceSpec[]
 }
 
@@ -449,18 +455,57 @@ function buildHnFacetQuery(
   return domainAnchor ? `search:${primary} ${domainAnchor}` : `search:${primary}`
 }
 
+function buildOpenReviewFacetQuery(facet: CompiledFacet): string {
+  const queries: string[] = []
+  const seen = new Set<string>()
+  const add = (term: string) => {
+    const clean = term.replace(/["()|]/g, ' ').replace(/\s+/g, ' ').trim()
+    if (!clean) return
+    const key = clean.toLowerCase()
+    if (seen.has(key)) return
+    seen.add(key)
+    queries.push(clean)
+  }
+
+  add(facet.canonical)
+  for (const t of facet.expandedTerms) {
+    if (queries.length >= 2) break
+    if (t.toLowerCase() === 'generalization language models') continue
+    add(t)
+  }
+  return queries.length > 0 ? `openreview:${queries.join('||')}` : ''
+}
+
+export function resolveEffectiveLens(
+  topic: Pick<Topic, 'lens'>,
+  intent: TopicIntent
+): ResolvedReaderLens {
+  if (
+    topic.lens === 'researcher' ||
+    topic.lens === 'engineer' ||
+    topic.lens === 'balanced'
+  ) {
+    return topic.lens
+  }
+  if (intent === 'research') return 'researcher'
+  if (intent === 'engineering') return 'engineer'
+  return 'balanced'
+}
+
 /**
  * Compiles a plain-English Topic into a structured Interest Specification:
- * - Classifies domain context & intent (research vs engineering vs analysis)
+ * - Classifies domain context, intent, and resolved Reader Lens (Researcher vs AI Engineer vs Balanced)
  * - Extracts distinct focus facets from description/keywords with domain-contextual acronym expansion
- * - Synthesizes quality-gated retrieval sources (peer-vetted Hugging Face Papers Search for AI/ML,
- *   title-scoped ArXiv for other sciences, and high-signal HN paper discussions) so the candidate pool
- *   contains genuinely high-impact, worth-reading work rather than raw unvetted firehose noise.
+ * - Synthesizes lens-appropriate retrieval sources:
+ *   - Researcher lens: OpenReview peer-reviewed papers + title-scoped venue-parsed ArXiv + HN research discussions
+ *     (HF Papers kept as optional trial clearly labeled as Engineer Adoption, not dominating the feed)
+ *   - AI Engineer lens: Hugging Face Papers Search + HF Daily Papers + HN discussions
  */
 export function compileTopicIntent(topic: Topic): CompiledTopicIntent {
   const combined = `${topic.name} ${topic.description} ${topic.keywords.join(' ')}`
   const domain = detectDomain(combined)
   const intent = detectIntent(topic.name, combined)
+  const effectiveLens = resolveEffectiveLens(topic, intent)
   const arxivCategories = selectArxivCategories(domain, combined)
 
   const rawFacets = extractRawFocusFacets(topic)
@@ -489,9 +534,54 @@ export function compileTopicIntent(topic: Topic): CompiledTopicIntent {
 
   const synthesizedSources: CompiledSourceSpec[] = []
 
-  if (intent === 'research') {
+  if (intent === 'research' || effectiveLens === 'researcher') {
     if (domain === 'ai_ml') {
-      // 1. Peer-vetted Hugging Face Papers Search per focus facet (upvotes + GitHub stars + top labs)
+      if (effectiveLens === 'researcher' || effectiveLens === 'balanced') {
+        // 1. OpenReview peer-reviewed & conference-submitted papers per focus facet (ICLR/NeurIPS/ICML/TMLR)
+        for (const facet of facets.slice(0, 3)) {
+          const orQuery = buildOpenReviewFacetQuery(facet)
+          if (!orQuery) continue
+          const label =
+            facet.raw.toLowerCase() !== facet.canonical.toLowerCase()
+              ? `${facet.raw} (${facet.canonical})`
+              : facet.canonical
+          synthesizedSources.push({
+            connectorType: 'arxiv',
+            name: `OpenReview: ${label}`,
+            urlOrQuery: orQuery,
+            siteUrl: `https://openreview.net/search?term=${encodeURIComponent(
+              facet.canonical
+            )}`,
+            status: 'active',
+            trustScore: 0.8,
+            discoveryReason: `Peer-reviewed OpenReview conference search for "${facet.canonical}"`,
+          })
+        }
+
+        // 2. Title-scoped ArXiv with <arxiv:comment> venue extraction (prioritizes NeurIPS/ICLR/ICML/COLT accepted papers)
+        for (const facet of facets.slice(0, 3)) {
+          const arxivQuery = buildArxivFacetQuery(facet, arxivCategories)
+          if (!arxivQuery) continue
+          const label =
+            facet.raw.toLowerCase() !== facet.canonical.toLowerCase()
+              ? `${facet.raw} (${facet.canonical})`
+              : facet.canonical
+          synthesizedSources.push({
+            connectorType: 'arxiv',
+            name: `ArXiv Venues: ${label}`,
+            urlOrQuery: `arxiv-vetted:${arxivQuery}`,
+            siteUrl: `https://arxiv.org/search/?query=${encodeURIComponent(
+              facet.canonical
+            )}&searchtype=title`,
+            status: 'active',
+            trustScore: 0.74,
+            discoveryReason: `Title-scoped ArXiv search prioritizing peer-reviewed venue acceptances for "${facet.canonical}"`,
+          })
+        }
+      }
+
+      // 3. Hugging Face Papers Search: primary active source for Engineer lens;
+      //    secondary trial source for Researcher lens (transparently tagged as Engineer Adoption)
       for (const facet of facets.slice(0, 3)) {
         const hfQuery = buildHfPaperFacetQuery(facet)
         if (!hfQuery) continue
@@ -506,24 +596,29 @@ export function compileTopicIntent(topic: Topic): CompiledTopicIntent {
           siteUrl: `https://huggingface.co/papers?q=${encodeURIComponent(
             facet.canonical
           )}`,
-          status: 'active',
-          trustScore: 0.78,
-          discoveryReason: `Peer-vetted Hugging Face paper search for "${facet.canonical}"`,
+          status: effectiveLens === 'researcher' ? 'trial' : 'active',
+          trustScore: effectiveLens === 'researcher' ? 0.58 : 0.78,
+          discoveryReason:
+            effectiveLens === 'researcher'
+              ? `Hugging Face practitioner-voted papers for "${facet.canonical}" (engineer adoption signal; discounted under Researcher lens)`
+              : `Hugging Face practitioner-voted papers for "${facet.canonical}"`,
         })
       }
 
-      // 2. Curated Hugging Face Daily Papers (quality-filtered >=8 upvotes or top lab traction)
-      synthesizedSources.push({
-        connectorType: 'arxiv',
-        name: 'Hugging Face Daily Papers',
-        urlOrQuery: 'hf:daily',
-        siteUrl: 'https://huggingface.co/papers',
-        status: 'active',
-        trustScore: 0.74,
-        discoveryReason: `Curated high-traction daily AI/ML papers for ${topic.name}`,
-      })
+      // 4. Hugging Face Daily Papers (active for Engineer/Balanced, trial for Researcher)
+      if (effectiveLens !== 'researcher') {
+        synthesizedSources.push({
+          connectorType: 'arxiv',
+          name: 'Hugging Face Daily Papers',
+          urlOrQuery: 'hf:daily',
+          siteUrl: 'https://huggingface.co/papers',
+          status: 'active',
+          trustScore: 0.74,
+          discoveryReason: `Curated high-traction daily AI/ML papers for ${topic.name}`,
+        })
+      }
     } else if (facets.length > 0) {
-      // Non-AI research domains: title-scoped ArXiv API queries (avoids abstract noise)
+      // Non-AI research domains: title-scoped ArXiv API queries with venue-comment extraction
       for (const facet of facets.slice(0, 3)) {
         const arxivQuery = buildArxivFacetQuery(facet, arxivCategories)
         if (!arxivQuery) continue
@@ -533,14 +628,14 @@ export function compileTopicIntent(topic: Topic): CompiledTopicIntent {
             : facet.canonical
         synthesizedSources.push({
           connectorType: 'arxiv',
-          name: `ArXiv: ${label}`,
-          urlOrQuery: arxivQuery,
+          name: `ArXiv Venues: ${label}`,
+          urlOrQuery: `arxiv-vetted:${arxivQuery}`,
           siteUrl: `https://arxiv.org/search/?query=${encodeURIComponent(
             facet.canonical
           )}&searchtype=title`,
           status: 'active',
-          trustScore: 0.72,
-          discoveryReason: `Title-scoped ArXiv paper stream for "${facet.canonical}"`,
+          trustScore: 0.74,
+          discoveryReason: `Title-scoped ArXiv stream prioritizing venue-accepted papers for "${facet.canonical}"`,
         })
       }
     } else if (arxivCategories.length > 0) {
@@ -555,7 +650,7 @@ export function compileTopicIntent(topic: Topic): CompiledTopicIntent {
       })
     }
 
-    // 3. High-signal HN Research Discussions per focus facet (exact title, >=25 pts, 180d, no tabloid noise)
+    // 5. High-signal HN Research Discussions per focus facet (exact title, >=25 pts, 180d, no tabloid noise)
     for (const facet of facets.slice(0, 2)) {
       const hnQuery = buildHnResearchFacetQuery(facet)
       if (!hnQuery) continue
@@ -569,8 +664,8 @@ export function compileTopicIntent(topic: Topic): CompiledTopicIntent {
         urlOrQuery: hnQuery,
         siteUrl: `https://hn.algolia.com/?q=${encodeURIComponent(facet.canonical)}`,
         status: 'active',
-        trustScore: 0.72,
-        discoveryReason: `High-signal HN paper & research discussions (>=25 pts) for "${facet.canonical}"`,
+        trustScore: 0.68,
+        discoveryReason: `High-signal HN research discussions (>=25 pts) for "${facet.canonical}"`,
       })
     }
   } else if (facets.length > 0) {
@@ -594,6 +689,7 @@ export function compileTopicIntent(topic: Topic): CompiledTopicIntent {
     topicId: topic.id,
     domain,
     intent,
+    effectiveLens,
     hasNarrowFocus,
     arxivCategories,
     facets,

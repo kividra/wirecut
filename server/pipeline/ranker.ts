@@ -26,6 +26,11 @@ import {
   zNormalize,
 } from './learner.ts'
 import {
+  computeLensWeightedSignal,
+  extractClusterSignals,
+  type RawItemSignalRow,
+} from './signals.ts'
+import {
   buildMultiInterestTasteProfile,
   scoreMaxCentroidAffinity,
   type TasteFeedbackSample,
@@ -620,6 +625,35 @@ export async function recomputeAllClusterScores(
 
   const drafts: ClusterSignalDraft[] = []
 
+  const itemSignalRows = appDb.db
+    .prepare(
+      `SELECT
+         i.cluster_id,
+         s.connector_type,
+         s.name AS source_name,
+         i.score_points,
+         i.comment_count,
+         i.raw_meta_json
+       FROM items i
+       JOIN sources s ON s.id = i.source_id
+       WHERE s.status != 'muted'`
+    )
+    .all() as Array<Record<string, unknown>>
+
+  const signalRowsByCluster = new Map<string, RawItemSignalRow[]>()
+  for (const ir of itemSignalRows) {
+    const cid = String(ir.cluster_id)
+    const list = signalRowsByCluster.get(cid) ?? []
+    list.push({
+      connectorType: String(ir.connector_type),
+      sourceName: String(ir.source_name),
+      scorePoints: Number(ir.score_points ?? 0),
+      commentCount: Number(ir.comment_count ?? 0),
+      rawMetaJson: ir.raw_meta_json ? String(ir.raw_meta_json) : null,
+    })
+    signalRowsByCluster.set(cid, list)
+  }
+
   for (const r of rows) {
     const id = String(r.id)
     const title = String(r.representative_title)
@@ -716,41 +750,27 @@ export async function recomputeAllClusterScores(
       Number.isNaN(publishedMs) ? 24 : (nowMs - publishedMs) / 3600000
     )
     const ageDays = ageHours / 24
+    const bestCompiled = bestTopic ? compiledTopics.get(bestTopic.id) : undefined
+    const activeLens = bestCompiled?.effectiveLens ?? 'balanced'
     const isResearchTopic = Boolean(
-      bestTopic && compiledTopics.get(bestTopic.id)?.intent === 'research'
+      bestCompiled &&
+        (bestCompiled.intent === 'research' || activeLens === 'researcher')
     )
     // Intent-aware freshness decay:
-    // - Research topics: ~42-day half-life (270d horizon) so landmark vetted papers beat 1-hour-old slop
+    // - Research topics: ~42-day half-life (270d horizon) so peer-reviewed papers beat 1-hour-old drafts
     // - News/Engineering topics: ~2.8-day half-life (60d horizon)
     const rawFreshness = isResearchTopic
       ? Math.exp(-ageDays / 60) - (ageDays > 180 ? (ageDays - 180) * 0.01 : 0)
       : Math.exp(-ageHours / 96) - (ageDays > 30 ? (ageDays - 30) * 0.05 : 0)
 
     const sourceCount = Number(r.source_count ?? 1)
-    const points = Number(r.discussion_points ?? 0)
-    const comments = Number(r.comment_count ?? 0)
-    const rawCorroborationHeat =
-      (sourceCount - 1) * 2.0 + Math.log1p(points + comments * 0.5) * 0.5
-
-    // Peer-quality discrimination:
-    // - Vetted papers (HF upvotes/stars/top-lab) and HN/community discussions have real points -> full heat ranking
-    // - Curated editorial RSS blogs (no upvote API) -> neutral heat (0)
-    // - Raw unvetted ArXiv preprints (0 points, 0 comments, 1 source) -> penalized (-0.75σ) vs vetted work
-    const connectorTypes = String(r.connector_types ?? '')
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean)
-    const isRssOnly =
-      connectorTypes.length > 0 && connectorTypes.every((c) => c === 'rss')
-    const isArxivOnly =
-      connectorTypes.length > 0 && connectorTypes.every((c) => c === 'arxiv')
-    const isUnvettedPreprint =
-      isArxivOnly && sourceCount === 1 && points === 0 && comments === 0
-    const hasCommunityHeat =
-      (!isRssOnly && !isUnvettedPreprint) ||
-      sourceCount > 1 ||
-      points > 0 ||
-      comments > 0
+    const extracted = extractClusterSignals(
+      signalRowsByCluster.get(id) ?? [],
+      sourceCount
+    )
+    const rawCorroborationHeat = computeLensWeightedSignal(extracted, activeLens)
+    const isUnvettedPreprint = extracted.isUnvettedPreprint
+    const hasCommunityHeat = extracted.hasExternalSignal
 
     drafts.push({
       id,

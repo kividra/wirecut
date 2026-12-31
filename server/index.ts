@@ -351,6 +351,7 @@ export function createServerApp(
             description: z.string(),
             keywords: z.array(z.string()).optional(),
             weight: z.number().optional(),
+            lens: z.enum(['auto', 'researcher', 'engineer', 'balanced']).optional(),
             enabled: z.boolean().optional(),
           })
         )
@@ -513,6 +514,7 @@ export function createServerApp(
       keywords: z.array(z.string()).optional(),
       weight: z.number().min(0.2).max(3).optional(),
       color: z.string().regex(/^#[0-9a-fA-F]{6}$/).nullable().optional(),
+      lens: z.enum(['auto', 'researcher', 'engineer', 'balanced']).optional(),
       enabled: z.boolean().optional(),
     })
     const body = schema.parse(await c.req.json())

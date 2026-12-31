@@ -106,6 +106,23 @@ export const StoryCard = memo(function StoryCard({
 
       {displaySnippet && <p className="story-snippet">{displaySnippet}</p>}
 
+      {cluster.signalBadges && cluster.signalBadges.length > 0 && (
+        <div
+          className="signal-badge-row"
+          onClick={(e) => e.stopPropagation()}
+        >
+          {cluster.signalBadges.map((badge, idx) => (
+            <span
+              key={`${badge.kind}-${idx}`}
+              className={`signal-pill signal-pill--${badge.kind}`}
+              title={`${badge.label} — Measures: ${badge.meaning} Watch out: ${badge.biasWarning}`}
+            >
+              {badge.label}
+            </span>
+          ))}
+        </div>
+      )}
+
       <div className="story-action-bar" onClick={(e) => e.stopPropagation()}>
         <div className="story-action-group">
           <button
@@ -130,9 +147,6 @@ export const StoryCard = memo(function StoryCard({
             }
           >
             <ThumbsUp size={15} strokeWidth={1.75} />
-            {cluster.discussionPoints > 0 && (
-              <span>{cluster.discussionPoints}</span>
-            )}
           </button>
 
           <button

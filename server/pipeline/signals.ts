@@ -1,0 +1,323 @@
+import {
+  LENS_SIGNAL_WEIGHTS,
+  SIGNAL_DEFINITIONS,
+} from '../../shared/metrics.ts'
+import type {
+  ConnectorType,
+  ResolvedReaderLens,
+  SignalBadge,
+} from '../../shared/types.ts'
+import type { PeerReviewTier } from '../connectors/community.ts'
+
+export interface RawItemSignalRow {
+  connectorType: ConnectorType | string
+  sourceName: string
+  scorePoints: number
+  commentCount: number
+  rawMetaJson: string | null
+}
+
+export interface ExtractedClusterSignals {
+  peerReviewTier: PeerReviewTier | null
+  peerReviewVenue: string | null
+  peerReviewScore: number
+  forumName: string | null
+  forumKarma: number
+  editorialSource: string | null
+  specialistScore: number
+  hfUpvotes: number
+  githubStars: number
+  orgName: string | null
+  practitionerScore: number
+  hnPoints: number
+  hnComments: number
+  generalistScore: number
+  multiSourceBonus: number
+  isUnvettedPreprint: boolean
+  hasExternalSignal: boolean
+}
+
+const PEER_TIER_RANK: Record<PeerReviewTier, number> = {
+  under_review: 1,
+  accepted: 2,
+  spotlight: 3,
+  oral: 4,
+}
+
+const PEER_TIER_SCORE: Record<PeerReviewTier, number> = {
+  under_review: 1.15,
+  accepted: 2.35,
+  spotlight: 2.95,
+  oral: 3.6,
+}
+
+function formatCompactCount(n: number): string {
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`
+  return String(Math.round(n))
+}
+
+/**
+ * Extracts distinct, non-conflated signal dimensions from all items belonging to a cluster.
+ * Keeps Peer Review, Specialist Endorsement, Practitioner Adoption (HF/GitHub), and
+ * Generalist Discussion (HN/Lobsters/Reddit) strictly separate.
+ */
+export function extractClusterSignals(
+  items: RawItemSignalRow[],
+  sourceCount: number
+): ExtractedClusterSignals {
+  let peerReviewTier: PeerReviewTier | null = null
+  let peerReviewVenue: string | null = null
+  let forumName: string | null = null
+  let forumKarma = 0
+  let editorialSource: string | null = null
+  let hfUpvotes = 0
+  let githubStars = 0
+  let orgName: string | null = null
+  let hnPoints = 0
+  let hnComments = 0
+  let hasExplicitUnvettedPreprint = false
+  let hasAnyNonArxiv = false
+
+  for (const row of items) {
+    let meta: Record<string, unknown> = {}
+    if (row.rawMetaJson) {
+      try {
+        const parsed = JSON.parse(row.rawMetaJson)
+        if (parsed && typeof parsed === 'object') {
+          meta = parsed as Record<string, unknown>
+        }
+      } catch {
+        // ignore malformed metadata
+      }
+    }
+
+    const kind = typeof meta.signalKind === 'string' ? meta.signalKind : ''
+    const cType = String(row.connectorType ?? '')
+    if (cType !== 'arxiv') hasAnyNonArxiv = true
+
+    if (kind === 'peer_review' || typeof meta.peerReviewTier === 'string') {
+      const tier = meta.peerReviewTier as PeerReviewTier
+      const venue = typeof meta.venue === 'string' ? meta.venue : null
+      if (
+        tier &&
+        PEER_TIER_RANK[tier] &&
+        (!peerReviewTier || PEER_TIER_RANK[tier] > PEER_TIER_RANK[peerReviewTier])
+      ) {
+        peerReviewTier = tier
+        peerReviewVenue = venue
+      }
+    }
+
+    if (kind === 'specialist_endorsement') {
+      const karma = Number(meta.forumKarma ?? 0)
+      if (karma > forumKarma) {
+        forumKarma = karma
+        forumName =
+          typeof meta.forumName === 'string' ? meta.forumName : row.sourceName
+      }
+      if (typeof meta.editorialSource === 'string' && !editorialSource) {
+        editorialSource = meta.editorialSource
+      }
+    }
+
+    if (
+      kind === 'practitioner_adoption' ||
+      typeof meta.hfUpvotes === 'number' ||
+      typeof meta.githubStars === 'number'
+    ) {
+      hfUpvotes = Math.max(hfUpvotes, Number(meta.hfUpvotes ?? 0))
+      githubStars = Math.max(githubStars, Number(meta.githubStars ?? 0))
+      if (typeof meta.orgName === 'string' && meta.orgName && !orgName) {
+        orgName = meta.orgName
+      }
+    }
+
+    if (cType === 'github' && row.scorePoints > 0) {
+      // GitHub repo discovery items represent practitioner tool adoption
+      githubStars = Math.max(githubStars, Math.round(row.scorePoints * 5))
+    }
+
+    if (
+      kind === 'generalist_discussion' ||
+      cType === 'hackernews' ||
+      cType === 'lobsters' ||
+      cType === 'reddit'
+    ) {
+      hnPoints = Math.max(
+        hnPoints,
+        Number(meta.hnPoints ?? row.scorePoints ?? 0)
+      )
+      hnComments = Math.max(
+        hnComments,
+        Number(meta.hnComments ?? row.commentCount ?? 0)
+      )
+    }
+
+    if (kind === 'unvetted_preprint') {
+      hasExplicitUnvettedPreprint = true
+    }
+  }
+
+  const peerReviewScore = peerReviewTier ? PEER_TIER_SCORE[peerReviewTier] : 0
+  const specialistScore =
+    forumKarma > 0
+      ? Math.log1p(forumKarma) * 0.65
+      : editorialSource
+      ? 1.55
+      : 0
+  const practitionerScore =
+    hfUpvotes > 0 || githubStars > 0
+      ? Math.log1p(hfUpvotes) * 0.55 + Math.log1p(githubStars) * 0.25
+      : 0
+  const generalistScore =
+    hnPoints > 0 || hnComments > 0
+      ? Math.log1p(hnPoints + hnComments * 0.5) * 0.45
+      : 0
+  const multiSourceBonus = Math.max(0, sourceCount - 1) * 1.1
+
+  const hasExternalSignal =
+    peerReviewScore > 0 ||
+    specialistScore > 0 ||
+    practitionerScore > 0 ||
+    generalistScore > 0 ||
+    sourceCount > 1
+
+  const isUnvettedPreprint =
+    !hasExternalSignal &&
+    (hasExplicitUnvettedPreprint || (!hasAnyNonArxiv && items.length > 0))
+
+  return {
+    peerReviewTier,
+    peerReviewVenue,
+    peerReviewScore,
+    forumName,
+    forumKarma,
+    editorialSource,
+    specialistScore,
+    hfUpvotes,
+    githubStars,
+    orgName,
+    practitionerScore,
+    hnPoints,
+    hnComments,
+    generalistScore,
+    multiSourceBonus,
+    isUnvettedPreprint,
+    hasExternalSignal,
+  }
+}
+
+/**
+ * Combines distinct signal dimensions strictly according to the topic's active Reader Lens:
+ * - Researcher lens prioritizes Peer Review + Specialist Endorsement and discounts HF upvotes/GitHub stars.
+ * - AI Engineer lens prioritizes HF upvotes + GitHub stars + HN engineering discussion.
+ */
+export function computeLensWeightedSignal(
+  signals: ExtractedClusterSignals,
+  lens: ResolvedReaderLens
+): number {
+  const w = LENS_SIGNAL_WEIGHTS[lens]
+  return (
+    signals.peerReviewScore * w.peerReview +
+    signals.specialistScore * w.specialistEndorsement +
+    signals.practitionerScore * w.practitionerAdoption +
+    signals.generalistScore * w.generalistDiscussion +
+    signals.multiSourceBonus
+  )
+}
+
+/**
+ * Builds self-explaining provenance badges for the UI so users always see
+ * WHICH metric fired, WHAT it measures, and WHAT its selection bias is.
+ */
+export function buildClusterSignalBadges(
+  signals: ExtractedClusterSignals,
+  sourceCount: number
+): SignalBadge[] {
+  const badges: SignalBadge[] = []
+
+  if (signals.peerReviewVenue && signals.peerReviewTier) {
+    const def = SIGNAL_DEFINITIONS.peer_review
+    badges.push({
+      kind: 'peer_review',
+      label: signals.peerReviewVenue,
+      meaning: def.measures,
+      biasWarning: def.biasWarning,
+    })
+  }
+
+  if (signals.forumKarma > 0 && signals.forumName) {
+    const def = SIGNAL_DEFINITIONS.specialist_endorsement
+    const shortForum =
+      signals.forumName === 'Alignment Forum'
+        ? 'AF'
+        : signals.forumName === 'LessWrong'
+        ? 'LW'
+        : signals.forumName
+    badges.push({
+      kind: 'specialist_endorsement',
+      label: `${shortForum} Karma ${signals.forumKarma}`,
+      meaning: def.measures,
+      biasWarning: def.biasWarning,
+    })
+  } else if (signals.editorialSource) {
+    const def = SIGNAL_DEFINITIONS.specialist_endorsement
+    const shortBlog = signals.editorialSource.split('(')[0].trim()
+    badges.push({
+      kind: 'specialist_endorsement',
+      label: `Curated · ${shortBlog}`,
+      meaning: def.measures,
+      biasWarning: def.biasWarning,
+    })
+  }
+
+  if (signals.hfUpvotes > 0 || signals.githubStars >= 10) {
+    const def = SIGNAL_DEFINITIONS.practitioner_adoption
+    const parts: string[] = []
+    if (signals.hfUpvotes > 0) parts.push(`HF ${signals.hfUpvotes}↑`)
+    if (signals.githubStars >= 10) {
+      parts.push(`${formatCompactCount(signals.githubStars)}★`)
+    }
+    if (signals.orgName) {
+      parts.unshift(signals.orgName)
+    }
+    badges.push({
+      kind: 'practitioner_adoption',
+      label: parts.join(' · '),
+      meaning: def.measures,
+      biasWarning: def.biasWarning,
+    })
+  }
+
+  if (signals.hnPoints > 0) {
+    const def = SIGNAL_DEFINITIONS.generalist_discussion
+    badges.push({
+      kind: 'generalist_discussion',
+      label: `HN ${signals.hnPoints} pts`,
+      meaning: def.measures,
+      biasWarning: def.biasWarning,
+    })
+  }
+
+  if (sourceCount > 1) {
+    const def = SIGNAL_DEFINITIONS.multi_source
+    badges.push({
+      kind: 'multi_source',
+      label: `${sourceCount} sources`,
+      meaning: def.measures,
+      biasWarning: def.biasWarning,
+    })
+  }
+
+  if (signals.isUnvettedPreprint) {
+    const def = SIGNAL_DEFINITIONS.unvetted_preprint
+    badges.push({
+      kind: 'unvetted_preprint',
+      label: 'Unvetted preprint',
+      meaning: def.measures,
+      biasWarning: def.biasWarning,
+    })
+  }
+
+  return badges
+}

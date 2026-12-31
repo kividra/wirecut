@@ -229,9 +229,121 @@ export function parseFeedPayload(
 const MAX_RSS_RECENT_MS = 60 * 24 * 3600 * 1000
 const MAX_RSS_FALLBACK_MS = 270 * 24 * 3600 * 1000
 
+const CURATED_RESEARCH_RSS_HOSTS = new Set([
+  'bair.berkeley.edu',
+  'deepmind.google',
+  'lilianweng.github.io',
+  'interconnects.ai',
+  'www.interconnects.ai',
+  'magazine.sebastianraschka.com',
+  'importai.substack.com',
+  'thegradient.pub',
+  'anthropic.com',
+  'www.anthropic.com',
+  'transformer-circuits.pub',
+  'distill.pub',
+])
+
+async function fetchForumGraphqlPosts(
+  host: 'www.alignmentforum.org' | 'www.lesswrong.com',
+  forumName: string
+): Promise<RawFetchedItem[] | null> {
+  try {
+    const afterDate = new Date(Date.now() - 180 * 24 * 3600 * 1000)
+      .toISOString()
+      .slice(0, 10)
+    const res = await fetch(`https://${host}/graphql`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': 'Wirecut/1.0 (+https://github.com/kividra/wirecut)',
+      },
+      body: JSON.stringify({
+        query: `{ posts(input: { terms: { view: "top", after: "${afterDate}", limit: 20 } }) { results { _id title pageUrl baseScore commentCount postedAt user { displayName } contents { plaintextDescription } } } }`,
+      }),
+      signal: AbortSignal.timeout(9000),
+    })
+    if (!res.ok) return null
+    const payload = (await res.json()) as {
+      data?: {
+        posts?: {
+          results?: Array<{
+            _id?: string
+            title?: string
+            pageUrl?: string
+            baseScore?: number
+            commentCount?: number
+            postedAt?: string
+            user?: { displayName?: string }
+            contents?: { plaintextDescription?: string }
+          }>
+        }
+      }
+    }
+    const posts = payload.data?.posts?.results ?? []
+    if (posts.length === 0) return null
+
+    const items: RawFetchedItem[] = []
+    for (const p of posts) {
+      const id = String(p._id ?? '').trim()
+      const title = stripHtmlToSnippet(p.title ?? '', 220)
+      const url = String(p.pageUrl ?? '').trim()
+      const karma = Number(p.baseScore ?? 0)
+      if (!id || !title || !url || karma < 25) continue
+
+      items.push({
+        externalId: `${forumName.toLowerCase().replace(/\s+/g, '-')}-${id}`,
+        url,
+        title,
+        author: p.user?.displayName ? String(p.user.displayName) : null,
+        snippet: stripHtmlToSnippet(p.contents?.plaintextDescription ?? '', 380),
+        publishedAt: safeIsoDate(p.postedAt),
+        commentsUrl: url,
+        scorePoints: karma,
+        commentCount: Number(p.commentCount ?? 0),
+        rawMeta: {
+          signalKind: 'specialist_endorsement',
+          forumName,
+          forumKarma: karma,
+        },
+      })
+    }
+    return items.length > 0 ? items : null
+  } catch {
+    return null
+  }
+}
+
 export async function fetchRssSource(
   source: Source
 ): Promise<FetchSourceResponse> {
+  // Alignment Forum & LessWrong: prefer GraphQL to retrieve genuine specialist karma (baseScore)
+  let sourceHost = ''
+  try {
+    sourceHost = new URL(source.urlOrQuery).hostname.toLowerCase()
+  } catch {
+    // ignore malformed URL
+  }
+  if (
+    sourceHost === 'www.alignmentforum.org' ||
+    sourceHost === 'alignmentforum.org'
+  ) {
+    const gqlItems = await fetchForumGraphqlPosts(
+      'www.alignmentforum.org',
+      'Alignment Forum'
+    )
+    if (gqlItems) return { items: gqlItems }
+  } else if (
+    sourceHost === 'www.lesswrong.com' ||
+    sourceHost === 'lesswrong.com'
+  ) {
+    const gqlItems = await fetchForumGraphqlPosts(
+      'www.lesswrong.com',
+      'LessWrong'
+    )
+    if (gqlItems) return { items: gqlItems }
+  }
+
   const res = await cleanHttpFetch(source.urlOrQuery, {
     etag: source.etag,
     lastModified: source.lastModified,
@@ -267,6 +379,17 @@ export async function fetchRssSource(
           new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime()
       )
       .slice(0, 4)
+  }
+
+  if (CURATED_RESEARCH_RSS_HOSTS.has(sourceHost)) {
+    filteredItems = filteredItems.map((it) => ({
+      ...it,
+      rawMeta: {
+        ...(it.rawMeta ?? {}),
+        signalKind: 'specialist_endorsement',
+        editorialSource: source.name,
+      },
+    }))
   }
 
   return {

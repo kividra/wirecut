@@ -9,6 +9,9 @@ import type {
   ConnectorType,
   EmbeddingConfig,
   FeedbackValue,
+  ReaderLens,
+  ResolvedReaderLens,
+  SignalBadge,
   Source,
   SourceStats,
   SourceStatus,
@@ -24,12 +27,17 @@ import {
   serializeVector,
 } from '../embeddings/provider.ts'
 import {
+  buildClusterSignalBadges,
+  extractClusterSignals,
+  type RawItemSignalRow,
+} from '../pipeline/signals.ts'
+import { compileTopicIntent } from '../pipeline/topicCompiler.ts'
+import {
   CLEAN_SOURCE_CATALOG,
   DEFAULT_ANTI_INTERESTS,
   DEFAULT_MUTED_TERMS,
   STARTER_TOPICS,
 } from './catalog.ts'
-import { compileTopicIntent } from '../pipeline/topicCompiler.ts'
 
 export class AppDatabase {
   public readonly db: DatabaseSync
@@ -231,6 +239,7 @@ export class AppDatabase {
     this.ensureColumn('profile', 'embedding_config_json', "TEXT NOT NULL DEFAULT '{}'")
     this.ensureColumn('topics', 'adaptive_threshold', 'REAL NOT NULL DEFAULT 0.34')
     this.ensureColumn('topics', 'color', 'TEXT')
+    this.ensureColumn('topics', 'lens', "TEXT NOT NULL DEFAULT 'auto'")
     this.ensureColumn('sources', 'discovery_reason', 'TEXT')
     this.ensureColumn('sources', 'staged', 'INTEGER NOT NULL DEFAULT 0')
     this.ensureColumn('clusters', 'semantic_score', 'REAL NOT NULL DEFAULT 0')
@@ -382,7 +391,9 @@ export class AppDatabase {
         const isLegacyUnvettedAiArxiv =
           compiled.domain === 'ai_ml' &&
           s.connector_type === 'arxiv' &&
-          !s.url_or_query.startsWith('hf:')
+          !s.url_or_query.startsWith('hf:') &&
+          !s.url_or_query.startsWith('openreview:') &&
+          !s.url_or_query.startsWith('arxiv-vetted:')
         const isLegacyLowSignalHn =
           compiled.domain === 'ai_ml' &&
           s.connector_type === 'hackernews' &&
@@ -490,6 +501,7 @@ export class AppDatabase {
             weight: starter.weight,
             adaptiveThreshold: 0.34,
             color: null,
+            lens: 'auto',
             enabled: true,
             createdAt: now,
           })
@@ -676,6 +688,15 @@ export class AppDatabase {
         }
 
         if (broadOverlap === 0 && facetOverlap === 0) continue
+
+        // Practitioner daily trending feed (HF Daily) is great for AI Engineer / Balanced
+        // lenses, but Researcher-lens topics prioritize peer-reviewed venues & specialist forums
+        if (
+          compiled.effectiveLens === 'researcher' &&
+          entry.urlOrQuery === 'hf:daily'
+        ) {
+          continue
+        }
 
         // Specificity guard: never drown narrow research topics in broad general-interest firehoses
         // unless the source explicitly matches one of the user's focus facets
@@ -1001,17 +1022,27 @@ export class AppDatabase {
       .prepare('SELECT * FROM topics ORDER BY weight DESC, created_at ASC')
       .all() as Record<string, unknown>[]
 
-    return rows.map((r) => ({
-      id: String(r.id),
-      name: String(r.name),
-      description: String(r.description),
-      keywords: JSON.parse(String(r.keywords_json ?? '[]')),
-      weight: Number(r.weight),
-      adaptiveThreshold: Number(r.adaptive_threshold ?? 0.34),
-      color: r.color ? String(r.color) : null,
-      enabled: Boolean(r.enabled),
-      createdAt: String(r.created_at),
-    }))
+    return rows.map((r) => {
+      const rawLens = String(r.lens ?? 'auto')
+      const lens: ReaderLens =
+        rawLens === 'researcher' ||
+        rawLens === 'engineer' ||
+        rawLens === 'balanced'
+          ? rawLens
+          : 'auto'
+      return {
+        id: String(r.id),
+        name: String(r.name),
+        description: String(r.description),
+        keywords: JSON.parse(String(r.keywords_json ?? '[]')),
+        weight: Number(r.weight),
+        adaptiveThreshold: Number(r.adaptive_threshold ?? 0.34),
+        color: r.color ? String(r.color) : null,
+        lens,
+        enabled: Boolean(r.enabled),
+        createdAt: String(r.created_at),
+      }
+    })
   }
 
   public upsertTopic(input: {
@@ -1021,6 +1052,7 @@ export class AppDatabase {
     keywords?: string[]
     weight?: number
     color?: string | null
+    lens?: ReaderLens
     enabled?: boolean
   }): Topic {
     const cleanName = input.name.trim()
@@ -1060,6 +1092,15 @@ export class AppDatabase {
         ? String(existing.color)
         : null
 
+    const rawPrevLens = String(existing?.lens ?? 'auto')
+    const prevLens: ReaderLens =
+      rawPrevLens === 'researcher' ||
+      rawPrevLens === 'engineer' ||
+      rawPrevLens === 'balanced'
+        ? rawPrevLens
+        : 'auto'
+    const nextLens: ReaderLens = input.lens ?? prevLens
+
     const nextEnabled = existing
       ? (input.enabled ?? Boolean(existing.enabled))
       : (input.enabled ?? true)
@@ -1068,7 +1109,7 @@ export class AppDatabase {
       this.db
         .prepare(
           `UPDATE topics SET
-            name = ?, description = ?, keywords_json = ?, weight = ?, color = ?, enabled = ?
+            name = ?, description = ?, keywords_json = ?, weight = ?, color = ?, lens = ?, enabled = ?
            WHERE id = ?`
         )
         .run(
@@ -1077,14 +1118,15 @@ export class AppDatabase {
           JSON.stringify(keywords),
           input.weight ?? Number(existing.weight),
           nextColor,
+          nextLens,
           nextEnabled ? 1 : 0,
           id
         )
     } else {
       this.db
         .prepare(
-          `INSERT INTO topics (id, name, description, keywords_json, weight, color, enabled, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO topics (id, name, description, keywords_json, weight, color, lens, enabled, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           id,
@@ -1093,6 +1135,7 @@ export class AppDatabase {
           JSON.stringify(keywords),
           input.weight ?? 1.0,
           nextColor,
+          nextLens,
           nextEnabled ? 1 : 0,
           new Date().toISOString()
         )
@@ -1207,6 +1250,7 @@ export class AppDatabase {
       description: string
       keywords?: string[]
       weight?: number
+      lens?: ReaderLens
       enabled?: boolean
     }>
   }): { topics: Topic[]; sources: Source[]; profile: UserProfile } {
@@ -1654,11 +1698,23 @@ export class AppDatabase {
     if (rows.length === 0) return []
 
     const clusterIds = rows.map((r) => String(r.id))
-    const badgesByCluster = this.loadClusterBadges(clusterIds)
+    const { sourcesByCluster, signalBadgesByCluster } =
+      this.loadClusterBadges(clusterIds)
+    const activeLensByTopicId = new Map<string, ResolvedReaderLens>()
+    for (const topic of this.listTopics()) {
+      activeLensByTopicId.set(topic.id, compileTopicIntent(topic).effectiveLens)
+    }
 
-    const mapped = rows.map((r) =>
-      this.mapClusterRow(r, badgesByCluster.get(String(r.id)) ?? [])
-    )
+    const mapped = rows.map((r) => {
+      const cid = String(r.id)
+      const topicId = r.primary_topic_id ? String(r.primary_topic_id) : null
+      return this.mapClusterRow(
+        r,
+        sourcesByCluster.get(cid) ?? [],
+        signalBadgesByCluster.get(cid) ?? [],
+        topicId ? activeLensByTopicId.get(topicId) : undefined
+      )
+    })
 
     if (opts.clusterIds) {
       const orderMap = new Map(opts.clusterIds.map((id, idx) => [id, idx]))
@@ -1679,13 +1735,31 @@ export class AppDatabase {
       .get(id) as Record<string, unknown> | undefined
 
     if (!row) return null
-    const badges = this.loadClusterBadges([id]).get(id) ?? []
-    return this.mapClusterRow(row, badges)
+    const { sourcesByCluster, signalBadgesByCluster } = this.loadClusterBadges([
+      id,
+    ])
+    const topicId = row.primary_topic_id ? String(row.primary_topic_id) : null
+    const topic = topicId
+      ? this.listTopics().find((t) => t.id === topicId)
+      : undefined
+    const activeLens = topic ? compileTopicIntent(topic).effectiveLens : undefined
+    return this.mapClusterRow(
+      row,
+      sourcesByCluster.get(id) ?? [],
+      signalBadgesByCluster.get(id) ?? [],
+      activeLens
+    )
   }
 
-  private loadClusterBadges(clusterIds: string[]): Map<string, ClusterSourceBadge[]> {
-    const map = new Map<string, ClusterSourceBadge[]>()
-    if (clusterIds.length === 0) return map
+  private loadClusterBadges(clusterIds: string[]): {
+    sourcesByCluster: Map<string, ClusterSourceBadge[]>
+    signalBadgesByCluster: Map<string, SignalBadge[]>
+  } {
+    const sourcesByCluster = new Map<string, ClusterSourceBadge[]>()
+    const signalBadgesByCluster = new Map<string, SignalBadge[]>()
+    if (clusterIds.length === 0) {
+      return { sourcesByCluster, signalBadgesByCluster }
+    }
 
     const placeholders = clusterIds.map(() => '?').join(', ')
     const rows = this.db
@@ -1698,6 +1772,7 @@ export class AppDatabase {
           i.comments_url,
           i.score_points,
           i.comment_count,
+          i.raw_meta_json,
           s.name AS source_name,
           s.connector_type,
           s.status AS source_status
@@ -1708,9 +1783,12 @@ export class AppDatabase {
       )
       .all(...clusterIds) as Record<string, unknown>[]
 
+    const signalRowsByCluster = new Map<string, RawItemSignalRow[]>()
+    const distinctSourcesByCluster = new Map<string, Set<string>>()
+
     for (const r of rows) {
       const cid = String(r.cluster_id)
-      const list = map.get(cid) ?? []
+      const list = sourcesByCluster.get(cid) ?? []
       list.push({
         itemId: String(r.item_id),
         sourceId: String(r.source_id),
@@ -1722,10 +1800,34 @@ export class AppDatabase {
         scorePoints: Number(r.score_points ?? 0),
         commentCount: Number(r.comment_count ?? 0),
       })
-      map.set(cid, list)
+      sourcesByCluster.set(cid, list)
+
+      const srcSet = distinctSourcesByCluster.get(cid) ?? new Set<string>()
+      srcSet.add(String(r.source_id))
+      distinctSourcesByCluster.set(cid, srcSet)
+
+      const sigList = signalRowsByCluster.get(cid) ?? []
+      sigList.push({
+        connectorType: String(r.connector_type),
+        sourceName: String(r.source_name),
+        scorePoints: Number(r.score_points ?? 0),
+        commentCount: Number(r.comment_count ?? 0),
+        rawMetaJson: r.raw_meta_json ? String(r.raw_meta_json) : null,
+      })
+      signalRowsByCluster.set(cid, sigList)
     }
 
-    return map
+    for (const cid of clusterIds) {
+      const sigRows = signalRowsByCluster.get(cid) ?? []
+      const distinctCount = distinctSourcesByCluster.get(cid)?.size ?? 1
+      const extracted = extractClusterSignals(sigRows, distinctCount)
+      signalBadgesByCluster.set(
+        cid,
+        buildClusterSignalBadges(extracted, distinctCount)
+      )
+    }
+
+    return { sourcesByCluster, signalBadgesByCluster }
   }
 
   public recordClusterInteraction(
@@ -2341,7 +2443,9 @@ export class AppDatabase {
 
   private mapClusterRow(
     r: Record<string, unknown>,
-    sources: ClusterSourceBadge[]
+    sources: ClusterSourceBadge[],
+    signalBadges: SignalBadge[] = [],
+    activeLens?: ResolvedReaderLens
   ): StoryCluster {
     return {
       id: String(r.id),
@@ -2369,6 +2473,8 @@ export class AppDatabase {
       savedAt: r.saved_at ? String(r.saved_at) : null,
       feedback: Number(r.feedback ?? 0) as FeedbackValue,
       sources,
+      signalBadges,
+      activeLens,
     }
   }
 }

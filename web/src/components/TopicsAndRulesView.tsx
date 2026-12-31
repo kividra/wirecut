@@ -1,10 +1,14 @@
 import { Check, Palette, Plus, ShieldAlert, Trash2 } from 'lucide-react'
 import { useState } from 'react'
-import type { Topic, UserProfile } from '@shared/types.ts'
+import { READER_LENS_META } from '@shared/metrics.ts'
+import type { ReaderLens, Topic, UserProfile } from '@shared/types.ts'
 import {
   CURATED_TOPIC_SWATCHES,
   getTopicHex,
 } from '../topicColors.ts'
+import { HelpTip } from './HelpTip.tsx'
+
+const LENS_OPTIONS: ReaderLens[] = ['auto', 'researcher', 'engineer', 'balanced']
 
 interface TopicsAndRulesViewProps {
   topics: Topic[]
@@ -15,6 +19,7 @@ interface TopicsAndRulesViewProps {
     description: string
     weight?: number
     color?: string | null
+    lens?: ReaderLens
     enabled?: boolean
   }) => Promise<void>
   onUpdateTopicColor: (id: string, color: string | null) => Promise<void>
@@ -98,6 +103,7 @@ export function TopicsAndRulesView({
   const [name, setName] = useState('')
   const [description, setDescription] = useState('')
   const [weight, setWeight] = useState(1.1)
+  const [newLens, setNewLens] = useState<ReaderLens>('auto')
   const [newColor, setNewColor] = useState(CURATED_TOPIC_SWATCHES[0].hex)
   const [savingTopic, setSavingTopic] = useState(false)
   const [editingColorTopicId, setEditingColorTopicId] = useState<string | null>(
@@ -122,11 +128,43 @@ export function TopicsAndRulesView({
         description: t.description,
         weight: t.weight,
         color: t.color,
+        lens: t.lens,
         enabled: !t.enabled,
       })
     } catch (err) {
       setErrorBanner(
         err instanceof Error ? err.message : 'Could not update topic'
+      )
+    } finally {
+      setBusyTopicIds((prev) => {
+        const next = { ...prev }
+        delete next[t.id]
+        return next
+      })
+    }
+  }
+
+  const handleChangeLens = async (t: Topic, nextLens: ReaderLens) => {
+    if (busyTopicIds[t.id] || t.lens === nextLens) return
+    setBusyTopicIds((prev) => ({ ...prev, [t.id]: true }))
+    setErrorBanner(null)
+    try {
+      await onSaveTopic({
+        id: t.id,
+        name: t.name,
+        description: t.description,
+        weight: t.weight,
+        color: t.color,
+        lens: nextLens,
+        enabled: t.enabled,
+      })
+      setSavedBanner(
+        `Switched “${t.name}” to ${READER_LENS_META[nextLens].label} lens — sources & ranking updated.`
+      )
+      setTimeout(() => setSavedBanner(null), 4000)
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Could not update topic lens'
       )
     } finally {
       setBusyTopicIds((prev) => {
@@ -172,11 +210,13 @@ export function TopicsAndRulesView({
         description: description.trim() || trimmedName,
         weight,
         color: newColor,
+        lens: newLens,
         enabled: true,
       })
       setName('')
       setDescription('')
       setWeight(1.1)
+      setNewLens('auto')
       setNewColor(
         CURATED_TOPIC_SWATCHES[(topics.length + 1) % CURATED_TOPIC_SWATCHES.length]
           .hex
@@ -223,9 +263,10 @@ export function TopicsAndRulesView({
         <div className="edition-eyebrow">Curation Profile</div>
         <h1 className="edition-title">Topics &amp; Anti-Noise Rules</h1>
         <p className="edition-overview">
-          Describe what you want to read in plain English. Wirecut matches your
-          topics via semantic embeddings + FTS5 BM25, and automatically trials
-          clean sources for every active topic.
+          Describe what you want to read in plain English and choose a Signal
+          Lens. Wirecut keeps external metrics separate so engineer adoption
+          (Hugging Face upvotes, GitHub stars) is never conflated with
+          peer-reviewed scholarship.
         </p>
       </header>
 
@@ -266,7 +307,7 @@ export function TopicsAndRulesView({
           <div
             style={{
               display: 'grid',
-              gridTemplateColumns: 'minmax(0, 1fr) 160px',
+              gridTemplateColumns: 'minmax(0, 1fr) 150px 175px',
               gap: 12,
             }}
           >
@@ -277,7 +318,7 @@ export function TopicsAndRulesView({
               <input
                 id="new-topic-name"
                 className="text-input"
-                placeholder="e.g., Local-First Software & Sync Engines"
+                placeholder="e.g., AI & LLM Research"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 required
@@ -285,7 +326,7 @@ export function TopicsAndRulesView({
             </div>
             <div>
               <label htmlFor="new-topic-weight" className="field-label">
-                Priority Weight ({weight.toFixed(1)}×)
+                Priority ({weight.toFixed(1)}×)
               </label>
               <input
                 id="new-topic-weight"
@@ -298,7 +339,45 @@ export function TopicsAndRulesView({
                 style={{ width: '100%', marginTop: 10 }}
               />
             </div>
+            <div>
+              <label
+                htmlFor="new-topic-lens"
+                className="field-label label-with-help"
+              >
+                <span>Signal Lens</span>
+                <HelpTip label="About Signal Lenses">
+                  Researcher prioritizes peer-reviewed venues (OpenReview,
+                  ArXiv accepted venues) and specialist forums while discounting
+                  HF upvotes &amp; GitHub stars (which favor runnable artifacts).
+                  AI Engineer prioritizes HF upvotes, GitHub stars, and
+                  engineering discussions.
+                </HelpTip>
+              </label>
+              <select
+                id="new-topic-lens"
+                className="select-input"
+                value={newLens}
+                onChange={(e) => setNewLens(e.target.value as ReaderLens)}
+              >
+                {LENS_OPTIONS.map((opt) => (
+                  <option key={opt} value={opt}>
+                    {READER_LENS_META[opt].label}
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
+
+          <p
+            style={{
+              margin: '-4px 0 0',
+              fontSize: '0.79rem',
+              color: 'var(--ink-muted)',
+            }}
+          >
+            <strong>{READER_LENS_META[newLens].label}:</strong>{' '}
+            {READER_LENS_META[newLens].summary}
+          </p>
 
           <div>
             <label htmlFor="new-topic-desc" className="field-label">
@@ -340,6 +419,7 @@ export function TopicsAndRulesView({
         {topics.map((t) => {
           const activeHex = getTopicHex(t.name, t.color)
           const pickerOpen = editingColorTopicId === t.id
+          const currentLens: ReaderLens = t.lens ?? 'auto'
           return (
             <div
               key={t.id}
@@ -365,6 +445,7 @@ export function TopicsAndRulesView({
                       alignItems: 'center',
                       gap: 10,
                       marginBottom: 4,
+                      flexWrap: 'wrap',
                     }}
                   >
                     <button
@@ -398,7 +479,31 @@ export function TopicsAndRulesView({
                   </div>
                 </div>
 
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    flexWrap: 'wrap',
+                    justifyContent: 'flex-end',
+                  }}
+                >
+                  <select
+                    className="lens-select-inline"
+                    aria-label={`Signal lens for ${t.name}`}
+                    value={currentLens}
+                    disabled={Boolean(busyTopicIds[t.id])}
+                    title={`${READER_LENS_META[currentLens].label} lens — Prioritizes: ${READER_LENS_META[currentLens].prioritizes} Discounts: ${READER_LENS_META[currentLens].discounts}`}
+                    onChange={(e) =>
+                      void handleChangeLens(t, e.target.value as ReaderLens)
+                    }
+                  >
+                    {LENS_OPTIONS.map((opt) => (
+                      <option key={opt} value={opt}>
+                        Lens: {READER_LENS_META[opt].label}
+                      </option>
+                    ))}
+                  </select>
                   <button
                     type="button"
                     className={`btn btn-ghost btn-sm ${

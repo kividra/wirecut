@@ -1,5 +1,9 @@
 import { RotateCcw, Rss, Sparkles, X } from 'lucide-react'
 import { useEffect, useState } from 'react'
+import {
+  RANKING_FEATURE_META,
+  SIGNAL_DEFINITIONS,
+} from '@shared/metrics.ts'
 import type {
   DiversityMode,
   EmbeddingProviderType,
@@ -7,22 +11,21 @@ import type {
   ExplorationMode,
   RankingFeatureKey,
   RankingModelState,
+  SignalKind,
   Topic,
   UserProfile,
 } from '@shared/types.ts'
 import { api } from '../api.ts'
 import { HelpTip } from './HelpTip.tsx'
 
-const FEATURE_LABELS: Record<RankingFeatureKey, string> = {
-  crossEncoderProb: 'Cross-Encoder Precision',
-  semanticRelevance: 'Bi-Encoder Relevance',
-  positiveTaste: 'Upvoted / Saved Taste',
-  negativeTaste: 'Downvoted Avoidance',
-  antiInterest: 'Anti-Interest Penalty',
-  sourceTrust: 'Source Trust & Pins',
-  freshness: 'Freshness',
-  corroborationHeat: 'Cross-Source & Heat',
-}
+const FEATURE_KEYS = Object.keys(RANKING_FEATURE_META) as RankingFeatureKey[]
+const SIGNAL_GUIDE_ORDER: SignalKind[] = [
+  'peer_review',
+  'specialist_endorsement',
+  'practitioner_adoption',
+  'generalist_discussion',
+  'unvetted_preprint',
+]
 
 interface OnboardingModalProps {
   topics: Topic[]
@@ -645,58 +648,104 @@ export function SettingsModal({
                   : ''}
               </p>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
-                {(Object.keys(FEATURE_LABELS) as RankingFeatureKey[]).map(
-                  (key) => {
-                    const val = rankingModel.weights[key] ?? 0
-                    const pct = Math.min(100, Math.round((Math.abs(val) / 2.2) * 100))
-                    const isNeg = val < 0
-                    return (
+                {FEATURE_KEYS.map((key) => {
+                  const meta = RANKING_FEATURE_META[key]
+                  const val = rankingModel.weights[key] ?? 0
+                  const pct = Math.min(100, Math.round((Math.abs(val) / 2.2) * 100))
+                  const isNeg = val < 0
+                  return (
+                    <div
+                      key={key}
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: '180px 1fr 44px',
+                        alignItems: 'center',
+                        gap: 10,
+                        fontSize: '0.78rem',
+                      }}
+                    >
+                      <span
+                        className="label-with-help"
+                        style={{ color: 'var(--ink-secondary)' }}
+                      >
+                        <span>{meta.label}</span>
+                        <HelpTip label={`About ${meta.label}`}>
+                          <strong>Measures:</strong> {meta.measures}{' '}
+                          <strong>Watch out:</strong> {meta.blindSpot}
+                        </HelpTip>
+                      </span>
                       <div
-                        key={key}
                         style={{
-                          display: 'grid',
-                          gridTemplateColumns: '155px 1fr 44px',
-                          alignItems: 'center',
-                          gap: 10,
-                          fontSize: '0.78rem',
+                          height: 6,
+                          borderRadius: 999,
+                          background: 'var(--bg-subtle)',
+                          overflow: 'hidden',
                         }}
                       >
-                        <span style={{ color: 'var(--ink-secondary)' }}>
-                          {FEATURE_LABELS[key]}
-                        </span>
                         <div
                           style={{
-                            height: 6,
+                            width: `${pct}%`,
+                            height: '100%',
                             borderRadius: 999,
-                            background: 'var(--bg-subtle)',
-                            overflow: 'hidden',
+                            background: isNeg
+                              ? 'var(--signal-danger)'
+                              : 'var(--ink-secondary)',
+                            opacity: 0.72,
                           }}
-                        >
-                          <div
-                            style={{
-                              width: `${pct}%`,
-                              height: '100%',
-                              borderRadius: 999,
-                              background: isNeg
-                                ? 'var(--signal-danger)'
-                                : 'var(--ink-secondary)',
-                              opacity: 0.72,
-                            }}
-                          />
-                        </div>
+                        />
+                      </div>
+                      <span
+                        style={{
+                          textAlign: 'right',
+                          fontFamily: 'var(--font-mono)',
+                          color: 'var(--ink-muted)',
+                        }}
+                      >
+                        {val >= 0 ? `+${val.toFixed(2)}` : val.toFixed(2)}
+                      </span>
+                    </div>
+                  )
+                })}
+              </div>
+              <div
+                style={{
+                  marginTop: 14,
+                  paddingTop: 12,
+                  borderTop: '1px solid var(--border-subtle)',
+                }}
+              >
+                <div
+                  className="field-label"
+                  style={{ marginBottom: 8, fontSize: '0.76rem' }}
+                >
+                  What Each Signal Pill Measures (and Its Selection Bias)
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  {SIGNAL_GUIDE_ORDER.map((kind) => {
+                    const def = SIGNAL_DEFINITIONS[kind]
+                    return (
+                      <div
+                        key={kind}
+                        style={{
+                          fontSize: '0.75rem',
+                          lineHeight: 1.4,
+                          color: 'var(--ink-secondary)',
+                        }}
+                      >
                         <span
-                          style={{
-                            textAlign: 'right',
-                            fontFamily: 'var(--font-mono)',
-                            color: 'var(--ink-muted)',
-                          }}
+                          className={`signal-pill signal-pill--${kind}`}
+                          style={{ marginRight: 6 }}
                         >
-                          {val >= 0 ? `+${val.toFixed(2)}` : val.toFixed(2)}
+                          {def.shortLabel}
+                        </span>
+                        <span>{def.measures}</span>{' '}
+                        <span style={{ color: 'var(--ink-muted)' }}>
+                          Bias: {def.biasWarning}
                         </span>
                       </div>
                     )
-                  }
-                )}
+                  })}
+                </div>
               </div>
               <div
                 style={{

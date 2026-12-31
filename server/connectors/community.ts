@@ -118,12 +118,18 @@ export async function fetchHackerNewsSource(
         url,
         title,
         author: hit.author ? String(hit.author) : null,
-        snippet: storyText || `Hacker News discussion · ${pts} pts · ${cmts} comments`,
+        snippet: storyText || '',
         publishedAt: safeIsoDate(hit.created_at),
         commentsUrl,
         scorePoints: pts,
         commentCount: cmts,
-        rawMeta: { hnId: objectId, researchDiscussion: true },
+        rawMeta: {
+          signalKind: 'generalist_discussion',
+          hnId: objectId,
+          hnPoints: pts,
+          hnComments: cmts,
+          researchDiscussion: true,
+        },
       })
     }
 
@@ -186,6 +192,8 @@ export async function fetchHackerNewsSource(
 
     const commentsUrl = `https://news.ycombinator.com/item?id=${objectId}`
     const url = hit.url ? String(hit.url) : commentsUrl
+    const pts = Number(hit.points ?? 0)
+    const cmts = Number(hit.num_comments ?? 0)
 
     items.push({
       externalId: `hn-${objectId}`,
@@ -195,9 +203,14 @@ export async function fetchHackerNewsSource(
       snippet: hit.story_text ? stripHtmlToSnippet(hit.story_text) : '',
       publishedAt: safeIsoDate(hit.created_at),
       commentsUrl,
-      scorePoints: Number(hit.points ?? 0),
-      commentCount: Number(hit.num_comments ?? 0),
-      rawMeta: { hnId: objectId },
+      scorePoints: pts,
+      commentCount: cmts,
+      rawMeta: {
+        signalKind: 'generalist_discussion',
+        hnId: objectId,
+        hnPoints: pts,
+        hnComments: cmts,
+      },
     })
   }
 
@@ -468,6 +481,53 @@ export async function fetchBlueskySource(
 const TOP_RESEARCH_ORG_RE =
   /\b(google|deepmind|anthropic|openai|meta|fair|stanford|mit|berkeley|bair|cmu|carnegie mellon|harvard|eth zurich|oxford|cambridge|cohere|nvidia|microsoft|sakana|prime intellect|bytedance|tsinghua|alibaba|qwen|deepseek|allenai|allen institute|princeton|cornell|nyu|epfl|technion|max planck|duke|unc|university of north carolina|mila|apple|hugging face|mistral|xai)\b/i
 
+const PEER_REVIEW_VENUE_RE =
+  /\b(ICLR|NeurIPS|NIPS|ICML|COLT|ACL|EMNLP|NAACL|CVPR|ICCV|ECCV|AAAI|AISTATS|UAI|JMLR|TMLR|Nature|Science|STOC|FOCS|SODA|SOSP|OSDI|SIGCOMM|PLDI|POPL|ICSE|CHI|KDD|WWW)(?:\s*['’]?\s*(20\d{2}))?/i
+
+export type PeerReviewTier = 'oral' | 'spotlight' | 'accepted' | 'under_review'
+
+export function extractVenueFromText(
+  commentText: string,
+  journalRef = ''
+): { venue: string; tier: PeerReviewTier } | null {
+  const combined = `${commentText} ${journalRef}`.trim()
+  if (!combined) return null
+  if (/\b(withdrawn|rejected|desk\s+reject)\b/i.test(combined)) return null
+
+  const match = combined.match(PEER_REVIEW_VENUE_RE)
+  if (!match) return null
+
+  const venueName = match[1]
+  const year = match[2] ? ` ${match[2]}` : ''
+  const isUnderReview =
+    /\b(submitted\s+to|under\s+review|conference\s+submission)\b/i.test(
+      combined
+    ) && !/\b(accepted|oral|spotlight|poster|published|best\s+paper)\b/i.test(combined)
+
+  if (isUnderReview) {
+    return {
+      venue: `Under review · ${venueName}${year}`,
+      tier: 'under_review',
+    }
+  }
+  if (/\b(oral|best\s+paper|outstanding\s+paper)\b/i.test(combined)) {
+    return {
+      venue: `${venueName}${year} Oral`,
+      tier: 'oral',
+    }
+  }
+  if (/\b(spotlight)\b/i.test(combined)) {
+    return {
+      venue: `${venueName}${year} Spotlight`,
+      tier: 'spotlight',
+    }
+  }
+  return {
+    venue: `${venueName}${year}`,
+    tier: 'accepted',
+  }
+}
+
 interface HfPaperRecord {
   title?: string
   summary?: string
@@ -514,24 +574,12 @@ function formatHfPaperItem(row: HfPaperRecord): {
   const passesGate =
     upvotes >= 3 || githubStars >= 25 || numComments >= 2 || isTopOrg
 
-  // Composite peer-vetted quality score (upvotes + GitHub stars + lab/university prestige + recency nudge)
   const qualityScore =
     upvotes * 3 +
     Math.log1p(githubStars) * 6 +
     numComments * 4 +
-    (isTopOrg ? 18 : 0) +
+    (isTopOrg ? 14 : 0) +
     Math.max(0, 14 - ageDays * 0.08)
-
-  const badges: string[] = []
-  if (orgName) badges.push(orgName)
-  if (upvotes > 0) badges.push(`${upvotes}↑`)
-  if (githubStars >= 10) {
-    badges.push(
-      githubStars >= 1000
-        ? `${(githubStars / 1000).toFixed(1)}k★`
-        : `${githubStars}★`
-    )
-  }
 
   const authors = (paper?.authors ?? [])
     .map((a) => String(a.name ?? '').trim())
@@ -540,11 +588,7 @@ function formatHfPaperItem(row: HfPaperRecord): {
     .join(', ')
   const rawSummary = stripHtmlToSnippet(
     paper?.ai_summary || paper?.summary || row.summary || '',
-    380
-  )
-  const badgePrefix = badges.length > 0 ? `[${badges.join(' · ')}] ` : ''
-  const effectivePoints = Math.round(
-    upvotes + Math.log1p(githubStars) * 6 + (isTopOrg ? 12 : 0)
+    400
   )
 
   return {
@@ -553,17 +597,18 @@ function formatHfPaperItem(row: HfPaperRecord): {
       url: `https://arxiv.org/abs/${arxivId}`,
       title: rawTitle.startsWith('[Paper]') ? rawTitle : `[Paper] ${rawTitle}`,
       author: orgName ? (authors ? `${orgName} (${authors})` : orgName) : authors || null,
-      snippet: `${badgePrefix}${rawSummary}`.trim(),
+      snippet: rawSummary,
       publishedAt,
       commentsUrl: `https://huggingface.co/papers/${arxivId}`,
-      scorePoints: effectivePoints,
+      // Store raw, un-inflated HF upvotes (exact signal kept in rawMeta for lens-aware ranking)
+      scorePoints: upvotes,
       commentCount: numComments,
       rawMeta: {
+        signalKind: 'practitioner_adoption',
         arxivId,
         hfUpvotes: upvotes,
         githubStars,
         orgName: orgName || null,
-        vettedPaper: true,
       },
     },
     qualityScore,
@@ -571,13 +616,144 @@ function formatHfPaperItem(row: HfPaperRecord): {
   }
 }
 
-// 6. ArXiv Clean CDN RSS + Structured Atom API + Peer-Vetted Hugging Face Papers
+interface OpenReviewNote {
+  id?: string
+  forum?: string
+  cdate?: number
+  pdate?: number
+  tcdate?: number
+  content?: Record<string, { value?: unknown } | unknown>
+}
+
+function readOpenReviewField(
+  content: Record<string, { value?: unknown } | unknown> | undefined,
+  field: string
+): unknown {
+  if (!content) return undefined
+  const raw = content[field]
+  if (raw && typeof raw === 'object' && 'value' in raw) {
+    return (raw as { value?: unknown }).value
+  }
+  return raw
+}
+
+// 6. OpenReview Peer-Review Search + ArXiv Venue-Parsed Search + Hugging Face Papers
 export async function fetchArxivSource(
   source: Source
 ): Promise<FetchSourceResponse> {
   const q = source.urlOrQuery.trim()
 
-  // 6a. Peer-vetted Hugging Face Papers Search (hf:search:<q1>||<q2>||<q3>)
+  // 6a. OpenReview Peer-Reviewed Paper Search (openreview:<q1>||<q2>)
+  if (q.startsWith('openreview:')) {
+    const rawExpr = q.slice('openreview:'.length).trim()
+    const subQueries = rawExpr
+      .split('||')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 3)
+    const nowMs = Date.now()
+    const maxAgeMs = 365 * 24 * 3600 * 1000
+    const tierWeight: Record<PeerReviewTier, number> = {
+      oral: 4,
+      spotlight: 3,
+      accepted: 2,
+      under_review: 1,
+    }
+
+    const byForum = new Map<
+      string,
+      { item: RawFetchedItem; rankScore: number }
+    >()
+
+    await Promise.all(
+      subQueries.map(async (subQ) => {
+        try {
+          const endpoint = `https://api2.openreview.net/notes/search?term=${encodeURIComponent(
+            subQ
+          )}&source=forum&limit=60`
+          const res = await cleanHttpFetch(endpoint, {
+            accept: 'application/json',
+            timeoutMs: 12000,
+          })
+          if (!res.ok) return
+          const payload = (await res.json()) as { notes?: OpenReviewNote[] }
+          for (const note of payload.notes ?? []) {
+            const forumId = String(note.forum ?? note.id ?? '').trim()
+            const titleRaw = String(
+              readOpenReviewField(note.content, 'title') ?? ''
+            ).trim()
+            if (!forumId || !titleRaw) continue
+
+            const venueRaw = String(
+              readOpenReviewField(note.content, 'venue') ?? ''
+            ).trim()
+            if (/\b(withdrawn|reject|desk\s+reject)\b/i.test(venueRaw)) continue
+
+            const ts = note.pdate || note.cdate || note.tcdate || 0
+            if (ts > 0 && nowMs - ts > maxAgeMs) continue
+
+            const extracted = extractVenueFromText(venueRaw)
+            if (!extracted) continue
+
+            const tldr = String(
+              readOpenReviewField(note.content, 'TLDR') ?? ''
+            ).trim()
+            const abstract = String(
+              readOpenReviewField(note.content, 'abstract') ?? ''
+            ).trim()
+            const authorsVal = readOpenReviewField(note.content, 'authors')
+            const authors = Array.isArray(authorsVal)
+              ? authorsVal.slice(0, 3).map(String).join(', ')
+              : null
+
+            const snippet = stripHtmlToSnippet(tldr || abstract, 400)
+            const publishedAt = ts
+              ? new Date(ts).toISOString()
+              : new Date().toISOString()
+            const ageDays = Math.max(0, (nowMs - ts) / (24 * 3600 * 1000))
+            const rankScore =
+              tierWeight[extracted.tier] * 10 + Math.max(0, 5 - ageDays * 0.02)
+
+            const item: RawFetchedItem = {
+              externalId: `openreview-${forumId}`,
+              url: `https://openreview.net/forum?id=${forumId}`,
+              title: titleRaw.startsWith('[Paper]')
+                ? titleRaw
+                : `[Paper] ${titleRaw}`,
+              author: authors || null,
+              snippet,
+              publishedAt,
+              commentsUrl: `https://openreview.net/forum?id=${forumId}`,
+              scorePoints: 0,
+              commentCount: 0,
+              rawMeta: {
+                signalKind: 'peer_review',
+                venue: extracted.venue,
+                peerReviewTier: extracted.tier,
+                openreviewId: forumId,
+              },
+            }
+
+            const prev = byForum.get(forumId)
+            if (!prev || rankScore > prev.rankScore) {
+              byForum.set(forumId, { item, rankScore })
+            }
+          }
+        } catch {
+          // ignore individual query failure if others succeed
+        }
+      })
+    )
+
+    const items = Array.from(byForum.values())
+      .sort((a, b) => b.rankScore - a.rankScore)
+      .slice(0, 18)
+      .map((e) => e.item)
+
+    return { items }
+  }
+
+  // 6b. Practitioner-voted Hugging Face Papers Search (hf:search:<q1>||<q2>||<q3>)
   if (q.startsWith('hf:search:')) {
     const rawExpr = q.slice('hf:search:'.length).trim()
     const subQueries = rawExpr
@@ -633,7 +809,7 @@ export async function fetchArxivSource(
     return { items }
   }
 
-  // 6b. Curated Hugging Face Daily Papers (quality-filtered to skip 0-upvote daily noise)
+  // 6c. Curated Hugging Face Daily Papers (quality-filtered to skip 0-upvote daily noise)
   if (q === 'hf:daily' || q.startsWith('hf:')) {
     const res = await cleanHttpFetch(
       'https://huggingface.co/api/daily_papers?limit=40',
@@ -654,7 +830,6 @@ export async function fetchArxivSource(
         row.paper?.organization?.fullname || row.paper?.organization?.name || ''
       )
       const isTopOrg = Boolean(orgName && TOP_RESEARCH_ORG_RE.test(orgName))
-      // Daily papers firehose: require meaningful community traction (>=8 upvotes, >=30 stars, or >=3 upvotes from a top lab)
       if (upvotes < 8 && githubStars < 30 && !(upvotes >= 3 && isTopOrg)) {
         continue
       }
@@ -675,8 +850,7 @@ export async function fetchArxivSource(
     return { items }
   }
 
-  // 6b. Only use fast rss.arxiv.org CDN when the query is a pure category list (e.g. "cs.LG,cs.AI,cs.CL").
-  // Structured boolean queries like "(cat:cs.LG OR cat:cs.AI) AND all:generalization" MUST use export.arxiv.org API!
+  // 6d. Pure category list fast CDN shortcut
   const isPureCategoryList =
     /^(?:cat:)?[a-z\-]+\.[A-Z]{2}(?:\s*,\s*(?:cat:)?[a-z\-]+\.[A-Z]{2})*$/.test(q)
 
@@ -699,6 +873,7 @@ export async function fetchArxivSource(
             title: item.title.startsWith('[Paper]')
               ? item.title
               : `[Paper] ${item.title}`,
+            rawMeta: { signalKind: 'unvetted_preprint' },
           })
         }
       })
@@ -712,10 +887,14 @@ export async function fetchArxivSource(
     return { items: combined }
   }
 
-  // 6c. Structured ArXiv Atom Search API sorted newest-first
+  // 6e. Structured ArXiv Atom Search API (supports `arxiv-vetted:` prefix to prioritize venue-accepted papers)
+  const isVettedMode = q.startsWith('arxiv-vetted:')
+  const arxivExpr = isVettedMode ? q.slice('arxiv-vetted:'.length).trim() : q
+  const maxResults = isVettedMode ? 35 : 25
+
   const endpoint = `https://export.arxiv.org/api/query?search_query=${encodeURIComponent(
-    q
-  )}&sortBy=submittedDate&sortOrder=descending&max_results=25`
+    arxivExpr
+  )}&sortBy=submittedDate&sortOrder=descending&max_results=${maxResults}`
 
   const res = await cleanHttpFetch(endpoint, {
     accept: 'application/atom+xml',
@@ -734,7 +913,8 @@ export async function fetchArxivSource(
       : [parsed.feed.entry]
     : []
 
-  const items: RawFetchedItem[] = []
+  const acceptedItems: RawFetchedItem[] = []
+  const preprintItems: RawFetchedItem[] = []
 
   for (const entry of rawEntries) {
     const idUrl = String(entry.id ?? '').trim()
@@ -752,15 +932,53 @@ export async function fetchArxivSource(
       .slice(0, 3)
       .join(', ')
 
-    items.push({
+    const commentNode = entry['arxiv:comment']
+    const commentText =
+      typeof commentNode === 'object' && commentNode !== null
+        ? String((commentNode as Record<string, unknown>)['#text'] ?? '')
+        : String(commentNode ?? '')
+    const journalNode = entry['arxiv:journal_ref']
+    const journalRef =
+      typeof journalNode === 'object' && journalNode !== null
+        ? String((journalNode as Record<string, unknown>)['#text'] ?? '')
+        : String(journalNode ?? '')
+
+    const venueInfo = extractVenueFromText(commentText, journalRef)
+    const canonicalArxiv = idUrl.replace(/^http:\/\//i, 'https://')
+
+    const item: RawFetchedItem = {
       externalId: idUrl,
-      url: idUrl.replace(/^http:\/\//i, 'https://'),
+      url: canonicalArxiv,
       title: `[Paper] ${title}`,
       author: authorNames || null,
       snippet: stripHtmlToSnippet(entry.summary ?? '', 380),
       publishedAt: safeIsoDate(entry.published ?? entry.updated),
-    })
+      rawMeta: venueInfo
+        ? {
+            signalKind: 'peer_review',
+            venue: venueInfo.venue,
+            peerReviewTier: venueInfo.tier,
+            arxivComment: commentText.slice(0, 160),
+          }
+        : {
+            signalKind: 'unvetted_preprint',
+            arxivComment: commentText ? commentText.slice(0, 120) : null,
+          },
+    }
+
+    if (venueInfo) {
+      acceptedItems.push(item)
+    } else {
+      preprintItems.push(item)
+    }
   }
+
+  // In vetted mode, return all peer-reviewed venue-accepted papers first; only include
+  // a small fallback of unvetted preprints if fewer than 4 peer-reviewed matches exist.
+  const fallbackPreprintCap = Math.max(0, 4 - acceptedItems.length)
+  const items = isVettedMode
+    ? [...acceptedItems, ...preprintItems.slice(0, fallbackPreprintCap)]
+    : [...acceptedItems, ...preprintItems]
 
   return { items }
 }
