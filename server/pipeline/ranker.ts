@@ -44,6 +44,7 @@ import {
 
 export const MAX_FEED_AGE_DAYS = 60
 export const MAX_RESEARCH_AGE_DAYS = 150
+export const MAX_CURATED_AGE_DAYS = 240
 
 let crossEncoderInProgress = false
 
@@ -98,15 +99,20 @@ export function extractNegativePhrases(
     mutedTerms.map((t) => t.trim().toLowerCase()).filter((t) => t.length >= 3)
   )
 
-  const cleaned = antiInterestsText
-    .toLowerCase()
-    .replace(/\b(no|avoid|exclude|hide|without|never|skip)\b/g, ',')
-    .replace(/\b(or|and)\b/g, ',')
-
-  for (const chunk of cleaned.split(/[,.;\n]+/)) {
-    const term = chunk.trim()
-    if (term.length >= 4 && term.length <= 40) {
-      phrases.add(term)
+  for (const rawClause of antiInterestsText.toLowerCase().split(/[,.;\n]+/)) {
+    // Strip leading negative directives only; never split mid-clause on prepositions like
+    // "without" (e.g. "slogans without data" must never mute "data" globally).
+    const stripped = rawClause
+      .trim()
+      .replace(/^(no|avoid|exclude|hide|never|skip)\s+/i, '')
+      .trim()
+    if (!stripped || /\bwithout\b/i.test(stripped)) continue
+    for (const sub of stripped.split(/\s+(?:or|and)\s+/)) {
+      const term = sub.trim()
+      const wordCount = term.split(/\s+/).filter(Boolean).length
+      if (wordCount >= 2 && term.length >= 8 && term.length <= 45) {
+        phrases.add(term)
+      }
     }
   }
 
@@ -334,8 +340,10 @@ export async function recomputeAllClusterScores(
         ac.clean_html AS article_html,
         MAX(s.trust_score) AS max_trust,
         MAX(CASE WHEN s.status = 'pinned' THEN 1 ELSE 0 END) AS has_pinned,
-        MAX(CASE WHEN s.status = 'pinned' OR s.scout_meta_json IS NOT NULL THEN 1 ELSE 0 END) AS has_curated_source,
+        MAX(CASE WHEN (s.status = 'pinned' OR s.scout_meta_json IS NOT NULL) AND s.connector_type IN ('rss', 'bluesky') THEN 1 ELSE 0 END) AS has_curated_source,
+        MAX(CASE WHEN (s.status = 'pinned' OR s.scout_meta_json IS NOT NULL) AND s.connector_type NOT IN ('rss', 'bluesky') THEN 1 ELSE 0 END) AS has_scouted_aggregator,
         GROUP_CONCAT(DISTINCT i.source_id || '|' || s.status) AS source_meta,
+        GROUP_CONCAT(DISTINCT s.topic_id) AS source_topic_ids,
         GROUP_CONCAT(DISTINCT s.connector_type) AS connector_types
        FROM clusters c
        JOIN items i ON i.cluster_id = c.id
@@ -682,6 +690,7 @@ export async function recomputeAllClusterScores(
     snippetLength: number
     sourceMetaRaw: string
     hasCuratedSource: boolean
+    hasScoutedAggregator: boolean
     impressionsCount: number
     read: boolean
     mutedHit: boolean
@@ -703,6 +712,13 @@ export async function recomputeAllClusterScores(
     const cText = crossEncoderTexts.get(id) ?? title
     const sourceCount = Number(r.source_count ?? 1)
     const hasCuratedSource = Number(r.has_curated_source ?? 0) > 0
+    const hasScoutedAggregator = Number(r.has_scouted_aggregator ?? 0) > 0
+    const sourceTopicIds = new Set(
+      String(r.source_topic_ids ?? '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+    )
     const sigRows = signalRowsByCluster.get(id) ?? []
     const extracted = extractClusterSignals(sigRows, sourceCount)
     const contentKind = classifyClusterContentKind(
@@ -766,6 +782,7 @@ export async function recomputeAllClusterScores(
         const bm25Aux = bm25ByCluster.get(id)?.get(topic.id) ?? 0
         const combinedRel = baseSim + bm25Aux * 0.08
 
+        const isScoutedOrCurated = hasCuratedSource || hasScoutedAggregator
         const useParentCeQuery =
           contentKind === 'opportunity' ||
           contentKind === 'industry_policy' ||
@@ -783,10 +800,14 @@ export async function recomputeAllClusterScores(
             ? ceHit.prob
             : null
 
-        // If cross-encoder already scored this pair, let it guide best-topic selection too
+        // Topic classification uses pure topical affinity (+ source-topic provenance tie-breaker);
+        // topic.weight governs feed ranking priority rather than mis-classifying articles into higher-weight topics.
+        const sourceTopicBonus = sourceTopicIds.has(topic.id) ? 0.08 : 0
         const selectionScore =
-          (ceProb !== null ? ceProb * 0.65 + combinedRel * 0.35 : combinedRel) *
-          topic.weight *
+          ((ceProb !== null && !isScoutedOrCurated
+            ? ceProb * 0.65 + combinedRel * 0.35
+            : combinedRel) +
+            sourceTopicBonus) *
           (kindAllowed ? 1 : 0.4)
 
         if (selectionScore > bestWeighted) {
@@ -884,6 +905,7 @@ export async function recomputeAllClusterScores(
       snippetLength,
       sourceMetaRaw,
       hasCuratedSource,
+      hasScoutedAggregator,
       impressionsCount: Number(r.impressions_count ?? 0),
       read: Boolean(r.read_at),
       mutedHit,
@@ -933,6 +955,58 @@ export async function recomputeAllClusterScores(
 
   // Compute corpus statistics for Distribution-Calibrated Normalization (#1)
   const semanticStats = computeSeriesStats(drafts.map((d) => d.rawSemantic))
+  const topicSemanticBuckets = new Map<string, number[]>()
+  for (const d of drafts) {
+    if (!d.bestTopic) continue
+    const arr = topicSemanticBuckets.get(d.bestTopic.id) ?? []
+    arr.push(d.rawSemantic)
+    topicSemanticBuckets.set(d.bestTopic.id, arr)
+  }
+  const topicSemanticStats = new Map<
+    string,
+    { count: number; stats: ReturnType<typeof computeSeriesStats> }
+  >()
+  for (const [tid, vals] of topicSemanticBuckets.entries()) {
+    topicSemanticStats.set(tid, {
+      count: vals.length,
+      stats: computeSeriesStats(vals),
+    })
+  }
+
+  // Per-topic Cross-Encoder logit normalization so partially cross-encoded corpora
+  // never suffer a scale mismatch where low-probability scientific MS-MARCO scores
+  // are systematically punished below unscored bi-encoder items.
+  const toCeLogit = (prob: number): number => {
+    const p = Math.max(1e-4, Math.min(1 - 1e-4, prob))
+    return Math.log(p / (1 - p))
+  }
+  const allCeLogits: number[] = []
+  const topicCeBuckets = new Map<string, number[]>()
+  for (const d of drafts) {
+    if (d.crossEncoderProb === null) continue
+    const logit = toCeLogit(d.crossEncoderProb)
+    allCeLogits.push(logit)
+    if (d.bestTopic) {
+      const arr = topicCeBuckets.get(d.bestTopic.id) ?? []
+      arr.push(logit)
+      topicCeBuckets.set(d.bestTopic.id, arr)
+    }
+  }
+  const globalCeStats = {
+    count: allCeLogits.length,
+    stats: computeSeriesStats(allCeLogits),
+  }
+  const topicCeStats = new Map<
+    string,
+    { count: number; stats: ReturnType<typeof computeSeriesStats> }
+  >()
+  for (const [tid, vals] of topicCeBuckets.entries()) {
+    topicCeStats.set(tid, {
+      count: vals.length,
+      stats: computeSeriesStats(vals),
+    })
+  }
+
   const posStats = computeSeriesStats(drafts.map((d) => d.posSim))
   const negStats = computeSeriesStats(drafts.map((d) => d.negSim))
   const antiStats = computeSeriesStats(drafts.map((d) => d.antiSim))
@@ -981,19 +1055,43 @@ export async function recomputeAllClusterScores(
   const labeledSamples: LabeledRankingSample[] = []
 
   for (const d of drafts) {
-    const semanticZ = zNormalize(d.rawSemantic, semanticStats)
+    const tStatsEntry = d.bestTopic
+      ? topicSemanticStats.get(d.bestTopic.id)
+      : undefined
+    const activeSemStats =
+      tStatsEntry && tStatsEntry.count >= 3 && tStatsEntry.stats.std > 0.01
+        ? tStatsEntry.stats
+        : semanticStats
+    const semanticZ = zNormalize(d.rawSemantic, activeSemStats)
     const antiZ = zNormalize(d.antiSim, antiStats)
-    // Center calibrated cross-encoder probability around 0 ([-2, +2]); if not yet
-    // cross-encoded, impute smoothly from semanticZ so unscored items stay comparable
+    const isScoutedOrCurated = d.hasCuratedSource || d.hasScoutedAggregator
+    const tCeEntry = d.bestTopic ? topicCeStats.get(d.bestTopic.id) : undefined
+    const activeCeEntry =
+      tCeEntry && tCeEntry.count >= 4 && tCeEntry.stats.std > 0.25
+        ? tCeEntry
+        : globalCeStats.count >= 4 && globalCeStats.stats.std > 0.25
+        ? globalCeStats
+        : null
+    // Zero-centered cross-encoder feature aligned with unscored semanticZ imputation
     const crossFeature =
       d.crossEncoderProb !== null
-        ? (d.crossEncoderProb - 0.5) * 4
+        ? activeCeEntry
+          ? Math.max(
+              -2,
+              Math.min(
+                2,
+                zNormalize(toCeLogit(d.crossEncoderProb), activeCeEntry.stats)
+              )
+            )
+          : isScoutedOrCurated
+          ? Math.max(-2, Math.min(2, semanticZ * 0.65))
+          : (d.crossEncoderProb - 0.5) * 4
         : Math.max(-2, Math.min(2, semanticZ * 0.65))
 
     // Relevance-gated amplification: source trust, momentum & novelty boost genuinely
     // relevant stories without letting off-topic outliers override interest relevance
     const relAmp =
-      d.crossEncoderProb !== null
+      d.crossEncoderProb !== null && !isScoutedOrCurated
         ? Math.max(0.15, d.crossEncoderProb)
         : Math.max(0.15, Math.min(1, (d.rawSemantic - 0.22) / 0.32))
     const rawTrustZ = zNormalize(d.rawTrust, trustStats)
@@ -1071,17 +1169,29 @@ export async function recomputeAllClusterScores(
   // Pass 7a: Compute gates and learned scores first so Layer A UCB1 scales with exact corpus scoreStd
   const evaluated = drafts.map((d) => {
     const features = featureVectors.get(d.id)!
-    const semanticZ = zNormalize(d.rawSemantic, semanticStats)
+    const tStatsEntry = d.bestTopic
+      ? topicSemanticStats.get(d.bestTopic.id)
+      : undefined
+    const hasTopicSpread =
+      Boolean(tStatsEntry && tStatsEntry.count >= 3 && tStatsEntry.stats.std > 0.01)
+    const activeSemStats = hasTopicSpread ? tStatsEntry!.stats : semanticStats
+    const semanticZ = zNormalize(d.rawSemantic, activeSemStats)
     const antiZ = zNormalize(d.antiSim, antiStats)
 
     let isGated = 0
+    // Require a clear anti-interest dominance margin so domain-noun overlap
+    // (e.g. "earthquake" in "doomsday earthquake clickbait") never false-gates real specialist posts.
+    const antiMargin = d.hasCuratedSource ? 0.12 : 0.06
+    const antiZFloor = d.hasCuratedSource ? 2.5 : 2.2
     const strongAntiHit =
       antiVector !== null &&
       (useAntiDistGate
-        ? antiZ >= 2.0 && d.antiSim > d.rawSemantic
-        : d.antiSim > d.rawSemantic + 0.04)
+        ? antiZ >= antiZFloor && d.antiSim > d.rawSemantic + antiMargin
+        : d.antiSim > d.rawSemantic + antiMargin)
 
-    const maxAllowedAgeDays = d.isResearchTopic
+    const maxAllowedAgeDays = d.hasCuratedSource
+      ? MAX_CURATED_AGE_DAYS
+      : d.isResearchTopic || d.hasScoutedAggregator
       ? MAX_RESEARCH_AGE_DAYS
       : MAX_FEED_AGE_DAYS
 
@@ -1106,25 +1216,37 @@ export async function recomputeAllClusterScores(
             isGated = 1
           }
         } else if (d.hasCuratedSource) {
-          // User-approved curated sources (pinned or Source Scout) already passed source-level
-          // vetting: use the parent-topic Cross-Encoder when available, and otherwise only gate
-          // clear negative outliers relative to the corpus (model-agnostic).
-          if (d.crossEncoderProb !== null) {
-            if (d.crossEncoderProb < gate) {
-              isGated = 1
-            }
-          } else if (hasSemantic) {
+          // User-approved dedicated publications/blogs (RSS/Bluesky) already passed source-level
+          // vetting: let the Cross-Encoder rank their posts without hard-gating niche domain
+          // vocabulary; only gate clear per-topic negative bi-encoder outliers (model-agnostic).
+          if (hasSemantic) {
             const minAbsoluteFloor = Math.min(0.24, gate * 0.72)
-            const hasSpread = drafts.length >= 3 && semanticStats.std > 0.01
+            const hasSpread =
+              hasTopicSpread || (drafts.length >= 3 && semanticStats.std > 0.01)
             if (
               d.rawSemantic < minAbsoluteFloor ||
-              (hasSpread && semanticZ < -1.25)
+              (hasSpread && semanticZ < -1.75)
+            ) {
+              isGated = 1
+            }
+          }
+        } else if (d.hasScoutedAggregator) {
+          // Scouted category/community aggregators (ArXiv categories, Lobsters tags, subreddits)
+          // carry many subfields: avoid MS-MARCO hard kill-switches on niche science terms,
+          // while filtering out off-topic subfield posts via per-topic facet bi-encoder distribution.
+          if (hasSemantic) {
+            const minAbsoluteFloor = Math.min(0.24, gate * 0.72)
+            const hasSpread =
+              hasTopicSpread || (drafts.length >= 3 && semanticStats.std > 0.01)
+            if (
+              d.rawSemantic < minAbsoluteFloor ||
+              (hasSpread && semanticZ < -0.25)
             ) {
               isGated = 1
             }
           }
         } else if (d.crossEncoderProb !== null) {
-          // Authoritative Cross-Encoder override: demotes bi-encoder false positives
+          // Authoritative Cross-Encoder override: demotes bi-encoder false positives on broad firehoses
           if (d.crossEncoderProb < gate) {
             isGated = 1
           }
@@ -1142,7 +1264,7 @@ export async function recomputeAllClusterScores(
             }
           } else {
             // Small corpus fallback (< 10 clusters): gate by cosine mean or fixed floor
-            const smallFloor = Math.max(gate, semanticStats.mean)
+            const smallFloor = Math.max(gate, activeSemStats.mean)
             if (d.rawSemantic < smallFloor) {
               isGated = 1
             }
@@ -1247,7 +1369,11 @@ export async function recomputeAllClusterScores(
         learnedScore - mutedPenalty + feedbackDelta + ucbDelta - fatiguePenalty
       const finalScore = Number(Math.max(0, tier1 + llmBonus).toFixed(2))
       const reportedSemantic =
-        d.crossEncoderProb !== null ? d.crossEncoderProb : d.rawSemantic
+        d.crossEncoderProb !== null &&
+        !d.hasCuratedSource &&
+        !d.hasScoutedAggregator
+          ? d.crossEncoderProb
+          : d.rawSemantic
 
       const topicStillLive = Boolean(
         d.bestTopic && liveEnabledTopicIds.has(d.bestTopic.id)

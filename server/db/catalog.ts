@@ -150,6 +150,32 @@ export const DEFAULT_MUTED_TERMS = [
   'affiliate',
 ]
 
+/**
+ * Ultra-generic cross-domain tags that should never trigger automatic catalog attachment
+ * on their own without a domain-specific tag or Cross-Encoder confirmation.
+ */
+export const GENERIC_BROAD_TAGS = new Set([
+  'ai',
+  'llm',
+  'ml',
+  'research',
+  'software',
+  'engineering',
+  'systems',
+  'science',
+  'tech',
+  'technology',
+  'startup',
+  'essay',
+  'open source',
+  'papers',
+  'news',
+  'tooling',
+  'analysis',
+  'architecture',
+  'performance',
+])
+
 export const CLEAN_SOURCE_CATALOG: CatalogSourceTemplate[] = [
   // Core Developer & Tech Communities (broad firehoses)
   {

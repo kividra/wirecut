@@ -918,6 +918,9 @@ describe('Wirecut Core Pipeline & API', () => {
 
     expect(isPrivateOrReservedIp('::ffff:127.0.0.1')).toBe(true)
     expect(isPrivateOrReservedIp('fe80::1')).toBe(true)
+    expect(isPrivateOrReservedIp('192.0.0.1')).toBe(true)
+    expect(isPrivateOrReservedIp('192.0.2.1')).toBe(true)
+    expect(isPrivateOrReservedIp('192.0.78.24')).toBe(false)
     expect(isPrivateOrReservedIp('8.8.8.8')).toBe(false)
 
     const allowed = await assertSafeOutboundUrl('https://simonwillison.net/atom/everything/', {
@@ -3040,4 +3043,153 @@ describe('Wirecut Core Pipeline & API', () => {
       appDb.db.close()
     }
   })
+
+  it('prevents non-tech discovery catalog leakage, topic-weight mis-attribution, and domain-noun anti-interest false gating', async () => {
+    const { runAutonomousDiscovery } = await import('../server/pipeline/discovery.ts')
+    const appDb = new AppDatabase(':memory:')
+    try {
+      for (const s of appDb.listSources()) appDb.deleteSource(s.id)
+      for (const t of appDb.listTopics()) appDb.deleteTopic(t.id)
+      appDb.updateProfile({
+        antiInterestsText:
+          'Doomsday earthquake prediction pseudoscience, viral disaster footage clickbait',
+        mutedTerms: ['memecoin'],
+        llmConfig: { provider: 'none', model: '', apiKey: '' },
+      })
+
+      const seisTopic = appDb.upsertTopic({
+        name: 'Seismology & Earthquake Fault Mechanics',
+        description:
+          'Crustal deformation, subduction fault rupture inversion, aftershock sequences, and seismic hazard science.',
+        keywords: [
+          'InSAR crustal deformation',
+          'subduction slow slip',
+          'fault rupture inversion',
+          'aftershock sequence',
+        ],
+        lens: 'balanced',
+        weight: 1.3,
+        enabled: true,
+      })
+      const lingTopic = appDb.upsertTopic({
+        name: 'Historical Linguistics & Epigraphy',
+        description:
+          'Comparative philology, epigraphic inscriptions, phonological reconstruction, and manuscript paleography.',
+        keywords: [
+          'epigraphic inscriptions',
+          'comparative philology',
+          'sound change',
+          'papyrology',
+        ],
+        lens: 'researcher',
+        weight: 0.75,
+        enabled: true,
+      })
+
+      // 1. runAutonomousDiscovery CHANNEL 1 must NOT inject unrelated tech blogs (Cloudflare/BAIR/Interconnects)
+      await runAutonomousDiscovery(appDb, { maxNew: 6 })
+      const discoveredNames = appDb
+        .listSources()
+        .filter((s) => s.status !== 'muted')
+        .map((s) => s.name)
+      expect(discoveredNames).not.toContain('Cloudflare Engineering Blog')
+      expect(discoveredNames).not.toContain('BAIR Blog (UC Berkeley AI)')
+      expect(discoveredNames).not.toContain('Interconnects (Nathan Lambert)')
+
+      // 2. Curated specialist blog posts with domain-noun overlap ("earthquake") must NOT be false-gated,
+      //    and a lower-weight topic's curated source must stay attributed to its own topic
+      const quakeBlog = appDb.upsertSource({
+        connectorType: 'rss',
+        name: 'Earthquake Insights',
+        urlOrQuery: 'https://earthquakeinsights.example.org/feed',
+        siteUrl: 'https://earthquakeinsights.example.org',
+        topicId: seisTopic.id,
+        status: 'active',
+        trustScore: 0.85,
+        scoutMeta: {
+          epistemicRole: 'primary_practitioner',
+          rationale: 'Seismologist field analyses',
+          blindspotCovered: 'Rapid post-quake rupture mechanics',
+          knownBias: 'Focuses on felt earthquakes',
+          scoutedAt: new Date().toISOString(),
+        },
+      })
+      const epigraphyBlog = appDb.upsertSource({
+        connectorType: 'rss',
+        name: 'Papyrology & Epigraphy Notes',
+        urlOrQuery: 'https://epigraphy.example.org/feed',
+        siteUrl: 'https://epigraphy.example.org',
+        topicId: lingTopic.id,
+        status: 'active',
+        trustScore: 0.85,
+        scoutMeta: {
+          epistemicRole: 'research_frontier',
+          rationale: 'Primary epigraphic edition commentary',
+          blindspotCovered: 'Ancient Mediterranean inscriptions',
+          knownBias: 'Academic philology focus',
+          scoutedAt: new Date().toISOString(),
+        },
+      })
+
+      const nowIso = new Date().toISOString()
+      const slowCadenceIso = new Date(
+        Date.now() - 170 * 24 * 3600 * 1000
+      ).toISOString()
+      ingestSourceItems(appDb, quakeBlog, [
+        {
+          externalId: 'eq-1',
+          url: 'https://earthquakeinsights.example.org/lax-m5',
+          title: 'M5 earthquake shakes Los Angeles basin along blind thrust fault',
+          snippet:
+            'Focal mechanism and crustal deformation data analysis of the M5.0 earthquake and aftershock sequence near Los Angeles.',
+          publishedAt: nowIso,
+        },
+        {
+          externalId: 'eq-2',
+          url: 'https://earthquakeinsights.example.org/insar-slip',
+          title: 'InSAR observations of slow slip along the Cascadia subduction interface',
+          snippet:
+            'Geodetic fault rupture inversion reveals transient aseismic slip patches along the subduction megathrust.',
+          publishedAt: slowCadenceIso,
+        },
+      ])
+      ingestSourceItems(appDb, epigraphyBlog, [
+        {
+          externalId: 'ep-1',
+          url: 'https://epigraphy.example.org/inscription-1',
+          title: 'New reading of a fragmentary Hellenistic decree on stone',
+          snippet:
+            'Comparative philology and epigraphic letter-form analysis clarify orthographic variation in second-century BCE Greek.',
+          publishedAt: nowIso,
+        },
+      ])
+
+      // Verify "without data" / "without papers" never turn single nouns into global mute terms
+      const { extractNegativePhrases } = await import('../server/pipeline/ranker.ts')
+      const negPhrases = extractNegativePhrases(
+        'plastic-ban activist slogans without data, humanoid promo reels without papers, celebrity gossip',
+        ['memecoin']
+      )
+      expect(negPhrases).not.toContain('data')
+      expect(negPhrases).not.toContain('papers')
+      expect(negPhrases).toContain('memecoin')
+      expect(negPhrases).toContain('celebrity gossip')
+
+      await recomputeAllClusterScores(appDb)
+      const visible = appDb.queryClusters({ limit: 20 })
+      const laxCard = visible.find((c) => c.representativeTitle.includes('M5 earthquake'))
+      const slowCard = visible.find((c) => c.representativeTitle.includes('Cascadia subduction'))
+      const epiCard = visible.find((c) => c.representativeTitle.includes('Hellenistic decree'))
+
+      expect(laxCard).toBeDefined()
+      expect(laxCard?.primaryTopicId).toBe(seisTopic.id)
+      expect(slowCard).toBeDefined()
+      expect(epiCard).toBeDefined()
+      expect(epiCard?.primaryTopicId).toBe(lingTopic.id)
+    } finally {
+      appDb.db.close()
+    }
+  })
 })
+
+

@@ -1,7 +1,11 @@
 import type { Source, Topic } from '../../shared/types.ts'
 import { discoverFeedsFromUrl, fetchRssSource } from '../connectors/rss.ts'
-import { CLEAN_SOURCE_CATALOG } from '../db/catalog.ts'
+import { CLEAN_SOURCE_CATALOG, GENERIC_BROAD_TAGS } from '../db/catalog.ts'
 import type { AppDatabase } from '../db/database.ts'
+import {
+  DEFAULT_CROSS_ENCODER_MODEL,
+  scorePairsWithCrossEncoder,
+} from '../embeddings/crossEncoder.ts'
 import {
   cosineSimilarity,
   embedTexts,
@@ -139,8 +143,17 @@ export async function runAutonomousDiscovery(
   let probedDomains = 0
 
   // =========================================================================
-  // CHANNEL 1: Semantic Catalog Matching (Embeddings over CLEAN_SOURCE_CATALOG)
+  // CHANNEL 1: Semantic Catalog Matching (Specificity + Cross-Encoder Verified)
   // =========================================================================
+  const topicsNeedingCatalog = topics.filter((t) => {
+    const curatedCount = existingSources.filter(
+      (s) =>
+        s.topicId === t.id &&
+        (s.status === 'active' || s.status === 'pinned')
+    ).length
+    return curatedCount < 3
+  })
+
   const unseenCatalog = CLEAN_SOURCE_CATALOG.filter(
     (entry) =>
       !existingKeys.has(
@@ -151,10 +164,23 @@ export async function runAutonomousDiscovery(
   if (
     embeddingsAvailable &&
     topicVectors.size > 0 &&
+    topicsNeedingCatalog.length > 0 &&
     unseenCatalog.length > 0 &&
     addedSources.length < maxNew
   ) {
     try {
+      const compiledByTopic = new Map(
+        topicsNeedingCatalog.map((t) => [t.id, compileTopicIntent(t)])
+      )
+      const matchesWholePhrase = (haystack: string, phrase: string): boolean => {
+        const clean = phrase.trim().toLowerCase()
+        if (!clean) return false
+        const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+        return new RegExp(`(^|[^a-z0-9])${escaped}([^a-z0-9]|$)`, 'i').test(
+          haystack
+        )
+      }
+
       const catalogTexts = unseenCatalog.map(
         (c) => `${c.name}. Topics: ${c.tags.join(', ')}`
       )
@@ -164,10 +190,12 @@ export async function runAutonomousDiscovery(
         profile.llmConfig
       )
 
-      const rankedCatalog: Array<{
+      const shortlist: Array<{
         entry: (typeof CLEAN_SOURCE_CATALOG)[number]
         topic: Topic
         sim: number
+        hasSpecificTag: boolean
+        docText: string
       }> = []
 
       for (let i = 0; i < unseenCatalog.length; i += 1) {
@@ -176,27 +204,76 @@ export async function runAutonomousDiscovery(
         if (!vec) continue
         let bestTopic: Topic | null = null
         let bestSim = 0
-        for (const t of topics) {
+        let bestSpecificTag = false
+        for (const t of topicsNeedingCatalog) {
           const tVec = topicVectors.get(t.id)
           if (!tVec) continue
+          const compiled = compiledByTopic.get(t.id)!
+          const isNarrowResearch =
+            compiled.intent === 'research' && compiled.hasNarrowFocus
+          const fullBag = `${t.name} ${t.description} ${t.keywords.join(' ')} ${compiled.expandedTopicText}`
+          const hasSpecificTag = entry.tags.some(
+            (tag) =>
+              !GENERIC_BROAD_TAGS.has(tag.toLowerCase()) &&
+              matchesWholePhrase(fullBag, tag)
+          )
+          if (
+            isNarrowResearch &&
+            (entry.broad || !entry.research) &&
+            !hasSpecificTag
+          ) {
+            continue
+          }
           const sim = cosineSimilarity(vec, tVec)
           if (sim > bestSim) {
             bestSim = sim
             bestTopic = t
+            bestSpecificTag = hasSpecificTag
           }
         }
-        if (bestTopic && bestSim >= Math.max(0.38, bestTopic.adaptiveThreshold)) {
-          rankedCatalog.push({
+        if (bestTopic) {
+          shortlist.push({
             entry,
             topic: bestTopic,
             sim: bestSim,
+            hasSpecificTag: bestSpecificTag,
+            docText: catalogTexts[i] ?? entry.name,
           })
         }
       }
 
-      rankedCatalog.sort((a, b) => b.sim - a.sim)
+      shortlist.sort((a, b) => b.sim - a.sim)
+      const topCandidates = shortlist.slice(0, 6)
 
-      for (const match of rankedCatalog) {
+      // Verify candidates without an explicit non-generic tag match via the calibrated
+      // local Cross-Encoder so anisotropic bi-encoder baselines never leak unrelated tech blogs.
+      const needsCeCheck = topCandidates.filter((c) => !c.hasSpecificTag)
+      const ceProbByCandidate = new Map<(typeof topCandidates)[number], number>()
+      if (needsCeCheck.length > 0) {
+        try {
+          const ceModel =
+            profile.embeddingConfig.crossEncoderModel ||
+            DEFAULT_CROSS_ENCODER_MODEL
+          const probs = await scorePairsWithCrossEncoder(
+            needsCeCheck.map((c) => ({
+              query: `${c.topic.name}. ${c.topic.description}`.trim(),
+              document: c.docText,
+            })),
+            ceModel
+          )
+          needsCeCheck.forEach((c, idx) => {
+            ceProbByCandidate.set(c, probs[idx] ?? 0)
+          })
+        } catch {
+          // If Cross-Encoder unavailable, require explicit non-generic tag specificity
+        }
+      }
+
+      const verifiedCatalog = topCandidates.filter(
+        (c) => c.hasSpecificTag || (ceProbByCandidate.get(c) ?? 0) >= 0.65
+      )
+
+      for (const match of verifiedCatalog) {
         if (addedSources.length >= maxNew) break
         const added = appDb.upsertSource({
           connectorType: match.entry.connectorType,
@@ -207,7 +284,7 @@ export async function runAutonomousDiscovery(
           status: 'trial',
           trustScore: 0.58,
           staged,
-          discoveryReason: `Semantic catalog match (${match.sim.toFixed(
+          discoveryReason: `Verified catalog match (${match.sim.toFixed(
             2
           )}) for ${match.topic.name}`,
         })

@@ -40,26 +40,9 @@ import {
   CLEAN_SOURCE_CATALOG,
   DEFAULT_ANTI_INTERESTS,
   DEFAULT_MUTED_TERMS,
+  GENERIC_BROAD_TAGS,
   STARTER_TOPICS,
 } from './catalog.ts'
-
-const GENERIC_BROAD_TAGS = new Set([
-  'ai',
-  'llm',
-  'ml',
-  'research',
-  'software',
-  'engineering',
-  'systems',
-  'science',
-  'tech',
-  'technology',
-  'startup',
-  'essay',
-  'open source',
-  'papers',
-  'news',
-])
 
 export class AppDatabase {
   public readonly db: DatabaseSync
@@ -698,14 +681,11 @@ export class AppDatabase {
         let facetOverlap = 0
         let broadOverlap = 0
         for (const tag of entry.tags) {
-          if (
-            facetBag &&
-            !GENERIC_BROAD_TAGS.has(tag.toLowerCase()) &&
-            matchesWholePhrase(facetBag, tag)
-          ) {
+          const isGeneric = GENERIC_BROAD_TAGS.has(tag.toLowerCase())
+          if (facetBag && !isGeneric && matchesWholePhrase(facetBag, tag)) {
             facetOverlap += 1
           }
-          if (matchesWholePhrase(fullBag, tag)) {
+          if (!isGeneric && matchesWholePhrase(fullBag, tag)) {
             broadOverlap += 1
           }
         }

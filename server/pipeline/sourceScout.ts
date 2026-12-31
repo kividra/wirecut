@@ -18,6 +18,10 @@ import { discoverFeedsFromUrl } from '../connectors/rss.ts'
 import { cleanHttpFetch } from '../connectors/types.ts'
 import type { AppDatabase } from '../db/database.ts'
 import {
+  DEFAULT_CROSS_ENCODER_MODEL,
+  scorePairsWithCrossEncoder,
+} from '../embeddings/crossEncoder.ts'
+import {
   cosineSimilarity,
   embedTexts,
   getEmbeddingModelId,
@@ -30,7 +34,7 @@ import {
   type WebSearchCallResult,
 } from '../llm/adapter.ts'
 import { assertSafeOutboundUrl } from '../security.ts'
-import { buildTopicEmbeddingText } from './ranker.ts'
+import { buildTopicEmbeddingText, MAX_CURATED_AGE_DAYS } from './ranker.ts'
 import { compileTopicIntent } from './topicCompiler.ts'
 
 /**
@@ -65,7 +69,7 @@ export const BLOCKED_SCOUT_HOSTS = new Set([
 ])
 
 const MAX_RSS_POSTS_PER_MONTH = 45
-const MAX_RSS_SILENT_DAYS = 240
+const MAX_RSS_SILENT_DAYS = MAX_CURATED_AGE_DAYS
 
 const EpistemicRoleSchema = z.enum([
   'primary_practitioner',
@@ -356,8 +360,8 @@ function buildPass1Prompts(ctx: BuiltScoutContext): {
 Your goal is to use LIVE WEB SEARCH to find PROFOUND, PRIMARY, non-obvious open-web sources — NOT SEO listicles, NOT pop-tech journalism, and NOT generic news aggregators.
 
 STRICT QUALITY RULES:
-1. Prefer primary minds, active researchers, staff/principal engineers, independent Substacks/personal blogs, research labs, technical YouTube channels, open Bluesky practitioner accounts, foundational GitHub repo release streams, and specialist communities (Lobsters tags, niche subreddits, targeted ArXiv categories).
-2. NEVER recommend mass tech news mills or content farms: TechCrunch, The Verge, Wired, VentureBeat, Forbes, Business Insider, Mashable, Medium generic, Towards Data Science, Dev.to, HackerNoon, Analytics Vidhya, GeeksforGeeks, KDnuggets, Google News, or press-release wires.
+1. Prefer primary minds, active researchers, staff/principal engineers, independent Substacks/personal blogs, research labs, technical YouTube channels, open Bluesky practitioner accounts, foundational GitHub repo release streams, and specialist communities (Lobsters tags, niche subreddits, targeted ArXiv categories). Only recommend an ArXiv category if that category actively publishes papers in the user's discipline (never force non-ArXiv fields like archaeology, law, or history into unrelated categories such as physics.soc-ph).
+2. NEVER recommend mass tech news mills or content farms: TechCrunch, The Verge, Wired, VentureBeat, Forbes, Business Insider, Mashable, Medium generic, Towards Data Science, Dev.to, HackerNoon, Analytics Vidhya, GeeksforGeeks, KDnuggets, Google News, or press-release wires. Also avoid agency-wide or university-wide general newsroom feeds (e.g. an entire agency's catch-all press feed) when only a tiny fraction of posts cover the user's discipline; prefer division/lab-specific feeds, specialist journals, or practitioner publications.
 3. Cover ALL 4 epistemic roles across your shortlist so the reader has zero blindspots:
    - "primary_practitioner": individual builders/practitioners writing first-hand technical essays, post-mortems, or lab notes
    - "research_frontier": active research groups, faculty/researcher blogs, or targeted ArXiv category/author streams
@@ -821,13 +825,104 @@ export async function verifyAndAuditScoutCandidate(
           ? antiSims.reduce((s, v) => s + v, 0) / antiSims.length
           : 0
 
+      const mutedHitInSamples =
+        ctx.mutedTerms.length > 0 &&
+        sampleItems.slice(0, 5).some((it) => {
+          const hay = `${it.title} ${it.snippet || ''}`.toLowerCase()
+          return ctx.mutedTerms.some((m) => m.trim().length >= 3 && hay.includes(m.trim().toLowerCase()))
+        })
+
       semanticAlignment = Number(topTopicScore.toFixed(3))
-      if (antiVector && meanAntiSim > topTopicScore + 0.08) {
+      if (mutedHitInSamples || (antiVector && meanAntiSim > topTopicScore + 0.12)) {
         antiInterestWarning =
           'Recent posts overlap with your anti-interests — review sample titles before adding.'
       }
     } catch {
       // Non-fatal if embeddings unavailable
+    }
+  }
+
+  // Guard against mismatched broad category feeds (e.g. an unrelated ArXiv category)
+  // or sub-page URLs whose RSS autodiscovery silently fell back to a site-wide root feed (/feed).
+  const isBroadCategoryConnector =
+    resolved.connectorType === 'arxiv' ||
+    resolved.connectorType === 'reddit' ||
+    resolved.connectorType === 'lobsters'
+  let isRootFallbackRss = false
+  if (resolved.connectorType === 'rss') {
+    try {
+      const sitePathDepth = new URL(raw.siteUrl).pathname
+        .split('/')
+        .filter(Boolean).length
+      const feedPath = new URL(resolved.urlOrQuery).pathname
+        .toLowerCase()
+        .replace(/\/+$/, '')
+      const isGenericRootFeed =
+        feedPath === '/feed' ||
+        feedPath === '/rss' ||
+        feedPath === '/rss.xml' ||
+        feedPath === '/atom.xml' ||
+        feedPath === '/news/rss.xml' ||
+        feedPath === '/news-events/news/rss.xml'
+      isRootFallbackRss = sitePathDepth >= 2 && isGenericRootFeed
+    } catch {
+      isRootFallbackRss = false
+    }
+  }
+
+  if ((isBroadCategoryConnector || isRootFallbackRss) && bestMatchedTopic) {
+    const topicTerms = Array.from(
+      new Set(
+        `${bestMatchedTopic.name} ${bestMatchedTopic.keywords.join(' ')}`
+          .toLowerCase()
+          .split(/[^a-z0-9]+/)
+          .filter((w) => w.length >= 5)
+      )
+    )
+    const sampleCorpus = sampleItems
+      .slice(0, 8)
+      .map((it) => `${it.title} ${it.snippet || ''}`)
+      .join(' ')
+      .toLowerCase()
+    const hasLexicalHit = topicTerms.some((term) => sampleCorpus.includes(term))
+
+    if (!hasLexicalHit && topicTerms.length > 0) {
+      let maxCeProb: number | null = null
+      try {
+        const profile = appDb.getProfile()
+        const ceModel =
+          profile.embeddingConfig.crossEncoderModel ||
+          DEFAULT_CROSS_ENCODER_MODEL
+        const query = `${bestMatchedTopic.name}. ${bestMatchedTopic.description}`.trim()
+        const probs = await scorePairsWithCrossEncoder(
+          sampleItems.slice(0, 5).map((it) => ({
+            query,
+            document: `${it.title}. ${(it.snippet || '').slice(0, 220)}`,
+          })),
+          ceModel
+        )
+        maxCeProb = probs.length > 0 ? Math.max(...probs) : null
+      } catch {
+        // Non-fatal if Cross-Encoder unavailable
+      }
+
+      if (maxCeProb !== null && maxCeProb < 0.12) {
+        return baseResult({
+          connectorType: resolved.connectorType,
+          name: resolved.name,
+          urlOrQuery: resolved.urlOrQuery,
+          siteUrl: resolved.siteUrl,
+          status: 'rejected_low_quality',
+          verifiedPostsPerMonth: postsPerMonth,
+          daysSinceLatestPost: daysSinceLatest,
+          verifiedAvgWords,
+          sampleTitles: sampleItems.slice(0, 3).map((it) => it.title),
+          semanticAlignment,
+          rejectionReason: isRootFallbackRss
+            ? 'Resolved to a site-wide root feed whose recent posts do not cover your topic.'
+            : 'Recent items in this category feed do not appear to cover your topic.',
+        })
+      }
     }
   }
 

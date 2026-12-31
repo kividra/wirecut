@@ -22,6 +22,7 @@ function isPrivateIpv4(ip: string): boolean {
   if (num === null) return true
   const a = (num >>> 24) & 0xff
   const b = (num >>> 16) & 0xff
+  const c = (num >>> 8) & 0xff
 
   if (a === 0) return true // 0.0.0.0/8 (this network)
   if (a === 10) return true // 10.0.0.0/8 (RFC1918)
@@ -30,7 +31,7 @@ function isPrivateIpv4(ip: string): boolean {
   if (a === 169 && b === 254) return true // 169.254.0.0/16 (link-local / cloud metadata)
   if (a === 172 && b >= 16 && b <= 31) return true // 172.16.0.0/12 (RFC1918)
   if (a === 192 && b === 168) return true // 192.168.0.0/16 (RFC1918)
-  if (a === 192 && b === 0) return true // 192.0.0.0/24 & 192.0.2.0/24
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true // 192.0.0.0/24 & 192.0.2.0/24
   if (a === 198 && (b === 18 || b === 19)) return true // 198.18.0.0/15 (benchmarking)
   if (a >= 224) return true // 224.0.0.0/4 multicast & 240.0.0.0/4 reserved
   return false
