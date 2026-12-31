@@ -48,6 +48,7 @@ Section "Install" SecInstall
   Pop $0
   Pop $1
   ClearErrors
+  Sleep 600
 
   SetOutPath "$INSTDIR"
 

@@ -1368,9 +1368,10 @@ describe('Wirecut Core Pipeline & API', () => {
       const ownedSource = json.sources[0]
       expect(ownedSource).toBeDefined()
 
-      // Upserting the same topic name again (different case) must NOT create a duplicate
+      // Upserting the same topic name again (different case) must NOT create a duplicate OR overwrite casing
       appDb.upsertTopic({ name: 'OIL PAINTING', description: 'Updated desc', enabled: true })
       expect(appDb.listTopics()).toHaveLength(1)
+      expect(appDb.listTopics()[0].name).toBe('Oil Painting')
 
       // Ingest a story under that topic and verify it appears in the stream
       ingestSourceItems(appDb, appDb.getSourceById(ownedSource.id)!, [
@@ -1383,6 +1384,15 @@ describe('Wirecut Core Pipeline & API', () => {
         },
       ])
       expect(appDb.queryClusters({})).toHaveLength(1)
+
+      // Downvote followed by Undo must immediately restore score & visibility
+      const story = appDb.queryClusters({})[0]
+      appDb.recordClusterInteraction(story.id, { feedback: -1 })
+      appDb.db.prepare('UPDATE clusters SET tier1_score = -20, final_score = 0 WHERE id = ?').run(story.id)
+      const undone = appDb.recordClusterInteraction(story.id, { feedback: 0 })
+      expect(undone?.feedback).toBe(0)
+      expect(undone?.finalScore).toBeGreaterThanOrEqual(45)
+      expect(appDb.queryClusters({}).some((c) => c.id === story.id)).toBe(true)
 
       // Pausing the topic immediately hides its stories and pauses its unpinned sources
       appDb.upsertTopic({ id: topicId, name: 'Oil Painting', description: 'Updated desc', enabled: false })

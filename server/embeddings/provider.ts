@@ -188,7 +188,7 @@ async function runLocalOnnxEmbedding(
   const profile = resolveLocalModelProfile(model)
   const prefix = role === 'query' ? profile.queryPrefix : profile.documentPrefix
   const results: Float32Array[] = []
-  const batchSize = profile.batchSize
+  const batchSize = Math.min(4, profile.batchSize)
 
   for (let i = 0; i < texts.length; i += batchSize) {
     const slice = texts
@@ -205,7 +205,7 @@ async function runLocalOnnxEmbedding(
       )
     }
     if (i + batchSize < texts.length) {
-      await new Promise<void>((resolve) => setImmediate(resolve))
+      await new Promise<void>((resolve) => setTimeout(resolve, 10))
     }
   }
   return results

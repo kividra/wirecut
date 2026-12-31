@@ -66,45 +66,53 @@ export function OnboardingModal({
   const [antiText, setAntiText] = useState(antiInterestsText)
   const [submitting, setSubmitting] = useState(false)
   const [submitError, setSubmitError] = useState<string | null>(null)
+  const [customNotice, setCustomNotice] = useState<string | null>(null)
 
   const mergeDraftTopic = (
     list: typeof draftTopics,
     rawName: string,
     rawDesc: string
-  ) => {
+  ): { next: typeof draftTopics; existingName: string | null } => {
     const cleanName = rawName.trim()
-    if (!cleanName) return list
+    if (!cleanName) return { next: list, existingName: null }
     const cleanDesc = rawDesc.trim() || cleanName
     const key = cleanName.toLowerCase()
     const existingIdx = list.findIndex(
       (t) => t.name.trim().toLowerCase() === key
     )
     if (existingIdx >= 0) {
-      return list.map((t, i) =>
-        i === existingIdx
-          ? {
-              ...t,
-              name: cleanName,
-              description: rawDesc.trim() ? cleanDesc : t.description,
-              enabled: true,
-            }
-          : t
-      )
+      const existingName = list[existingIdx].name
+      return {
+        existingName,
+        next: list.map((t, i) =>
+          i === existingIdx
+            ? {
+                ...t,
+                description: rawDesc.trim() ? cleanDesc : t.description,
+                enabled: true,
+              }
+            : t
+        ),
+      }
     }
-    return [
-      ...list,
-      {
-        id: undefined,
-        name: cleanName,
-        description: cleanDesc,
-        enabled: true,
-        weight: 1.15,
-      },
-    ]
+    return {
+      existingName: null,
+      next: [
+        ...list,
+        {
+          id: undefined,
+          name: cleanName,
+          description: cleanDesc,
+          enabled: true,
+          weight: 1.15,
+        },
+      ],
+    }
   }
 
   const toggleTopic = (idx: number) => {
     setSubmitError(null)
+    setCustomNotice(null)
     setDraftTopics((prev) =>
       prev.map((t, i) => (i === idx ? { ...t, enabled: !t.enabled } : t))
     )
@@ -119,7 +127,11 @@ export function OnboardingModal({
       return
     }
     setSubmitError(null)
-    setDraftTopics((prev) => mergeDraftTopic(prev, clean, customDesc))
+    const { next, existingName } = mergeDraftTopic(draftTopics, clean, customDesc)
+    setDraftTopics(next)
+    setCustomNotice(
+      existingName ? `“${existingName}” is already in your list — enabled.` : null
+    )
     setCustomName('')
     setCustomDesc('')
   }
@@ -133,7 +145,7 @@ export function OnboardingModal({
       return
     }
     const finalTopics = pendingName
-      ? mergeDraftTopic(draftTopics, pendingName, customDesc)
+      ? mergeDraftTopic(draftTopics, pendingName, customDesc).next
       : draftTopics
 
     if (!finalTopics.some((t) => t.enabled)) {
@@ -149,6 +161,7 @@ export function OnboardingModal({
 
     setSubmitting(true)
     setSubmitError(null)
+    setCustomNotice(null)
     try {
       await onComplete({
         antiInterestsText: antiText,
@@ -176,29 +189,29 @@ export function OnboardingModal({
           id="onboarding-heading"
           style={{
             fontFamily: 'var(--font-serif)',
-            fontSize: '1.75rem',
+            fontSize: '1.65rem',
             fontWeight: 500,
-            margin: '0 0 8px',
+            margin: '0 0 6px',
           }}
         >
           Shape your personal stream
         </h2>
         <p
           style={{
-            margin: '0 0 20px',
-            fontSize: '0.9rem',
+            margin: '0 0 16px',
+            fontSize: '0.88rem',
             color: 'var(--ink-secondary)',
           }}
         >
           Confirm your starter domains (or add custom interests). Wirecut
-          already pulls from clean RSS, Hacker News, Lobsters, Reddit, GitHub,
+          pulls from clean RSS, Hacker News, Lobsters, Reddit, GitHub,
           Bluesky, and ArXiv feeds on a trial &amp; auto-decay basis.
         </p>
 
         <form onSubmit={handleFinish} className="form-grid">
           <div>
             <span className="field-label">Active Interest Domains</span>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               {draftTopics.map((t, idx) => (
                 <label
                   key={t.id ?? `draft-${idx}-${t.name.toLowerCase()}`}
@@ -206,7 +219,7 @@ export function OnboardingModal({
                     display: 'flex',
                     alignItems: 'flex-start',
                     gap: 10,
-                    padding: '10px 12px',
+                    padding: '8px 12px',
                     borderRadius: 8,
                     border: '1px solid var(--border-subtle)',
                     background: t.enabled
@@ -222,12 +235,12 @@ export function OnboardingModal({
                     style={{ marginTop: 3 }}
                   />
                   <div>
-                    <div style={{ fontWeight: 600, fontSize: '0.9rem' }}>
+                    <div style={{ fontWeight: 600, fontSize: '0.88rem' }}>
                       {t.name}
                     </div>
                     <div
                       style={{
-                        fontSize: '0.81rem',
+                        fontSize: '0.79rem',
                         color: 'var(--ink-secondary)',
                       }}
                     >
@@ -252,13 +265,13 @@ export function OnboardingModal({
             <div
               style={{
                 display: 'grid',
-                gridTemplateColumns: '1fr 1.3fr auto',
+                gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1.25fr) auto',
                 gap: 8,
               }}
             >
               <input
                 className="text-input"
-                placeholder="Topic (e.g. Zig & Compilers)"
+                placeholder="e.g. Zig & Compilers"
                 value={customName}
                 onChange={(e) => setCustomName(e.target.value)}
               />
@@ -276,6 +289,17 @@ export function OnboardingModal({
                 Add
               </button>
             </div>
+            {customNotice && (
+              <div
+                style={{
+                  marginTop: 6,
+                  fontSize: '0.78rem',
+                  color: 'var(--ink-secondary)',
+                }}
+              >
+                {customNotice}
+              </div>
+            )}
           </div>
 
           <div>
@@ -784,7 +808,13 @@ export function SettingsModal({
               </HelpTip>
             </span>
             <div className="form-grid">
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'minmax(170px, 0.85fr) minmax(0, 1.35fr)',
+                  gap: 10,
+                }}
+              >
                 <div>
                   <label htmlFor="emb-provider-select" className="field-label">
                     Embedding Provider

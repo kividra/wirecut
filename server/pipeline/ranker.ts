@@ -781,6 +781,17 @@ export async function recomputeAllClusterScores(
 
   // Pass 7b: Apply spread-aware Layer A UCB1 bonus to ungated unvoted stories & persist
   appDb.transaction(() => {
+    // Re-read live enabled topic IDs inside the write transaction so a topic deleted
+    // or paused while async embeddings were running never violates the FK constraint.
+    const liveEnabledTopicIds = new Set(
+      appDb
+        .listTopics()
+        .filter((t) => t.enabled)
+        .map((t) => t.id)
+    )
+    const liveFeedbackStmt = appDb.db.prepare(
+      'SELECT feedback FROM clusters WHERE id = ?'
+    )
     const updateStmt = appDb.db.prepare(
       `UPDATE clusters
        SET primary_topic_id = ?, semantic_score = ?, is_gated = ?, tier1_score = ?, final_score = ?
@@ -788,6 +799,13 @@ export async function recomputeAllClusterScores(
     )
 
     for (const { d, isGated, learnedScore } of evaluated) {
+      const liveRow = liveFeedbackStmt.get(d.id) as
+        | { feedback: number }
+        | undefined
+      if (!liveRow || Number(liveRow.feedback ?? 0) !== d.feedback) {
+        continue
+      }
+
       let ucbDelta = 0
       if (
         isGated === 0 &&
@@ -842,10 +860,19 @@ export async function recomputeAllClusterScores(
       const reportedSemantic =
         d.crossEncoderProb !== null ? d.crossEncoderProb : d.rawSemantic
 
+      const topicStillLive = Boolean(
+        d.bestTopic && liveEnabledTopicIds.has(d.bestTopic.id)
+      )
+      const finalTopicId = isGated === 0 && topicStillLive ? d.bestTopic!.id : null
+      const finalGated =
+        isGated === 0 && d.bestTopic && !topicStillLive && d.feedback !== 1 && !d.saved
+          ? 1
+          : isGated
+
       updateStmt.run(
-        isGated === 0 && d.bestTopic ? d.bestTopic.id : null,
+        finalTopicId,
         Number(Math.max(0, reportedSemantic).toFixed(4)),
-        isGated,
+        finalGated,
         Number(tier1.toFixed(2)),
         finalScore,
         d.id

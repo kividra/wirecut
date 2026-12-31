@@ -600,6 +600,23 @@ export default function App() {
     setReaderCluster((prev) => (prev && prev.id === updated.id ? updated : prev))
   }, [])
 
+  const interactQueueRef = useRef<Map<string, Promise<void>>>(new Map())
+
+  const enqueueClusterInteract = useCallback(
+    (clusterId: string, fn: () => Promise<void>): Promise<void> => {
+      const prev = interactQueueRef.current.get(clusterId) ?? Promise.resolve()
+      const next = prev.catch(() => undefined).then(fn)
+      interactQueueRef.current.set(clusterId, next)
+      void next.finally(() => {
+        if (interactQueueRef.current.get(clusterId) === next) {
+          interactQueueRef.current.delete(clusterId)
+        }
+      })
+      return next
+    },
+    []
+  )
+
   const handleInteract = useCallback(
     async (
       clusterId: string,
@@ -625,46 +642,69 @@ export default function App() {
         }
       }
 
-      try {
-        const res = await api.interactCluster(clusterId, action)
-        patchClusterInState(res.cluster)
-        setSources(res.sources)
-        if (res.topics) setTopics(res.topics)
-        if (activeView === 'saved' && action.toggleSaved && !res.cluster.savedAt) {
-          setStreamClusters((prev) => prev.filter((c) => c.id !== clusterId))
-        }
-        if (action.feedback === -1) {
-          pushToast('Story hidden', {
-            actionLabel: 'Undo',
-            onAction: () => {
-              void api
-                .interactCluster(clusterId, { feedback: 0 })
-                .then((undoRes) => {
-                  clusterPoolRef.current.set(undoRes.cluster.id, undoRes.cluster)
-                  streamCacheRef.current.clear()
-                  setSources(undoRes.sources)
-                  if (undoRes.topics) setTopics(undoRes.topics)
-                  void loadStream()
+      if (action.feedback === -1) {
+        const snapshot = prevCluster
+          ? { ...prevCluster, feedback: 0 as FeedbackValue }
+          : null
+        pushToast('Story hidden', {
+          actionLabel: 'Undo',
+          onAction: () => {
+            if (snapshot) {
+              clusterPoolRef.current.set(snapshot.id, snapshot)
+              setStreamClusters((prev) =>
+                prev.some((c) => c.id === snapshot.id)
+                  ? prev.map((c) => (c.id === snapshot.id ? snapshot : c))
+                  : [snapshot, ...prev]
+              )
+            }
+            void enqueueClusterInteract(clusterId, async () => {
+              try {
+                const undoRes = await api.interactCluster(clusterId, {
+                  feedback: 0,
                 })
-                .catch(() => {
-                  pushToast('Could not undo', { variant: 'error' })
-                })
-            },
-          })
-        }
-      } catch (err) {
-        if (prevCluster) {
-          clusterPoolRef.current.set(prevCluster.id, prevCluster)
-          streamCacheRef.current.clear()
-          void loadStream()
-        }
-        pushToast(
-          err instanceof Error ? err.message : 'Action failed',
-          { variant: 'error' }
-        )
+                invalidateStreamCache()
+                setSources(undoRes.sources)
+                if (undoRes.topics) setTopics(undoRes.topics)
+                await loadStream()
+              } catch {
+                pushToast('Could not undo', { variant: 'error' })
+              }
+            })
+          },
+        })
       }
+
+      await enqueueClusterInteract(clusterId, async () => {
+        try {
+          const res = await api.interactCluster(clusterId, action)
+          patchClusterInState(res.cluster)
+          setSources(res.sources)
+          if (res.topics) setTopics(res.topics)
+          if (activeView === 'saved' && action.toggleSaved && !res.cluster.savedAt) {
+            setStreamClusters((prev) => prev.filter((c) => c.id !== clusterId))
+          }
+        } catch (err) {
+          if (prevCluster) {
+            clusterPoolRef.current.set(prevCluster.id, prevCluster)
+            streamCacheRef.current.clear()
+            void loadStream()
+          }
+          pushToast(
+            err instanceof Error ? err.message : 'Action failed',
+            { variant: 'error' }
+          )
+        }
+      })
     },
-    [activeView, patchClusterInState, streamClusters, pushToast, loadStream]
+    [
+      activeView,
+      enqueueClusterInteract,
+      patchClusterInState,
+      streamClusters,
+      pushToast,
+      invalidateStreamCache,
+      loadStream,
+    ]
   )
 
   const handleOpenReader = useCallback(
@@ -690,37 +730,58 @@ export default function App() {
 
   const toggleTheme = async () => {
     if (!profile) return
-    const prevProfile = profile
-    const nextTheme = profile.uiPrefs.theme === 'dark' ? 'light' : 'dark'
-    const optimistic: UserProfile = {
-      ...profile,
-      uiPrefs: { ...profile.uiPrefs, theme: nextTheme },
-    }
-    setProfile(optimistic)
+    const prevTheme = profile.uiPrefs.theme
+    const nextTheme = prevTheme === 'dark' ? 'light' : 'dark'
+    setProfile((prev) =>
+      prev ? { ...prev, uiPrefs: { ...prev.uiPrefs, theme: nextTheme } } : prev
+    )
     try {
-      const res = await api.updateProfile({ uiPrefs: optimistic.uiPrefs })
-      setProfile(res.profile)
+      const res = await api.updateProfile({
+        uiPrefs: { theme: nextTheme } as UserProfile['uiPrefs'],
+      })
+      setProfile((prev) =>
+        prev
+          ? {
+              ...prev,
+              uiPrefs: { ...prev.uiPrefs, theme: res.profile.uiPrefs.theme },
+            }
+          : res.profile
+      )
     } catch {
-      setProfile(prevProfile)
+      setProfile((prev) =>
+        prev ? { ...prev, uiPrefs: { ...prev.uiPrefs, theme: prevTheme } } : prev
+      )
       pushToast('Could not save theme preference', { variant: 'error' })
     }
   }
 
   const toggleDensity = async () => {
     if (!profile) return
-    const prevProfile = profile
-    const nextDensity =
-      profile.uiPrefs.density === 'compact' ? 'comfortable' : 'compact'
-    const optimistic: UserProfile = {
-      ...profile,
-      uiPrefs: { ...profile.uiPrefs, density: nextDensity },
-    }
-    setProfile(optimistic)
+    const prevDensity = profile.uiPrefs.density
+    const nextDensity = prevDensity === 'compact' ? 'comfortable' : 'compact'
+    setProfile((prev) =>
+      prev
+        ? { ...prev, uiPrefs: { ...prev.uiPrefs, density: nextDensity } }
+        : prev
+    )
     try {
-      const res = await api.updateProfile({ uiPrefs: optimistic.uiPrefs })
-      setProfile(res.profile)
+      const res = await api.updateProfile({
+        uiPrefs: { density: nextDensity } as UserProfile['uiPrefs'],
+      })
+      setProfile((prev) =>
+        prev
+          ? {
+              ...prev,
+              uiPrefs: { ...prev.uiPrefs, density: res.profile.uiPrefs.density },
+            }
+          : res.profile
+      )
     } catch {
-      setProfile(prevProfile)
+      setProfile((prev) =>
+        prev
+          ? { ...prev, uiPrefs: { ...prev.uiPrefs, density: prevDensity } }
+          : prev
+      )
       pushToast('Could not save density preference', { variant: 'error' })
     }
   }
@@ -901,6 +962,12 @@ export default function App() {
   }, [topics])
   const trialSourcesCount = useMemo(
     () => sources.filter((s) => s.status === 'trial').length,
+    [sources]
+  )
+  const establishedSourcesCount = useMemo(
+    () =>
+      sources.filter((s) => s.status === 'pinned' || s.status === 'active')
+        .length,
     [sources]
   )
   const activeSources = useMemo(
@@ -1220,7 +1287,7 @@ export default function App() {
                     ? `${streamClusters.length} saved`
                     : activeView === 'topics'
                     ? `${enabledTopics.length} active topics`
-                    : `${activeSourcesCount} active · ${trialSourcesCount} trial`}
+                    : `${establishedSourcesCount} active · ${trialSourcesCount} trial`}
                 </div>
               )}
             </div>
@@ -1562,14 +1629,27 @@ export default function App() {
               topics={topics}
               profile={profile}
               onSaveTopic={async (input) => {
-                const res = await api.saveTopic(input)
-                setTopics(res.topics)
-                setSources(res.sources)
-                if (res.stagedSummary) setStagedSummary(res.stagedSummary)
-                if (input.enabled === false && selectedTopicId === input.id) {
-                  setSelectedTopicId('')
+                const prevTopics = topics
+                if (input.id && input.enabled !== undefined) {
+                  setTopics((prev) =>
+                    prev.map((t) =>
+                      t.id === input.id ? { ...t, enabled: Boolean(input.enabled) } : t
+                    )
+                  )
+                  if (input.enabled === false && selectedTopicId === input.id) {
+                    setSelectedTopicId('')
+                  }
                 }
-                invalidateStreamCache()
+                try {
+                  const res = await api.saveTopic(input)
+                  setTopics(res.topics)
+                  setSources(res.sources)
+                  if (res.stagedSummary) setStagedSummary(res.stagedSummary)
+                  invalidateStreamCache()
+                } catch (err) {
+                  setTopics(prevTopics)
+                  throw err
+                }
               }}
               onUpdateTopicColor={async (id, color) => {
                 setTopics((prev) =>
@@ -1671,31 +1751,32 @@ export default function App() {
           </div>
 
           <div className="x-topic-list">
-            {enabledTopics.map((topic) => {
-              const palette = getTopicPalette(topic.name, topic.color)
-              const isSelected =
-                activeView === 'stream' && selectedTopicId === topic.id
-              return (
-                <button
-                  key={topic.id}
-                  type="button"
-                  className={`x-topic-row ${isSelected ? 'active' : ''}`}
-                  onClick={() => {
-                    setSelectedTopicId(isSelected ? '' : topic.id)
-                    setActiveView('stream')
-                  }}
-                >
-                  <span className="x-topic-row-left">
-                    <span
-                      className="topic-dot"
-                      style={{ backgroundColor: palette.dot }}
-                    />
-                    <span className="x-topic-row-name">{topic.name}</span>
-                  </span>
-                  {isSelected && <Check size={14} className="x-topic-check" />}
-                </button>
-              )
-            })}
+            {profile.onboardingCompleted &&
+              enabledTopics.map((topic) => {
+                const palette = getTopicPalette(topic.name, topic.color)
+                const isSelected =
+                  activeView === 'stream' && selectedTopicId === topic.id
+                return (
+                  <button
+                    key={topic.id}
+                    type="button"
+                    className={`x-topic-row ${isSelected ? 'active' : ''}`}
+                    onClick={() => {
+                      setSelectedTopicId(isSelected ? '' : topic.id)
+                      setActiveView('stream')
+                    }}
+                  >
+                    <span className="x-topic-row-left">
+                      <span
+                        className="topic-dot"
+                        style={{ backgroundColor: palette.dot }}
+                      />
+                      <span className="x-topic-row-name">{topic.name}</span>
+                    </span>
+                    {isSelected && <Check size={14} className="x-topic-check" />}
+                  </button>
+                )
+              })}
           </div>
         </section>
 
@@ -1706,14 +1787,20 @@ export default function App() {
               aria-hidden="true"
             />
             <span>
-              {syncing
+              {!profile.onboardingCompleted
+                ? 'Choose topics to start'
+                : syncing
                 ? 'Syncing…'
                 : profile.lastSyncAt
                 ? `Synced ${formatRelativeTime(profile.lastSyncAt)} ago`
                 : 'Sync queued'}
             </span>
-            <span className="meta-sep">·</span>
-            <span>{activeSourcesCount} sources</span>
+            {profile.onboardingCompleted && (
+              <>
+                <span className="meta-sep">·</span>
+                <span>{activeSourcesCount} sources</span>
+              </>
+            )}
           </div>
 
           <div className="x-footer-links">

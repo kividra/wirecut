@@ -221,85 +221,87 @@ export function SourcesManagerView({
 
   return (
     <div>
-      <header className="edition-header">
-        <div
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 12,
+          flexWrap: 'wrap',
+          marginBottom: 14,
+        }}
+      >
+        <p
           style={{
-            display: 'flex',
-            alignItems: 'flex-start',
-            justifyContent: 'space-between',
-            gap: 12,
-            flexWrap: 'wrap',
+            margin: 0,
+            fontSize: '0.84rem',
+            color: 'var(--ink-secondary)',
+            flex: '1 1 260px',
           }}
         >
-          <div>
-            <div className="edition-eyebrow">Trial &amp; Auto-Decay Registry</div>
-            <h1 className="edition-title">Clean Sources ({sources.length})</h1>
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 4 }}>
-            <input
-              ref={opmlInputRef}
-              type="file"
-              accept=".opml,.xml,text/xml,application/xml"
-              style={{ display: 'none' }}
-              onChange={(e) => void handleOpmlFileChange(e)}
-            />
-            <button
-              type="button"
-              className="btn-secondary"
-              disabled={importingOpml}
-              onClick={() => opmlInputRef.current?.click()}
-              title="Import RSS/Atom subscriptions from an OPML 2.0 file"
-              style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.82rem' }}
-            >
-              <Upload size={14} />
-              {importingOpml ? 'Importing…' : 'Import OPML'}
-            </button>
-            <a
-              href="/api/sources/opml"
-              download="wirecut-subscriptions.opml"
-              className="btn-secondary"
-              title="Export your RSS subscriptions as an OPML 2.0 file"
-              style={{
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 6,
-                fontSize: '0.82rem',
-                textDecoration: 'none',
-              }}
-            >
-              <Download size={14} />
-              Export OPML
-            </a>
-          </div>
-        </div>
-        <p className="edition-overview">
-          New topic feeds start on <strong>Trial</strong>. Upvoting and saving
-          stories promotes high-signal feeds to <strong>Active</strong>; ignored or
-          downvoted trial feeds automatically decay so noise never accumulates.
+          New topic feeds start on <strong>Trial</strong>; upvoting promotes
+          high-signal feeds to <strong>Active</strong>, while noise decays
+          automatically.
         </p>
-        {opmlStatusMsg && (
-          <div
-            style={{
-              marginTop: 8,
-              fontSize: '0.82rem',
-              color: 'var(--ink-secondary)',
-            }}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <input
+            ref={opmlInputRef}
+            type="file"
+            accept=".opml,.xml,text/xml,application/xml"
+            style={{ display: 'none' }}
+            onChange={(e) => void handleOpmlFileChange(e)}
+          />
+          <button
+            type="button"
+            className="btn btn-sm"
+            disabled={importingOpml}
+            onClick={() => opmlInputRef.current?.click()}
+            title="Import RSS/Atom subscriptions from an OPML 2.0 file"
           >
-            {opmlStatusMsg}
-          </div>
-        )}
-        {actionError && (
-          <div
-            style={{
-              marginTop: 8,
-              fontSize: '0.82rem',
-              color: 'var(--signal-danger)',
-            }}
+            <Upload size={13} />
+            <span>{importingOpml ? 'Importing…' : 'Import OPML'}</span>
+          </button>
+          <a
+            href="/api/sources/opml"
+            download="wirecut-subscriptions.opml"
+            className="btn btn-sm"
+            title="Export your RSS subscriptions as an OPML 2.0 file"
+            style={{ textDecoration: 'none' }}
           >
-            {actionError}
-          </div>
-        )}
-      </header>
+            <Download size={13} />
+            <span>Export OPML</span>
+          </a>
+        </div>
+      </div>
+
+      {opmlStatusMsg && (
+        <div
+          className="panel-card"
+          style={{
+            padding: '10px 14px',
+            marginBottom: 14,
+            fontSize: '0.82rem',
+            color: 'var(--ink-secondary)',
+          }}
+        >
+          {opmlStatusMsg}
+        </div>
+      )}
+
+      {actionError && (
+        <div
+          className="panel-card"
+          style={{
+            padding: '10px 14px',
+            marginBottom: 14,
+            fontSize: '0.82rem',
+            borderColor: 'var(--signal-danger)',
+            color: 'var(--signal-danger)',
+          }}
+        >
+          {actionError}
+        </div>
+      )}
 
       <div
         style={{
@@ -465,7 +467,7 @@ export function SourcesManagerView({
             Add Clean Protocol / Topic Stream
           </h2>
           <form onSubmit={handleAddProtocolQuery} className="form-grid">
-            <div style={{ display: 'grid', gridTemplateColumns: '130px 1fr', gap: 8 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: '155px 1fr', gap: 8 }}>
               <select
                 id="manual-connector-select"
                 className="select-input"
@@ -492,7 +494,7 @@ export function SourcesManagerView({
               />
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 140px', gap: 8 }}>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 155px', gap: 8 }}>
               <input
                 id="manual-source-query"
                 className="text-input"
@@ -601,19 +603,25 @@ export function SourcesManagerView({
                     fontFamily: 'var(--font-mono)',
                     fontSize: '0.74rem',
                     color: 'var(--ink-muted)',
-                    wordBreak: 'break-all',
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    columnGap: 6,
+                    rowGap: 2,
                   }}
                 >
-                  {s.urlOrQuery}
+                  <span style={{ wordBreak: 'break-all' }}>{s.urlOrQuery}</span>
                   {s.lastFetchedAt && (
-                    <> · synced {formatRelativeTime(s.lastFetchedAt)}</>
+                    <span style={{ whiteSpace: 'nowrap' }}>
+                      · synced {formatRelativeTime(s.lastFetchedAt)}
+                    </span>
                   )}
                   {s.stats.itemsFetched > 0 && (
-                    <> · {s.stats.itemsFetched} items</>
+                    <span style={{ whiteSpace: 'nowrap' }}>
+                      · {s.stats.itemsFetched} items
+                    </span>
                   )}
                   {s.stats.lastError && (
                     <span style={{ color: 'var(--signal-danger)' }}>
-                      {' '}
                       · {s.stats.lastError}
                     </span>
                   )}
@@ -646,7 +654,7 @@ export function SourcesManagerView({
                       type="button"
                       className="btn btn-sm"
                       title="Pin source permanently"
-                      onClick={() => handleStatusChange(s.id, 'pinned')}
+                      onClick={() => void handleStatusChange(s.id, 'pinned')}
                     >
                       <Pin size={13} />
                       <span>Pin</span>
@@ -658,7 +666,7 @@ export function SourcesManagerView({
                     <button
                       type="button"
                       className="btn btn-sm"
-                      onClick={() => handleStatusChange(s.id, 'trial')}
+                      onClick={() => void handleStatusChange(s.id, 'trial')}
                       title="Put source on Trial"
                     >
                       <RotateCcw size={13} />
@@ -670,22 +678,20 @@ export function SourcesManagerView({
                       type="button"
                       className="btn btn-ghost btn-sm"
                       title="Mute source"
-                      onClick={() => handleStatusChange(s.id, 'muted')}
+                      onClick={() => void handleStatusChange(s.id, 'muted')}
                     >
                       <VolumeX size={14} />
                     </button>
                   )}
-                  {(s.status === 'muted' || s.status === 'decayed') && (
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-sm"
-                      title="Delete source"
-                      aria-label={`Delete ${s.name}`}
-                      onClick={() => void handleDeleteSource(s.id)}
-                    >
-                      <Trash2 size={14} />
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    title="Delete source"
+                    aria-label={`Delete ${s.name}`}
+                    onClick={() => void handleDeleteSource(s.id)}
+                  >
+                    <Trash2 size={14} />
+                  </button>
                 </div>
               </div>
             </div>

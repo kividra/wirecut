@@ -71,7 +71,7 @@ async function runCrossEncoderScoring(
   if (pairs.length === 0) return []
   const { tokenizer, model } = bundle
   const probs: number[] = []
-  const batchSize = 8
+  const batchSize = 2
 
   for (let i = 0; i < pairs.length; i += batchSize) {
     const slice = pairs.slice(i, i + batchSize)
@@ -88,9 +88,9 @@ async function runCrossEncoderScoring(
     for (let j = 0; j < slice.length; j += 1) {
       probs.push(calibrateCrossEncoderLogit(Number(logits[j] ?? -5)))
     }
-    // Yield to event loop between micro-batches so live /api/stream requests stay <5ms
+    // Yield to event loop between micro-batches so live API requests stay snappy
     if (i + batchSize < pairs.length) {
-      await new Promise<void>((resolve) => setImmediate(resolve))
+      await new Promise<void>((resolve) => setTimeout(resolve, 15))
     }
   }
 

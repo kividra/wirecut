@@ -159,13 +159,17 @@ export function TopicsAndRulesView({
 
   const handleAddTopic = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!name.trim()) return
+    const trimmedName = name.trim()
+    if (!trimmedName) return
+    const existingMatch = topics.find(
+      (t) => t.name.trim().toLowerCase() === trimmedName.toLowerCase()
+    )
     setSavingTopic(true)
     setErrorBanner(null)
     try {
       await onSaveTopic({
-        name: name.trim(),
-        description: description.trim() || name.trim(),
+        name: trimmedName,
+        description: description.trim() || trimmedName,
         weight,
         color: newColor,
         enabled: true,
@@ -178,7 +182,9 @@ export function TopicsAndRulesView({
           .hex
       )
       setSavedBanner(
-        'Topic saved — matching clean feeds & search streams updated.'
+        existingMatch
+          ? `Updated existing topic “${existingMatch.name}” — feeds & ranking refreshed.`
+          : 'Topic added — matching clean feeds & search streams updated.'
       )
       setTimeout(() => setSavedBanner(null), 4000)
     } catch (err) {

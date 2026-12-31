@@ -494,6 +494,13 @@ export class AppDatabase {
       ).c
 
       if (linkedCount < 2) {
+        const hasTopicHn = this.db
+          .prepare(
+            "SELECT id FROM sources WHERE topic_id = ? AND connector_type = 'hackernews' LIMIT 1"
+          )
+          .get(topic.id)
+        if (hasTopicHn) continue
+
         const topTerms =
           topic.keywords.length > 0
             ? topic.keywords.slice(0, 3).join(' OR ')
@@ -775,12 +782,13 @@ export class AppDatabase {
     const cleanName = input.name.trim()
     const cleanDesc = input.description.trim() || cleanName
 
-    // Match by explicit ID first, otherwise deduplicate case-insensitively by topic name
+    let matchedById = false
     let existing = input.id
       ? (this.db
           .prepare('SELECT * FROM topics WHERE id = ?')
           .get(input.id) as Record<string, unknown> | undefined)
       : undefined
+    if (existing) matchedById = true
 
     if (!existing) {
       existing = this.db
@@ -794,11 +802,12 @@ export class AppDatabase {
     }
 
     const id = existing ? String(existing.id) : (input.id ?? crypto.randomUUID())
+    const finalName = existing && !matchedById ? String(existing.name) : cleanName
 
     const keywords =
       input.keywords && input.keywords.length > 0
         ? input.keywords
-        : extractKeywordsFromText(`${cleanName} ${cleanDesc}`)
+        : extractKeywordsFromText(`${finalName} ${cleanDesc}`)
 
     const nextColor =
       input.color !== undefined
@@ -819,7 +828,7 @@ export class AppDatabase {
            WHERE id = ?`
         )
         .run(
-          cleanName,
+          finalName,
           cleanDesc,
           JSON.stringify(keywords),
           input.weight ?? Number(existing.weight),
@@ -1505,19 +1514,40 @@ export class AppDatabase {
 
     this.transaction(() => {
       if (feedbackChanged) {
-        this.db
-          .prepare(
-            `UPDATE clusters
-             SET read_at = ?, saved_at = ?, feedback = ?, feedback_at = ?
-             WHERE id = ?`
+        if (prevFeedback === -1 && nextFeedback === 0) {
+          // Immediately restore score & visibility when undoing a downvote so the UI Undo toast works before async rescore finishes
+          const restoredTier1 =
+            current.tier1Score <= 0
+              ? Math.max(45, current.tier1Score + 80)
+              : current.tier1Score + 80
+          const restoredFinal = Math.max(
+            current.finalScore,
+            Number(restoredTier1.toFixed(2))
           )
-          .run(
-            readAt,
-            savedAt,
-            nextFeedback,
-            nextFeedback === 0 ? null : now,
-            clusterId
-          )
+          this.db
+            .prepare(
+              `UPDATE clusters
+               SET read_at = ?, saved_at = ?, feedback = ?, feedback_at = NULL,
+                   tier1_score = ?, final_score = ?,
+                   is_gated = CASE WHEN primary_topic_id IS NOT NULL THEN 0 ELSE is_gated END
+               WHERE id = ?`
+            )
+            .run(readAt, savedAt, nextFeedback, restoredTier1, restoredFinal, clusterId)
+        } else {
+          this.db
+            .prepare(
+              `UPDATE clusters
+               SET read_at = ?, saved_at = ?, feedback = ?, feedback_at = ?
+               WHERE id = ?`
+            )
+            .run(
+              readAt,
+              savedAt,
+              nextFeedback,
+              nextFeedback === 0 ? null : now,
+              clusterId
+            )
+        }
       } else {
         this.db
           .prepare(
@@ -1591,6 +1621,15 @@ export class AppDatabase {
           // Auto-decay disliked trial sources
           if (source.status === 'trial' && nextTrust < 0.25) {
             nextStatus = 'decayed'
+          }
+          // Restore auto-decayed source back to trial when a downvote is undone
+          if (
+            prevFeedback === -1 &&
+            nextFeedback === 0 &&
+            source.status === 'decayed' &&
+            nextTrust >= 0.25
+          ) {
+            nextStatus = 'trial'
           }
 
           this.db
