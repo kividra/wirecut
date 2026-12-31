@@ -42,186 +42,13 @@ export const DEFAULT_SEARCH_MODELS: Record<LlmProviderType, string> = {
   ollama: 'llama3.2',
 }
 
-export const CURATED_LLM_MODELS: Record<LlmProviderType, LlmModelOption[]> = {
-  none: [],
-  openrouter: [
-    {
-      id: 'google/gemini-2.5-flash:online',
-      label: 'google/gemini-2.5-flash:online',
-      description: 'Fast, low-cost live web search',
-      supportsWebSearch: true,
-      recommended: true,
-    },
-    {
-      id: 'perplexity/sonar-pro',
-      label: 'perplexity/sonar-pro',
-      description: 'Native Perplexity deep search via OpenRouter',
-      supportsWebSearch: true,
-    },
-    {
-      id: 'perplexity/sonar-deep-research',
-      label: 'perplexity/sonar-deep-research',
-      description: 'Multi-query deep web research',
-      supportsWebSearch: true,
-    },
-    {
-      id: 'anthropic/claude-sonnet-4.5:online',
-      label: 'anthropic/claude-sonnet-4.5:online',
-      description: 'High-nuance source vetting with live search',
-      supportsWebSearch: true,
-    },
-    {
-      id: 'openai/gpt-4.1-mini:online',
-      label: 'openai/gpt-4.1-mini:online',
-      description: 'Balanced speed and accuracy',
-      supportsWebSearch: true,
-    },
-  ],
-  gemini: [
-    {
-      id: 'gemini-flash-latest',
-      label: 'gemini-flash-latest',
-      description: 'Fast, economical Gemini Flash with Google Search grounding',
-      supportsWebSearch: true,
-      recommended: true,
-    },
-    {
-      id: 'gemini-helium',
-      label: 'gemini-helium',
-      description: 'High-efficiency Gemini Helium model',
-      supportsWebSearch: true,
-    },
-    {
-      id: 'gemini-pro-latest',
-      label: 'gemini-pro-latest',
-      description: 'Stronger reasoning for specialized research fields',
-      supportsWebSearch: true,
-    },
-    {
-      id: 'gemini-2.5-pro',
-      label: 'gemini-2.5-pro',
-      description: 'Deep synthesis & Google Search grounding',
-      supportsWebSearch: true,
-    },
-    {
-      id: 'gemini-2.5-flash-lite',
-      label: 'gemini-2.5-flash-lite',
-      description: 'Ultra-fast, lowest cost',
-      supportsWebSearch: true,
-    },
-  ],
-  perplexity: [
-    {
-      id: 'sonar-pro',
-      label: 'sonar-pro',
-      description: 'Deep citations & broad live web coverage',
-      supportsWebSearch: true,
-      recommended: true,
-    },
-    {
-      id: 'sonar-deep-research',
-      label: 'sonar-deep-research',
-      description: 'Exhaustive multi-step web search',
-      supportsWebSearch: true,
-    },
-    {
-      id: 'sonar',
-      label: 'sonar',
-      description: 'Fastest & lowest-cost live web search',
-      supportsWebSearch: true,
-    },
-    {
-      id: 'sonar-reasoning-pro',
-      label: 'sonar-reasoning-pro',
-      description: 'Chain-of-thought web search',
-      supportsWebSearch: true,
-    },
-  ],
-  openai: [
-    {
-      id: 'gpt-4o-mini',
-      label: 'gpt-4o-mini',
-      description: 'Fast & economical Responses Web Search',
-      supportsWebSearch: true,
-      recommended: true,
-    },
-    {
-      id: 'gpt-4.1-mini',
-      label: 'gpt-4.1-mini',
-      description: 'Balanced accuracy & web search',
-      supportsWebSearch: true,
-    },
-    {
-      id: 'gpt-4.1',
-      label: 'gpt-4.1',
-      description: 'Strongest general reasoning with web search',
-      supportsWebSearch: true,
-    },
-    {
-      id: 'gpt-4o',
-      label: 'gpt-4o',
-      description: 'High-capability Responses Web Search',
-      supportsWebSearch: true,
-    },
-  ],
-  anthropic: [
-    {
-      id: 'claude-3-5-haiku-latest',
-      label: 'claude-3-5-haiku-latest',
-      description: 'Fast & economical web search tool',
-      supportsWebSearch: true,
-      recommended: true,
-    },
-    {
-      id: 'claude-sonnet-4-5',
-      label: 'claude-sonnet-4-5',
-      description: 'Strong epistemic critique & web search',
-      supportsWebSearch: true,
-    },
-    {
-      id: 'claude-opus-4-1',
-      label: 'claude-opus-4-1',
-      description: 'Maximum depth for niche domains',
-      supportsWebSearch: true,
-    },
-  ],
-  ollama: [
-    {
-      id: 'llama3.2',
-      label: 'llama3.2',
-      description: 'Local Ollama model',
-      supportsWebSearch: false,
-      recommended: true,
-    },
-    {
-      id: 'qwen2.5:14b',
-      label: 'qwen2.5:14b',
-      description: 'Strong local structured JSON output',
-      supportsWebSearch: false,
-    },
-    {
-      id: 'gemma3',
-      label: 'gemma3',
-      description: 'Local Gemma 3 model',
-      supportsWebSearch: false,
-    },
-  ],
-  cheaperinference: [
-    {
-      id: 'gemini-flash-latest',
-      label: 'gemini-flash-latest',
-      description: 'Default custom OpenAI-compatible model',
-      supportsWebSearch: false,
-      recommended: true,
-    },
-    {
-      id: 'gpt-4o-mini',
-      label: 'gpt-4o-mini',
-      description: 'OpenAI-compatible fast model',
-      supportsWebSearch: false,
-    },
-  ],
-}
+// Perplexity does not expose a /models discovery API
+const PERPLEXITY_MODELS = [
+  'sonar-pro',
+  'sonar-deep-research',
+  'sonar',
+  'sonar-reasoning-pro',
+]
 
 export function providerSupportsWebSearch(provider: LlmProviderType): boolean {
   return (
@@ -236,27 +63,39 @@ export function providerSupportsWebSearch(provider: LlmProviderType): boolean {
 const NON_CHAT_MODEL_RE =
   /(embed|embedding|imagen|-image\b|veo|whisper|tts|dall-e|moderation|sora|audio|realtime|transcribe|babbage|davinci|aqa|robotics|computer-use|lyria|nano-banana)/i
 
-function mergeModelOptions(
-  presets: LlmModelOption[],
-  live: LlmModelOption[],
-  maxTotal = 80
+function defaultOptionFor(provider: LlmProviderType): LlmModelOption[] {
+  if (provider === 'perplexity') {
+    return PERPLEXITY_MODELS.map((id) => ({
+      id,
+      label: id,
+      supportsWebSearch: true,
+    }))
+  }
+  const def = DEFAULT_SEARCH_MODELS[provider]
+  if (!def) return []
+  return [
+    {
+      id: def,
+      label: def,
+      supportsWebSearch: providerSupportsWebSearch(provider),
+    },
+  ]
+}
+
+function dedupeModelOptions(
+  items: LlmModelOption[],
+  maxTotal = 100
 ): LlmModelOption[] {
   const seen = new Set<string>()
-  const merged: LlmModelOption[] = []
-  for (const m of presets) {
+  const out: LlmModelOption[] = []
+  for (const m of items) {
     const id = m.id.trim()
     if (!id || seen.has(id)) continue
     seen.add(id)
-    merged.push(m)
+    out.push(m)
+    if (out.length >= maxTotal) break
   }
-  for (const m of live) {
-    const id = m.id.trim()
-    if (!id || seen.has(id)) continue
-    seen.add(id)
-    merged.push(m)
-    if (merged.length >= maxTotal) break
-  }
-  return merged
+  return out
 }
 
 export async function listAvailableLlmModels(
@@ -264,16 +103,15 @@ export async function listAvailableLlmModels(
   opts?: { timeoutMs?: number }
 ): Promise<LlmModelListResponse> {
   const provider = cfg.provider
-  const presets = CURATED_LLM_MODELS[provider] ?? []
+  const fallback = defaultOptionFor(provider)
   if (provider === 'none') {
     return { provider, models: [], source: 'preset', warning: null }
   }
 
-  // Perplexity does not expose a live /models discovery endpoint
   if (provider === 'perplexity') {
     return {
       provider,
-      models: presets,
+      models: fallback,
       source: 'preset',
       warning: null,
     }
@@ -283,9 +121,9 @@ export async function listAvailableLlmModels(
   if (!hasKey && provider !== 'ollama' && provider !== 'openrouter') {
     return {
       provider,
-      models: presets,
+      models: fallback,
       source: 'preset',
-      warning: 'Enter an API key to load live models from your account.',
+      warning: 'Enter an API key to fetch available models from your provider.',
     }
   }
 
@@ -313,11 +151,11 @@ export async function listAvailableLlmModels(
         }))
       return {
         provider,
-        models: live.length > 0 ? live : presets,
+        models: live.length > 0 ? dedupeModelOptions(live) : fallback,
         source: live.length > 0 ? 'live' : 'preset',
         warning:
           live.length === 0
-            ? 'No local Ollama models returned; showing defaults.'
+            ? 'No local Ollama models returned; enter any model ID directly.'
             : null,
       }
     }
@@ -394,7 +232,7 @@ export async function listAvailableLlmModels(
       live.sort((a, b) => a.id.localeCompare(b.id))
       return {
         provider,
-        models: mergeModelOptions(presets, live),
+        models: live.length > 0 ? dedupeModelOptions(live) : fallback,
         source: live.length > 0 ? 'live' : 'preset',
         warning: null,
       }
@@ -422,7 +260,7 @@ export async function listAvailableLlmModels(
         .filter((m) => Boolean(m.id) && !NON_CHAT_MODEL_RE.test(m.id))
       return {
         provider,
-        models: mergeModelOptions(presets, live),
+        models: live.length > 0 ? dedupeModelOptions(live) : fallback,
         source: live.length > 0 ? 'live' : 'preset',
         warning: null,
       }
@@ -476,18 +314,18 @@ export async function listAvailableLlmModels(
 
     return {
       provider,
-      models: mergeModelOptions(presets, live, 100),
+      models: live.length > 0 ? dedupeModelOptions(live, 100) : fallback,
       source: live.length > 0 ? 'live' : 'preset',
       warning: null,
     }
   } catch (err) {
     return {
       provider,
-      models: presets,
+      models: fallback,
       source: 'preset',
-      warning: `Showing preset models (${
-        err instanceof Error ? err.message : 'live model list unavailable'
-      }). You can still type any model ID directly.`,
+      warning: `Could not fetch live models (${
+        err instanceof Error ? err.message : 'unavailable'
+      }). Enter any model ID directly.`,
     }
   }
 }

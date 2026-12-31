@@ -330,7 +330,7 @@ export async function recomputeAllClusterScores(
         ac.clean_html AS article_html,
         MAX(s.trust_score) AS max_trust,
         MAX(CASE WHEN s.status = 'pinned' THEN 1 ELSE 0 END) AS has_pinned,
-        MAX(CASE WHEN s.scout_meta_json IS NOT NULL OR (s.status = 'pinned' AND s.connector_type NOT IN ('hackernews', 'reddit')) THEN 1 ELSE 0 END) AS has_curated_source,
+        MAX(CASE WHEN s.status = 'pinned' OR s.scout_meta_json IS NOT NULL THEN 1 ELSE 0 END) AS has_curated_source,
         GROUP_CONCAT(DISTINCT i.source_id || '|' || s.status) AS source_meta,
         GROUP_CONCAT(DISTINCT s.connector_type) AS connector_types
        FROM clusters c
@@ -1102,19 +1102,19 @@ export async function recomputeAllClusterScores(
             isGated = 1
           }
         } else if (d.hasCuratedSource) {
-          // User-approved curated sources (Source Scout or pinned indie feeds) already passed
-          // source-level vetting: keep deep adjacent work (never culling at corpus-mean +0.2),
-          // while still filtering extreme off-topic personal/hobby/political outliers.
+          // User-approved curated sources (pinned or Source Scout) already passed source-level
+          // vetting: use the parent-topic Cross-Encoder when available, and otherwise only gate
+          // clear negative outliers relative to the corpus (model-agnostic).
           if (d.crossEncoderProb !== null) {
-            if (d.crossEncoderProb < Math.min(0.14, gate * 0.45)) {
+            if (d.crossEncoderProb < gate) {
               isGated = 1
             }
           } else if (hasSemantic) {
-            const curatedFloor = Math.max(0.54, Math.min(0.58, gate + 0.20))
-            const hasCuratedSpread = drafts.length >= 3 && semanticStats.std > 0.01
+            const minAbsoluteFloor = Math.min(0.24, gate * 0.72)
+            const hasSpread = drafts.length >= 3 && semanticStats.std > 0.01
             if (
-              d.rawSemantic < curatedFloor ||
-              (hasCuratedSpread && semanticZ < -1.25)
+              d.rawSemantic < minAbsoluteFloor ||
+              (hasSpread && semanticZ < -1.25)
             ) {
               isGated = 1
             }
@@ -1312,7 +1312,7 @@ export async function runCrossEncoderBackgroundPass(
            c.snippet,
            c.published_at,
            ac.excerpt AS article_excerpt,
-           MAX(CASE WHEN s.scout_meta_json IS NOT NULL OR (s.status = 'pinned' AND s.connector_type NOT IN ('hackernews', 'reddit')) THEN 1 ELSE 0 END) AS has_curated_source
+           MAX(CASE WHEN s.status = 'pinned' OR s.scout_meta_json IS NOT NULL THEN 1 ELSE 0 END) AS has_curated_source
          FROM clusters c
          JOIN items i ON i.cluster_id = c.id
          JOIN sources s ON s.id = i.source_id

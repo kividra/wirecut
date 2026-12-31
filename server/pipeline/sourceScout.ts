@@ -808,19 +808,14 @@ export async function verifyAndAuditScoutCandidate(
         }
       }
 
-      const isSocialStream = resolved.connectorType === 'bluesky'
       let topTopicScore = 0
       for (const t of ctx.targetTopics) {
         const scores = (perTopicBest.get(t.id) ?? []).sort((a, b) => b - a)
         if (scores.length === 0) continue
-        // Social accounts often drift into off-topic personal/political threads, so score by
-        // median across recent posts; indie blogs use top-2 average so 1 announcement doesn't skew.
-        const aggregate = isSocialStream
-          ? scores[Math.floor(scores.length / 2)]
-          : scores.slice(0, 2).reduce((s, v) => s + v, 0) /
-            Math.min(2, scores.length)
-        if (aggregate > topTopicScore) {
-          topTopicScore = aggregate
+        // Median across sampled posts resists both single off-topic outliers and single lucky hits
+        const median = scores[Math.floor(scores.length / 2)]
+        if (median > topTopicScore) {
+          topTopicScore = median
           bestMatchedTopic = t
         }
       }
@@ -831,16 +826,9 @@ export async function verifyAndAuditScoutCandidate(
           : 0
 
       semanticAlignment = Number(topTopicScore.toFixed(3))
-      if (
-        antiVector &&
-        meanAntiSim > topTopicScore + 0.08 &&
-        meanAntiSim >= 0.56
-      ) {
+      if (antiVector && meanAntiSim > topTopicScore + 0.08) {
         antiInterestWarning =
           'Recent posts overlap with your anti-interests — review sample titles before adding.'
-      } else if (isSocialStream && topTopicScore < 0.55) {
-        antiInterestWarning =
-          'Recent social timeline looks mostly off-topic — check sample posts before adding.'
       }
     } catch {
       // Non-fatal if embeddings unavailable

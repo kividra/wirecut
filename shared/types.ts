@@ -298,7 +298,6 @@ export interface LlmModelOption {
   label: string
   description?: string
   supportsWebSearch?: boolean
-  recommended?: boolean
 }
 
 export interface LlmModelListResponse {
