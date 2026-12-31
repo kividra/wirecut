@@ -20,6 +20,7 @@ import {
   X,
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { IMPRESSION_BATCH_MAX } from '@shared/constants.ts'
 import { ALL_CONTENT_KINDS, CONTENT_KIND_META } from '@shared/metrics.ts'
 import type {
   CleanArticleResponse,
@@ -428,7 +429,10 @@ export default function App() {
 
     const flushPending = () => {
       if (pendingImpressionsRef.current.size === 0) return
-      const batch = Array.from(pendingImpressionsRef.current).slice(0, 40)
+      const batch = Array.from(pendingImpressionsRef.current).slice(
+        0,
+        IMPRESSION_BATCH_MAX
+      )
       for (const id of batch) pendingImpressionsRef.current.delete(id)
       void api.recordImpressions(batch).catch(() => {
         // non-fatal background telemetry

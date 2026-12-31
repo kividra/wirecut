@@ -1,4 +1,8 @@
 import { z } from 'zod'
+import {
+  TOPIC_COACH_MAX_TOPICS,
+  TOPIC_WEIGHT,
+} from '../../shared/constants.ts'
 import type {
   ReaderLens,
   TopicCoachDraft,
@@ -13,7 +17,11 @@ const RawDraftTopicSchema = z.object({
   description: z.string().trim().min(10).max(500),
   keywords: z.array(z.string().trim().min(1).max(60)).min(1).max(8).default([]),
   lens: z.enum(['auto', 'researcher', 'engineer', 'balanced']).default('balanced'),
-  weight: z.number().min(0.5).max(2.0).default(1.0),
+  weight: z
+    .number()
+    .min(TOPIC_WEIGHT.min)
+    .max(TOPIC_WEIGHT.max)
+    .default(TOPIC_WEIGHT.default),
   rationale: z.string().trim().max(300).optional(),
 })
 
@@ -23,7 +31,7 @@ const RawCoachPayloadSchema = z.object({
   readyToSave: z.boolean().default(false),
   draft: z
     .object({
-      topics: z.array(RawDraftTopicSchema).max(5).default([]),
+      topics: z.array(RawDraftTopicSchema).max(TOPIC_COACH_MAX_TOPICS).default([]),
       suggestedAntiInterests: z
         .array(z.string().trim().min(1).max(120))
         .max(10)
@@ -115,8 +123,8 @@ function parseCoachResponse(text: string): {
                 .slice(0, 8)
             : []
           const weightNum = typeof t.weight === 'number' && Number.isFinite(t.weight)
-            ? Math.max(0.5, Math.min(2.0, t.weight))
-            : 1.0
+            ? Math.max(TOPIC_WEIGHT.min, Math.min(TOPIC_WEIGHT.max, t.weight))
+            : TOPIC_WEIGHT.default
           return {
             name,
             description,
@@ -130,7 +138,7 @@ function parseCoachResponse(text: string): {
           }
         })
         .filter((t): t is NonNullable<typeof t> => t !== null)
-        .slice(0, 5)
+        .slice(0, TOPIC_COACH_MAX_TOPICS)
 
       if (topics.length > 0) {
         const suggestedAntiInterests = Array.isArray(d.suggestedAntiInterests)
@@ -188,7 +196,7 @@ How Wirecut uses a Topic Profile:
 Conversation rules:
 - Be concise, direct, and intellectually sharp — never sycophantic.
 - If the user's request is broad or ambiguous (e.g., "AI" or "finance"), ask 2-3 high-leverage clarifying questions (subfields/open questions, altitude/lens, what noise they hate) AND optionally include an initial editable draft only if enough signal exists; otherwise set "draft": null until they answer.
-- If the user already gave concrete subtopics/angle OR answered your clarifying questions OR asked to draft now, return a strong complete "draft" (1 to 3 topics if their interests clearly span distinct fields) and set "readyToSave": true.
+- If the user already gave concrete subtopics/angle OR answered your clarifying questions OR asked to draft now, return a strong complete "draft" (1 to ${TOPIC_COACH_MAX_TOPICS} topics if their interests clearly span distinct fields) and set "readyToSave": true.
 - On follow-up turns, update the draft directly to incorporate their edits/refinements.
 - Avoid duplicating existing topics unless the user asks to refine one.
 

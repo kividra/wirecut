@@ -2,6 +2,14 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import {
+  ADAPTIVE_GATE_Z,
+  IMPRESSION_BATCH_MAX,
+  READING_WPM,
+  SOURCE_TRUST,
+  SYNC_INTERVAL_MINUTES,
+  TOPIC_WEIGHT,
+} from '../../shared/constants.ts'
 import type {
   BriefingEdition,
   CleanArticleResponse,
@@ -132,7 +140,7 @@ export class AppDatabase {
         site_url TEXT NOT NULL,
         topic_id TEXT REFERENCES topics(id) ON DELETE SET NULL,
         status TEXT NOT NULL DEFAULT 'trial',
-        trust_score REAL NOT NULL DEFAULT 0.55,
+        trust_score REAL NOT NULL DEFAULT ${SOURCE_TRUST.trial},
         etag TEXT,
         last_modified TEXT,
         last_fetched_at TEXT,
@@ -253,10 +261,15 @@ export class AppDatabase {
         negative_samples INTEGER NOT NULL DEFAULT 0,
         updated_at TEXT NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS schema_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
     `)
 
     this.ensureColumn('profile', 'embedding_config_json', "TEXT NOT NULL DEFAULT '{}'")
-    this.ensureColumn('topics', 'adaptive_threshold', 'REAL NOT NULL DEFAULT 0.34')
+    this.ensureColumn('topics', 'adaptive_threshold', 'REAL NOT NULL DEFAULT 0')
     this.ensureColumn('topics', 'color', 'TEXT')
     this.ensureColumn('topics', 'lens', "TEXT NOT NULL DEFAULT 'auto'")
     this.ensureColumn('topics', 'content_mix_json', 'TEXT')
@@ -269,7 +282,46 @@ export class AppDatabase {
     this.ensureColumn('clusters', 'feedback_at', 'TEXT')
     this.ensureColumn('clusters', 'impressions_count', 'INTEGER NOT NULL DEFAULT 0')
     this.ensureColumn('clusters', 'last_impressed_at', 'TEXT')
+    this.migrateAdaptiveThresholdToZOffset()
     this.deduplicateTopics()
+  }
+
+  private migrateAdaptiveThresholdToZOffset(): void {
+    const done = this.db
+      .prepare("SELECT value FROM schema_meta WHERE key = 'adaptive_threshold_z_v1'")
+      .get() as { value: string } | undefined
+    if (done) return
+
+    const rows = this.db
+      .prepare('SELECT id, adaptive_threshold FROM topics')
+      .all() as Array<{ id: string; adaptive_threshold: number }>
+    const upd = this.db.prepare(
+      'UPDATE topics SET adaptive_threshold = ? WHERE id = ?'
+    )
+    this.transaction(() => {
+      for (const r of rows) {
+        const old = Number(r.adaptive_threshold)
+        // Map legacy MiniLM cosine thresholds [0.20, 0.60] (default 0.34) into z-offset [-1.5, 1.5]
+        let nextZ: number = ADAPTIVE_GATE_Z.default
+        if (Number.isFinite(old) && old >= 0.2 && old <= 0.6) {
+          nextZ =
+            Math.abs(old - 0.34) < 1e-4
+              ? 0
+              : Number(
+                  Math.max(
+                    ADAPTIVE_GATE_Z.min,
+                    Math.min(ADAPTIVE_GATE_Z.max, (old - 0.34) * 5)
+                  ).toFixed(4)
+                )
+        }
+        upd.run(nextZ, r.id)
+      }
+      this.db
+        .prepare(
+          "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('adaptive_threshold_z_v1', '1')"
+        )
+        .run()
+    })
   }
 
   private deduplicateTopics(): void {
@@ -485,7 +537,7 @@ export class AppDatabase {
           DEFAULT_ANTI_INTERESTS,
           JSON.stringify(DEFAULT_MUTED_TERMS),
           JSON.stringify({
-            syncIntervalMinutes: 30,
+            syncIntervalMinutes: SYNC_INTERVAL_MINUTES.default,
             briefingTimes: ['08:00', '18:00'],
             maxBriefingItems: 12,
           }),
@@ -523,7 +575,7 @@ export class AppDatabase {
             description: starter.description,
             keywords: starter.keywords,
             weight: starter.weight,
-            adaptiveThreshold: 0.34,
+            adaptiveThreshold: ADAPTIVE_GATE_Z.default,
             color: null,
             lens: 'auto',
             enabled: true,
@@ -733,7 +785,8 @@ export class AppDatabase {
       }
 
       const status: SourceStatus = candidate.entry.recommendedStatus ?? 'trial'
-      const trust = status === 'active' ? 0.72 : 0.55
+      const trust =
+        status === 'active' ? SOURCE_TRUST.active : SOURCE_TRUST.trial
       const added = insertSourceIfNew({
         connectorType: candidate.entry.connectorType,
         name: candidate.entry.name,
@@ -780,7 +833,7 @@ export class AppDatabase {
           siteUrl: 'https://hn.algolia.com',
           topicId: topic.id,
           status: 'trial',
-          trustScore: 0.55,
+          trustScore: SOURCE_TRUST.trial,
         })
         if (added) created.push(added)
       }
@@ -848,7 +901,7 @@ export class AppDatabase {
   ): { incremented: number; fatigued: number } {
     const unique = Array.from(
       new Set(clusterIds.map((id) => id.trim()).filter(Boolean))
-    ).slice(0, 40)
+    ).slice(0, IMPRESSION_BATCH_MAX)
     if (unique.length === 0) return { incremented: 0, fatigued: 0 }
 
     const nowMs = Date.now()
@@ -1041,7 +1094,9 @@ export class AppDatabase {
           description: String(r.description),
           keywords: JSON.parse(String(r.keywords_json ?? '[]')),
           weight: Number(r.weight),
-          adaptiveThreshold: Number(r.adaptive_threshold ?? 0.34),
+          adaptiveThreshold: Number(
+            r.adaptive_threshold ?? ADAPTIVE_GATE_Z.default
+          ),
           color: r.color ? String(r.color) : null,
           lens,
           contentMix: parsedContentMix,
@@ -1488,7 +1543,13 @@ export class AppDatabase {
     const status = input.status ?? 'pinned'
     const trustScore =
       input.trustScore ??
-      (status === 'pinned' ? 0.9 : status === 'active' ? 0.72 : 0.55)
+      (status === 'pinned'
+        ? SOURCE_TRUST.pinned
+        : status === 'active'
+          ? SOURCE_TRUST.active
+          : status === 'muted'
+            ? SOURCE_TRUST.muted
+            : SOURCE_TRUST.trial)
     const initialStats: SourceStats = {
       itemsFetched: 0,
       upvotes: 0,
@@ -1529,10 +1590,16 @@ export class AppDatabase {
     if (!current) return null
 
     let nextTrust = current.trustScore
-    if (status === 'pinned' && nextTrust < 0.85) nextTrust = 0.9
-    if (status === 'active' && nextTrust < 0.6) nextTrust = 0.68
-    if (status === 'trial' && nextTrust < 0.45) nextTrust = 0.55
-    if (status === 'muted') nextTrust = 0.1
+    if (status === 'pinned' && nextTrust < SOURCE_TRUST.pinned) {
+      nextTrust = SOURCE_TRUST.pinned
+    }
+    if (status === 'active' && nextTrust < SOURCE_TRUST.active) {
+      nextTrust = SOURCE_TRUST.active
+    }
+    if (status === 'trial' && nextTrust < SOURCE_TRUST.trial) {
+      nextTrust = SOURCE_TRUST.trial
+    }
+    if (status === 'muted') nextTrust = SOURCE_TRUST.muted
 
     this.db
       .prepare('UPDATE sources SET status = ?, trust_score = ?, error_streak = 0 WHERE id = ?')
@@ -1954,24 +2021,28 @@ export class AppDatabase {
     this.transaction(() => {
       if (feedbackChanged) {
         if (prevFeedback === -1 && nextFeedback === 0) {
-          // Immediately restore score & visibility when undoing a downvote so the UI Undo toast works before async rescore finishes
-          const restoredTier1 =
-            current.tier1Score <= 0
-              ? Math.max(45, current.tier1Score + 80)
-              : current.tier1Score + 80
-          const restoredFinal = Math.max(
-            current.finalScore,
-            Number(restoredTier1.toFixed(2))
+          // Immediately restore learned tier1_score & visibility when undoing a downvote
+          const restoredFinal = Number(
+            Math.max(0, current.tier1Score).toFixed(2)
           )
           this.db
             .prepare(
               `UPDATE clusters
                SET read_at = ?, saved_at = ?, feedback = ?, feedback_at = NULL,
-                   tier1_score = ?, final_score = ?,
+                   final_score = ?,
                    is_gated = CASE WHEN primary_topic_id IS NOT NULL THEN 0 ELSE is_gated END
                WHERE id = ?`
             )
-            .run(readAt, savedAt, nextFeedback, restoredTier1, restoredFinal, clusterId)
+            .run(readAt, savedAt, nextFeedback, restoredFinal, clusterId)
+        } else if (nextFeedback === -1) {
+          this.db
+            .prepare(
+              `UPDATE clusters
+               SET read_at = ?, saved_at = ?, feedback = ?, feedback_at = ?,
+                   final_score = 0
+               WHERE id = ?`
+            )
+            .run(readAt, savedAt, nextFeedback, now, clusterId)
         } else {
           this.db
             .prepare(
@@ -2052,7 +2123,7 @@ export class AppDatabase {
           // Promote high-performing trial sources to active
           if (
             source.status === 'trial' &&
-            nextTrust >= 0.72 &&
+            nextTrust >= SOURCE_TRUST.active &&
             stats.upvotes + stats.saves >= 2
           ) {
             nextStatus = 'active'
@@ -2086,7 +2157,7 @@ export class AppDatabase {
         }
       }
 
-      // Boost or penalize topic weight AND adapt per-topic relevance gate based on user history
+      // Boost or penalize topic weight AND adapt per-topic z-score relevance gate based on user feedback
       if (current.primaryTopicId) {
         const topicRow = this.db
           .prepare('SELECT adaptive_threshold FROM topics WHERE id = ?')
@@ -2095,53 +2166,57 @@ export class AppDatabase {
           | undefined
 
         if (topicRow) {
-          let nextGate = Number(topicRow.adaptive_threshold ?? 0.34)
+          let nextGate = Number(
+            topicRow.adaptive_threshold ?? ADAPTIVE_GATE_Z.default
+          )
           let topicWeightDelta = 0
 
           if (nextFeedback !== prevFeedback) {
             // Undo previous vote effect first so toggling doesn't drift infinitely
             if (prevFeedback === 1) {
               topicWeightDelta -= 0.04
-              nextGate +=
-                current.semanticScore > 0 && current.semanticScore < nextGate + 0.05
-                  ? 0.015
-                  : 0.005
+              nextGate += ADAPTIVE_GATE_Z.step
             } else if (prevFeedback === -1) {
               topicWeightDelta += 0.03
-              nextGate -= 0.018
+              nextGate -= ADAPTIVE_GATE_Z.step
             }
 
             if (nextFeedback === 1) {
               topicWeightDelta += 0.04
-              // If user liked a borderline story, gently relax gate toward its semantic score
-              if (current.semanticScore > 0 && current.semanticScore < nextGate + 0.05) {
-                nextGate = nextGate - 0.015
-              } else {
-                nextGate = nextGate - 0.005
-              }
+              // User liked a story in this topic -> gently relax z-offset gate
+              nextGate -= ADAPTIVE_GATE_Z.step
             } else if (nextFeedback === -1) {
               topicWeightDelta -= 0.03
-              // User rejected this story -> tighten relevance gate so borderline noise gets filtered
-              nextGate = nextGate + 0.018
+              // User rejected a story -> gently tighten z-offset gate
+              nextGate += ADAPTIVE_GATE_Z.step
             }
           } else if (saveChanged) {
-            if (isNowSaved && current.semanticScore > 0 && current.semanticScore < nextGate + 0.04) {
-              nextGate = nextGate - 0.01
-            } else if (!isNowSaved && current.semanticScore > 0 && current.semanticScore < nextGate + 0.04) {
-              nextGate = nextGate + 0.01
-            }
+            nextGate += isNowSaved
+              ? -(ADAPTIVE_GATE_Z.step / 2)
+              : ADAPTIVE_GATE_Z.step / 2
           }
 
-          nextGate = Number(Math.max(0.24, Math.min(0.52, nextGate)).toFixed(4))
+          nextGate = Number(
+            Math.max(
+              ADAPTIVE_GATE_Z.min,
+              Math.min(ADAPTIVE_GATE_Z.max, nextGate)
+            ).toFixed(4)
+          )
 
           this.db
             .prepare(
               `UPDATE topics
-               SET weight = MAX(0.3, MIN(2.5, weight + ?)),
+               SET weight = MAX(?, MIN(?, weight + ?)),
                    adaptive_threshold = ?
                WHERE id = ?`
             )
-            .run(topicWeightDelta, nextGate, current.primaryTopicId)
+            .run(
+              TOPIC_WEIGHT.min,
+              TOPIC_WEIGHT.max,
+              topicWeightDelta,
+              nextGate,
+              current.primaryTopicId
+            )
         }
       }
     })
@@ -2165,7 +2240,7 @@ export class AppDatabase {
       cleanHtml: String(row.clean_html),
       excerpt: row.excerpt ? String(row.excerpt) : null,
       wordCount,
-      readingTimeMinutes: Math.max(1, Math.round(wordCount / 220)),
+      readingTimeMinutes: Math.max(1, Math.round(wordCount / READING_WPM)),
       extractedAt: String(row.extracted_at),
       extractionFallback: Boolean(row.extraction_fallback),
       discussions: JSON.parse(String(row.discussions_json ?? '[]')),
@@ -2649,7 +2724,27 @@ export class AppDatabase {
   }
 }
 
-const STOP_WORDS = new Set([
+export const STOP_WORDS = new Set([
+  'an',
+  'as',
+  'at',
+  'be',
+  'by',
+  'do',
+  'if',
+  'in',
+  'is',
+  'it',
+  'my',
+  'no',
+  'of',
+  'on',
+  'or',
+  'so',
+  'to',
+  'up',
+  'us',
+  'we',
   'the',
   'and',
   'for',

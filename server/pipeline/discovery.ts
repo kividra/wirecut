@@ -1,7 +1,12 @@
+import { SOURCE_TRUST } from '../../shared/constants.ts'
 import type { Source, Topic } from '../../shared/types.ts'
 import { discoverFeedsFromUrl, fetchRssSource } from '../connectors/rss.ts'
 import { CLEAN_SOURCE_CATALOG, GENERIC_BROAD_TAGS } from '../db/catalog.ts'
-import { type AppDatabase, matchesWholePhrase } from '../db/database.ts'
+import {
+  type AppDatabase,
+  matchesWholePhrase,
+  STOP_WORDS,
+} from '../db/database.ts'
 import {
   DEFAULT_CROSS_ENCODER_MODEL,
   scorePairsWithCrossEncoder,
@@ -274,7 +279,7 @@ export async function runAutonomousDiscovery(
           siteUrl: match.entry.siteUrl,
           topicId: match.topic.id,
           status: 'trial',
-          trustScore: 0.58,
+          trustScore: SOURCE_TRUST.trial,
           staged,
           discoveryReason: `Verified catalog match (${match.sim.toFixed(
             2
@@ -339,7 +344,7 @@ export async function runAutonomousDiscovery(
         siteUrl: `https://hn.algolia.com/?q=${encodeURIComponent(cleanPhrase)}`,
         topicId: topic.id,
         status: 'trial',
-        trustScore: 0.55,
+        trustScore: SOURCE_TRUST.trial,
         staged,
         discoveryReason: `Auto-expanded HN topic search for ${topic.name}`,
       })
@@ -413,7 +418,7 @@ export async function runAutonomousDiscovery(
       }
     }
 
-    // 3b. Then probe direct domains of top semantically matching clusters
+    // 3b. Then probe direct domains of top ungated clusters (already verified by scale-free ranker gating)
     const topClusters = appDb.queryClusters({
       includeStaged: true,
       hideDownvoted: true,
@@ -422,7 +427,7 @@ export async function runAutonomousDiscovery(
 
     for (const c of topClusters) {
       if (candidateOrigins.length >= maxDomainsToProbe) break
-      if (c.semanticScore < 0.38) continue
+      if (c.isGated) continue
       addCandidateUrl(
         c.canonicalUrl,
         c.primaryTopicId,
@@ -456,7 +461,7 @@ export async function runAutonomousDiscovery(
             siteUrl: rssFeed.siteUrl,
             topicId: cand.topicId,
             status: 'trial',
-            trustScore: 0.55,
+            trustScore: SOURCE_TRUST.trial,
             discoveryReason: null,
             staged,
             etag: null,
@@ -534,7 +539,21 @@ export async function runAutonomousDiscovery(
               passesRelevance =
                 ceProbs.length > 0 && Math.max(...ceProbs) >= 0.5
             } catch {
-              passesRelevance = avgTopSim >= primaryMatchTopic.adaptiveThreshold
+              // Scale-free lexical fallback when Cross-Encoder is unavailable
+              const topicTerms = `${primaryMatchTopic.name} ${primaryMatchTopic.keywords.join(' ')}`
+                .toLowerCase()
+                .split(/[^a-z0-9]+/)
+                .filter((w) => w.length >= 2 && !STOP_WORDS.has(w))
+              const sampleText = topSlice
+                .map((e) => {
+                  const p = samplePosts[e.idx]
+                  return `${p.title} ${p.snippet || ''}`
+                })
+                .join(' ')
+                .toLowerCase()
+              passesRelevance = topicTerms.some((term) =>
+                matchesWholePhrase(sampleText, term)
+              )
             }
           }
 
@@ -552,7 +571,7 @@ export async function runAutonomousDiscovery(
               siteUrl: rssFeed.siteUrl,
               topicId: primaryMatchTopic.id,
               status: 'trial',
-              trustScore: 0.56,
+              trustScore: SOURCE_TRUST.trial,
               staged,
               discoveryReason: `Link-graph from ${cand.viaSource} (${avgTopSim.toFixed(
                 2

@@ -1397,13 +1397,14 @@ describe('Wirecut Core Pipeline & API', () => {
       ])
       expect(appDb.queryClusters({})).toHaveLength(1)
 
-      // Downvote followed by Undo must immediately restore score & visibility
+      // Downvote followed by Undo must immediately restore preserved tier1_score & visibility
       const story = appDb.queryClusters({})[0]
-      appDb.recordClusterInteraction(story.id, { feedback: -1 })
-      appDb.db.prepare('UPDATE clusters SET tier1_score = -20, final_score = 0 WHERE id = ?').run(story.id)
+      appDb.db.prepare('UPDATE clusters SET tier1_score = 62, final_score = 62 WHERE id = ?').run(story.id)
+      const downvoted = appDb.recordClusterInteraction(story.id, { feedback: -1 })
+      expect(downvoted?.finalScore).toBe(0)
       const undone = appDb.recordClusterInteraction(story.id, { feedback: 0 })
       expect(undone?.feedback).toBe(0)
-      expect(undone?.finalScore).toBeGreaterThanOrEqual(45)
+      expect(undone?.finalScore).toBe(62)
       expect(appDb.queryClusters({}).some((c) => c.id === story.id)).toBe(true)
 
       // Pausing the topic immediately hides its stories and pauses its unpinned sources
@@ -2020,9 +2021,11 @@ describe('Wirecut Core Pipeline & API', () => {
       2
     )
 
-    const freshVelocity = computeLensWeightedSignal(signals, 'balanced', 2)
-    const staleVelocity = computeLensWeightedSignal(signals, 'balanced', 240)
-    expect(freshVelocity).toBeGreaterThan(staleVelocity * 1.4)
+    const engineerScore = computeLensWeightedSignal(signals, 'engineer')
+    const researcherScore = computeLensWeightedSignal(signals, 'researcher')
+    const balancedScore = computeLensWeightedSignal(signals, 'balanced')
+    expect(engineerScore).toBeGreaterThan(researcherScore)
+    expect(balancedScore).toBeGreaterThan(0)
 
     const badges = buildClusterSignalBadges(signals, 2)
     expect(badges.some((b) => b.label.includes('HN 140 pts'))).toBe(true)
@@ -2036,7 +2039,7 @@ describe('Wirecut Core Pipeline & API', () => {
       description: 'Deep technical articles on Raft consensus and LSM storage',
       keywords: ['Raft', 'LSM'],
       weight: 1,
-      adaptiveThreshold: 0.34,
+      adaptiveThreshold: 0,
       color: null,
       lens: 'auto',
       enabled: true,
@@ -3303,6 +3306,112 @@ describe('Wirecut Core Pipeline & API', () => {
     } finally {
       syncEngine.stop()
       appDb.db.close()
+    }
+  })
+
+  it('preserves raw GitHub stars, selects ArXiv cs.CV/cs.RO, migrates legacy cosine adaptive_threshold to z-offset, and enforces unified TOPIC_WEIGHT bounds', async () => {
+    // 1. GitHub raw star count must not be distorted by legacy * 5 heuristic
+    const ghSignals = extractClusterSignals(
+      [
+        {
+          connectorType: 'github',
+          sourceName: 'GitHub Trending',
+          scorePoints: 1420,
+          commentCount: 38,
+          rawMetaJson: JSON.stringify({
+            signalKind: 'practitioner_adoption',
+            contentKind: 'release',
+            githubStars: 1420,
+          }),
+        },
+      ],
+      1
+    )
+    expect(ghSignals.githubStars).toBe(1420)
+
+    const ghFallbackSignals = extractClusterSignals(
+      [
+        {
+          connectorType: 'github',
+          sourceName: 'GitHub Trending',
+          scorePoints: 850,
+          commentCount: 12,
+          rawMetaJson: null,
+        },
+      ],
+      1
+    )
+    expect(ghFallbackSignals.githubStars).toBe(850)
+
+    // 2. Vision & robotics AI topics must actually receive cs.CV and cs.RO (previously unreachable after slice(0, 3))
+    const visionCompiled = compileTopicIntent({
+      id: 't-vision',
+      name: 'Multimodal Vision & Embodied Robotics',
+      description: 'Diffusion vision-language models and robotic manipulation policies.',
+      keywords: ['diffusion', 'robotics'],
+      weight: 1,
+      adaptiveThreshold: 0,
+      color: null,
+      lens: 'researcher',
+      enabled: true,
+      createdAt: new Date().toISOString(),
+    })
+    expect(visionCompiled.arxivCategories).toContain('cs.CV')
+    expect(visionCompiled.arxivCategories).toContain('cs.RO')
+
+    // 3. Legacy SQLite DB with cosine adaptive_threshold (0.34 default, 0.44 user-tightened) must migrate cleanly to z-offset
+    const fs = await import('node:fs')
+    const os = await import('node:os')
+    const path = await import('node:path')
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wirecut-mig-'))
+    const dbPath = path.join(tmpDir, 'wirecut.sqlite')
+    try {
+      const db1 = new AppDatabase(dbPath)
+      const tDefault = db1.upsertTopic({
+        name: 'Default Gate Topic',
+        description: 'Topic starting at legacy cosine default.',
+        enabled: true,
+      })
+      const tTight = db1.upsertTopic({
+        name: 'Tightened Gate Topic',
+        description: 'Topic with user-tightened legacy cosine gate.',
+        enabled: true,
+      })
+      // Simulate a pre-migration database state
+      db1.db.prepare("DELETE FROM schema_meta WHERE key = 'adaptive_threshold_z_v1'").run()
+      db1.db.prepare('UPDATE topics SET adaptive_threshold = 0.34 WHERE id = ?').run(tDefault.id)
+      db1.db.prepare('UPDATE topics SET adaptive_threshold = 0.44 WHERE id = ?').run(tTight.id)
+      db1.db.close()
+
+      const db2 = new AppDatabase(dbPath)
+      try {
+        const migratedTopics = db2.listTopics()
+        const mDefault = migratedTopics.find((t) => t.id === tDefault.id)!
+        const mTight = migratedTopics.find((t) => t.id === tTight.id)!
+        expect(mDefault.adaptiveThreshold).toBe(0)
+        expect(mTight.adaptiveThreshold).toBeCloseTo(0.5, 3)
+
+        // 4. Unified TOPIC_WEIGHT bounds [0.5, 2.0] enforced identically by API Zod and DB SQL
+        const { app, syncEngine } = createServerApp(db2)
+        try {
+          const badRes = await app.request('/api/topics', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              name: 'Overweight Topic',
+              description: 'Should be rejected above max weight 2.0',
+              weight: 2.8,
+            }),
+          })
+          expect(badRes.status).toBe(400)
+        } finally {
+          syncEngine.stop()
+        }
+      } finally {
+        db2.db.close()
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true })
     }
   })
 })

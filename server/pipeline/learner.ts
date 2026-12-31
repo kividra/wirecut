@@ -149,7 +149,7 @@ export function fitRegularizedLogisticModel(
     }
 
     const invN = 1 / Math.max(1, total)
-    bias -= lr * (biasGrad * invN + 0.35 * bias)
+    bias -= lr * (biasGrad * invN + (l2Lambda * invN) * bias)
 
     for (const k of RANKING_FEATURE_KEYS) {
       // L2 penalty pulls weights smoothly toward their clean prior
@@ -187,7 +187,7 @@ export function scoreWithModel(
     weightNormSq += w * w
   }
   // Weight-norm-aware temperature keeps logit spread invariant as learned weights evolve
-  // (for PRIOR_WEIGHTS, ||w||_2 ≈ 2.62, preventing top-end sigmoid saturation)
+  // (for PRIOR_WEIGHTS, ||w||_2 ≈ 2.78, preventing top-end sigmoid saturation)
   const temperature = Math.max(1.5, Math.sqrt(weightNormSq))
   return sigmoid(linear / temperature) * 100
 }

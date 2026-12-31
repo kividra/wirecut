@@ -1,6 +1,10 @@
 import { RotateCcw, Rss, Sparkles, X } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import {
+  SYNC_INTERVAL_MINUTES,
+  TOPIC_WEIGHT,
+} from '@shared/constants.ts'
+import {
   RANKING_FEATURE_META,
   SIGNAL_DEFINITIONS,
 } from '@shared/metrics.ts'
@@ -109,7 +113,7 @@ export function OnboardingModal({
           name: cleanName,
           description: cleanDesc,
           enabled: true,
-          weight: 1.15,
+          weight: TOPIC_WEIGHT.default,
         },
       ],
     }
@@ -417,7 +421,7 @@ export function SettingsModal({
   )
 
   const [syncMinutes, setSyncMinutes] = useState(
-    profile.briefingSchedule?.syncIntervalMinutes || 30
+    profile.briefingSchedule?.syncIntervalMinutes || SYNC_INTERVAL_MINUTES.default
   )
   const [diversityMode, setDiversityMode] = useState<DiversityMode>(
     profile.uiPrefs?.diversityMode || 'balanced'
@@ -596,7 +600,13 @@ export function SettingsModal({
         },
         briefingSchedule: {
           ...profile.briefingSchedule,
-          syncIntervalMinutes: Math.max(5, Number(syncMinutes) || 30),
+          syncIntervalMinutes: Math.max(
+            SYNC_INTERVAL_MINUTES.min,
+            Math.min(
+              SYNC_INTERVAL_MINUTES.max,
+              Number(syncMinutes) || SYNC_INTERVAL_MINUTES.default
+            )
+          ),
         },
         uiPrefs: {
           ...profile.uiPrefs,
@@ -702,10 +712,20 @@ export function SettingsModal({
                   : ''}
               </p>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
-                {FEATURE_KEYS.map((key) => {
+                {(() => {
+                  const maxAbsWeight = Math.max(
+                    1,
+                    ...FEATURE_KEYS.map((k) =>
+                      Math.abs(rankingModel.weights[k] ?? 0)
+                    )
+                  )
+                  return FEATURE_KEYS.map((key) => {
                   const meta = RANKING_FEATURE_META[key]
                   const val = rankingModel.weights[key] ?? 0
-                  const pct = Math.min(100, Math.round((Math.abs(val) / 2.2) * 100))
+                  const pct = Math.min(
+                    100,
+                    Math.round((Math.abs(val) / maxAbsWeight) * 100)
+                  )
                   const isNeg = val < 0
                   return (
                     <div
@@ -759,7 +779,8 @@ export function SettingsModal({
                       </span>
                     </div>
                   )
-                })}
+                })
+                })()}
               </div>
               <div
                 style={{
@@ -1358,8 +1379,8 @@ export function SettingsModal({
             <input
               id="sync-interval-input"
               type="number"
-              min={5}
-              max={720}
+              min={SYNC_INTERVAL_MINUTES.min}
+              max={SYNC_INTERVAL_MINUTES.max}
               className="text-input"
               value={syncMinutes}
               onChange={(e) => setSyncMinutes(Number(e.target.value))}

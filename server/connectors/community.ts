@@ -98,8 +98,8 @@ export async function fetchHackerNewsSource(
       .sort(
         (a, b) =>
           Number(b.points ?? 0) +
-          Number(b.num_comments ?? 0) * 1.2 -
-          (Number(a.points ?? 0) + Number(a.num_comments ?? 0) * 1.2)
+          Number(b.num_comments ?? 0) -
+          (Number(a.points ?? 0) + Number(a.num_comments ?? 0))
       )
       .slice(0, 20)
 
@@ -343,12 +343,15 @@ export async function fetchGitHubSource(
   source: Source
 ): Promise<FetchSourceResponse> {
   const rawQuery = source.urlOrQuery.replace(/^search:/i, '').trim()
-  const fourteenDaysAgo = new Date(Date.now() - 14 * 24 * 3600 * 1000)
-    .toISOString()
-    .slice(0, 10)
   const effectiveQuery = rawQuery.replace(
-    /pushed:>7d/gi,
-    `created:>${fourteenDaysAgo}`
+    /\b(pushed|created):>(\d+)d\b/gi,
+    (_m, field: string, daysStr: string) => {
+      const days = Math.max(1, Number(daysStr))
+      const isoDate = new Date(Date.now() - days * 24 * 3600 * 1000)
+        .toISOString()
+        .slice(0, 10)
+      return `${field.toLowerCase()}:>${isoDate}`
+    }
   )
 
   const endpoint = `https://api.github.com/search/repositories?q=${encodeURIComponent(
@@ -384,7 +387,7 @@ export async function fetchGitHubSource(
           : null,
       snippet: `${stars.toLocaleString()} ★ · ${desc}`,
       publishedAt: safeIsoDate(repo.created_at ?? repo.pushed_at),
-      scorePoints: Math.min(350, Math.round(Math.sqrt(stars) * 6)),
+      scorePoints: stars,
       commentCount: Number(repo.open_issues_count ?? 0),
       rawMeta: {
         signalKind: 'practitioner_adoption',

@@ -13,6 +13,7 @@ import {
   type RunningWirecutServer,
   startWirecutServer,
 } from '../server/index.ts'
+import { DEFAULT_PORT } from '../shared/constants.ts'
 
 let mainWindow: BrowserWindow | null = null
 let runningServer: RunningWirecutServer | null = null
@@ -96,7 +97,7 @@ function configureUserDataPaths(): { dbPath: string; modelsDir: string; userData
 
 async function bootLocalServer(dbPath: string): Promise<RunningWirecutServer> {
   const staticDir = path.join(app.getAppPath(), 'web', 'dist')
-  const preferredPort = Number(process.env.PORT || 3456)
+  const preferredPort = Number(process.env.PORT || DEFAULT_PORT)
 
   try {
     return await startWirecutServer({

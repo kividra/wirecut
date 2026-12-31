@@ -2,6 +2,7 @@ import crypto from 'node:crypto'
 import { Readability } from '@mozilla/readability'
 import { parseHTML } from 'linkedom'
 import { z } from 'zod'
+import { SOURCE_TRUST } from '../../shared/constants.ts'
 import type {
   ConnectorType,
   ScoutBroadFirehoseHint,
@@ -16,7 +17,7 @@ import type {
 import { fetchFromConnector } from '../connectors/community.ts'
 import { discoverFeedsFromUrl } from '../connectors/rss.ts'
 import { cleanHttpFetch } from '../connectors/types.ts'
-import type { AppDatabase } from '../db/database.ts'
+import { type AppDatabase, STOP_WORDS } from '../db/database.ts'
 import {
   DEFAULT_CROSS_ENCODER_MODEL,
   scorePairsWithCrossEncoder,
@@ -687,7 +688,7 @@ export async function verifyAndAuditScoutCandidate(
     siteUrl: resolved.siteUrl,
     topicId: matchedTopic?.id ?? null,
     status: 'trial',
-    trustScore: 0.72,
+    trustScore: SOURCE_TRUST.active,
     discoveryReason: null,
     staged: false,
     etag: null,
@@ -908,7 +909,7 @@ export async function verifyAndAuditScoutCandidate(
         `${bestMatchedTopic.name} ${bestMatchedTopic.keywords.join(' ')}`
           .toLowerCase()
           .split(/[^a-z0-9]+/)
-          .filter((w) => w.length >= 5)
+          .filter((w) => w.length >= 2 && !STOP_WORDS.has(w))
       )
     )
     const sampleCorpus = sampleItems
@@ -916,7 +917,12 @@ export async function verifyAndAuditScoutCandidate(
       .map((it) => `${it.title} ${it.snippet || ''}`)
       .join(' ')
       .toLowerCase()
-    const hasLexicalHit = topicTerms.some((term) => sampleCorpus.includes(term))
+    const hasLexicalHit = topicTerms.some((term) => {
+      if (term.length >= 5) return sampleCorpus.includes(term)
+      return new RegExp(`\\b${term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(
+        sampleCorpus
+      )
+    })
 
     if (!hasLexicalHit && topicTerms.length > 0) {
       let maxCeProb: number | null = null
@@ -1113,7 +1119,7 @@ export async function runWebSearchScout(
       )
       missingTopics.forEach((m, idx) => topicVectors.set(m.t.id, emb.vectors[idx]))
     }
-    if (ctx.antiInterestsText.length >= 4) {
+    if (ctx.antiInterestsText.trim().length > 0) {
       const antiRes = await embedTexts(
         [ctx.antiInterestsText],
         profile.embeddingConfig,
@@ -1175,13 +1181,13 @@ export async function runWebSearchScout(
     }
   }
 
-  // Sort verified cleanly: no anti-interest warning first, then highest semantic fit + depth
+  // Sort verified cleanly: no anti-interest warning first, then highest semantic fit, then depth
   verified.sort((a, b) => {
     const warnDelta =
       (a.antiInterestWarning ? 1 : 0) - (b.antiInterestWarning ? 1 : 0)
     if (warnDelta !== 0) return warnDelta
-    const semDelta = (b.semanticAlignment ?? 0.4) - (a.semanticAlignment ?? 0.4)
-    if (Math.abs(semDelta) > 0.04) return semDelta
+    const semDelta = (b.semanticAlignment ?? 0) - (a.semanticAlignment ?? 0)
+    if (semDelta !== 0) return semDelta
     return (b.verifiedAvgWords ?? 0) - (a.verifiedAvgWords ?? 0)
   })
 

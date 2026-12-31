@@ -1,4 +1,5 @@
 import crypto from 'node:crypto'
+import { SNIPPET_MIN_CHARS } from '../../shared/constants.ts'
 import type { Source } from '../../shared/types.ts'
 import type { RawFetchedItem } from '../connectors/types.ts'
 import type { AppDatabase } from '../db/database.ts'
@@ -260,7 +261,10 @@ export function ingestSourceItems(
           hit?.sourceIds.add(source.id)
         }
         // Enrich snippet if the earlier source (e.g. HN link post) had an empty or terse snippet
-        if ((!targetCluster.snippet || targetCluster.snippet.length < 30) && raw.snippet) {
+        if (
+          (!targetCluster.snippet || targetCluster.snippet.length < SNIPPET_MIN_CHARS) &&
+          raw.snippet
+        ) {
           appDb.db
             .prepare('UPDATE clusters SET snippet = ? WHERE id = ?')
             .run(raw.snippet, clusterId)

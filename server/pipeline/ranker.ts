@@ -1,3 +1,4 @@
+import { ADAPTIVE_GATE_Z } from '../../shared/constants.ts'
 import type {
   ExplorationMode,
   RankingFeatureKey,
@@ -510,7 +511,7 @@ export async function recomputeAllClusterScores(
     }
 
     // Anti-interest embedding
-    if (profile.antiInterestsText.trim().length >= 8) {
+    if (profile.antiInterestsText.trim().length > 0) {
       const antiHash = hashContent(profile.antiInterestsText.trim())
       const cachedAnti = appDb
         .getEmbeddingsMap('anti_interest', activeModelId)
@@ -643,12 +644,18 @@ export async function recomputeAllClusterScores(
 
     const matches = appDb.db
       .prepare(
-        `SELECT cluster_id, bm25(clusters_fts, 2.5, 1.0, 0.5) AS rank_val
+        `SELECT cluster_id, bm25(clusters_fts) AS rank_val
          FROM clusters_fts
          WHERE clusters_fts MATCH ?
          LIMIT 400`
       )
       .all(ftsQuery) as Array<{ cluster_id: string; rank_val: number }>
+
+    const maxAbsRank = matches.reduce(
+      (mx, m) => Math.max(mx, Math.abs(Number(m.rank_val))),
+      0
+    )
+    if (maxAbsRank <= 0) continue
 
     for (const m of matches) {
       let inner = bm25ByCluster.get(m.cluster_id)
@@ -656,7 +663,7 @@ export async function recomputeAllClusterScores(
         inner = new Map<string, number>()
         bm25ByCluster.set(m.cluster_id, inner)
       }
-      inner.set(topic.id, Math.min(1.0, Math.abs(Number(m.rank_val)) / 8))
+      inner.set(topic.id, Math.abs(Number(m.rank_val)) / maxAbsRank)
     }
   }
 
@@ -862,18 +869,13 @@ export async function recomputeAllClusterScores(
       bestCompiled &&
         (bestCompiled.intent === 'research' || activeLens === 'researcher')
     )
-    // Intent-aware freshness decay:
-    // - Research topics: ~28-day half-life (150d horizon) so fresh peer-reviewed or corroborated
-    //   work naturally leads the feed without letting 3-month-old batches squat at #1-#5
-    // - News/Engineering topics: ~2.8-day half-life (60d horizon)
-    const rawFreshness = isResearchTopic
-      ? Math.exp(-ageDays / 40) - (ageDays > 75 ? (ageDays - 75) * 0.01 : 0)
-      : Math.exp(-ageHours / 96) - (ageDays > 30 ? (ageDays - 30) * 0.05 : 0)
+    // Parameter-free monotonic freshness: -ln(1 + ageHours) compresses long tails smoothly
+    // and adapts automatically to daily vs. monthly topic cadences via per-topic z-normalization.
+    const rawFreshness = -Math.log1p(ageHours)
 
     const rawCorroborationHeat = computeLensWeightedSignal(
       extracted,
-      activeLens,
-      ageHours
+      activeLens
     )
     const isUnvettedPreprint = extracted.isUnvettedPreprint
     const hasCommunityHeat = extracted.hasExternalSignal
@@ -1033,12 +1035,12 @@ export async function recomputeAllClusterScores(
   const noveltyStats = computeSeriesStats(
     drafts.map((d) => rawNoveltyById.get(d.id) ?? 0.5)
   )
-  const communityHeatValues = drafts
-    .filter((d) => d.hasCommunityHeat)
+  const heatCandidates = drafts
+    .filter((d) => d.hasCommunityHeat || d.isUnvettedPreprint)
     .map((d) => d.rawCorroborationHeat)
   const heatStats = computeSeriesStats(
-    communityHeatValues.length > 0
-      ? communityHeatValues
+    heatCandidates.length > 0
+      ? heatCandidates
       : drafts.map((d) => d.rawCorroborationHeat)
   )
 
@@ -1069,6 +1071,15 @@ export async function recomputeAllClusterScores(
     }
   }
 
+  const hasUsableSpread = (
+    entry:
+      | { count: number; stats: ReturnType<typeof computeSeriesStats> }
+      | undefined,
+    minCount = 3,
+    minStd = 0.01
+  ): boolean =>
+    Boolean(entry && entry.count >= minCount && entry.stats.std > minStd)
+
   const featureVectors = new Map<string, Record<RankingFeatureKey, number>>()
   const labeledSamples: LabeledRankingSample[] = []
 
@@ -1076,10 +1087,9 @@ export async function recomputeAllClusterScores(
     const tStatsEntry = d.bestTopic
       ? topicSemanticStats.get(d.bestTopic.id)
       : undefined
-    const activeSemStats =
-      tStatsEntry && tStatsEntry.count >= 3 && tStatsEntry.stats.std > 0.01
-        ? tStatsEntry.stats
-        : semanticStats
+    const activeSemStats = hasUsableSpread(tStatsEntry)
+      ? tStatsEntry!.stats
+      : semanticStats
     // Smooth variance floor prevents near-identical cosine batches (std ~ 0.004)
     // from amplifying tiny phrasing wobble into extreme z-scores without an abrupt zero cliff.
     const semanticZ = zNormalize(d.rawSemantic, {
@@ -1092,12 +1102,11 @@ export async function recomputeAllClusterScores(
     })
     const isScoutedOrCurated = d.hasCuratedSource || d.hasScoutedAggregator
     const tCeEntry = d.bestTopic ? topicCeStats.get(d.bestTopic.id) : undefined
-    const activeCeEntry =
-      tCeEntry && tCeEntry.count >= 4 && tCeEntry.stats.std > 0.25
-        ? tCeEntry
-        : globalCeStats.count >= 4 && globalCeStats.stats.std > 0.25
-        ? globalCeStats
-        : null
+    const activeCeEntry = hasUsableSpread(tCeEntry, 4, 0.25)
+      ? tCeEntry!
+      : hasUsableSpread(globalCeStats, 4, 0.25)
+      ? globalCeStats
+      : null
     // Zero-centered cross-encoder feature: missing values impute to the neutral
     // distribution mean (0) instead of double-counting semanticZ.
     const crossFeature =
@@ -1123,25 +1132,12 @@ export async function recomputeAllClusterScores(
         : 1
     const rawTrustZ = zNormalize(d.rawTrust, trustStats)
     let rawHeatZ = 0
-    if (d.hasCommunityHeat) {
+    if (d.hasCommunityHeat || d.isUnvettedPreprint) {
       const perConnStats =
-        d.sourceCount === 1
+        d.hasCommunityHeat && d.sourceCount === 1
           ? channelHeatStats.get(d.primaryConnector)
           : undefined
-      const baseZ = zNormalize(d.rawCorroborationHeat, perConnStats ?? heatStats)
-      const crossSourceBoost =
-        d.sourceCount > 1 ? Math.min(1.2, (d.sourceCount - 1) * 0.45) : 0
-      rawHeatZ = Math.max(-3, Math.min(3, baseZ + crossSourceBoost))
-    } else if (d.isUnvettedPreprint) {
-      rawHeatZ = -0.75
-    } else if (
-      d.primaryConnector === 'rss' &&
-      d.rawTrust >= 0.7 &&
-      d.snippetLength >= 60
-    ) {
-      // Substantive independent RSS essays lack a built-in upvote widget; give trusted
-      // publications a mild neutral-positive baseline so they compete fairly with aggregators
-      rawHeatZ = 0.25
+      rawHeatZ = zNormalize(d.rawCorroborationHeat, perConnStats ?? heatStats)
     }
     const rawNoveltyZ =
       rawNoveltyById.size > 0
@@ -1151,10 +1147,9 @@ export async function recomputeAllClusterScores(
     const tFreshEntry = d.bestTopic
       ? topicFreshStats.get(d.bestTopic.id)
       : undefined
-    const activeFreshStats =
-      tFreshEntry && tFreshEntry.count >= 3 && tFreshEntry.stats.std > 0.01
-        ? tFreshEntry.stats
-        : freshStats
+    const activeFreshStats = hasUsableSpread(tFreshEntry)
+      ? tFreshEntry!.stats
+      : freshStats
 
     const features: Record<RankingFeatureKey, number> = {
       semanticRelevance: semanticZ * (d.bestTopic?.weight ?? 1),
@@ -1208,8 +1203,7 @@ export async function recomputeAllClusterScores(
     const tStatsEntry = d.bestTopic
       ? topicSemanticStats.get(d.bestTopic.id)
       : undefined
-    const hasTopicSpread =
-      Boolean(tStatsEntry && tStatsEntry.count >= 3 && tStatsEntry.stats.std > 0.01)
+    const hasTopicSpread = hasUsableSpread(tStatsEntry)
     const activeSemStats = hasTopicSpread ? tStatsEntry!.stats : semanticStats
     const semanticZ = zNormalize(d.rawSemantic, {
       mean: activeSemStats.mean,
@@ -1249,7 +1243,8 @@ export async function recomputeAllClusterScores(
       ) {
         isGated = 1
       } else {
-        const gate = d.bestTopic.adaptiveThreshold ?? 0.34
+        const adaptiveZ =
+          d.bestTopic.adaptiveThreshold ?? ADAPTIVE_GATE_Z.default
         if (d.isOpportunity && hasSemantic) {
           // Opportunities (CFPs, workshops, fellowships): only drop lower-tail outliers
           if (hasSpread && semanticZ < -1) isGated = 1
@@ -1261,12 +1256,12 @@ export async function recomputeAllClusterScores(
           // keep upper half (semanticZ >= 0) without MS-MARCO hard kill-switches
           if (hasSemantic && hasSpread && semanticZ < 0) isGated = 1
         } else if (d.crossEncoderProb !== null) {
-          // Authoritative Cross-Encoder gate on uncurated broad firehoses
-          if (d.crossEncoderProb < gate) isGated = 1
+          // Authoritative Cross-Encoder gate on uncurated broad firehoses:
+          // default adaptiveZ = 0 maps to the natural logit >= 0 (prob >= 0.5) boundary.
+          if (toCeLogit(d.crossEncoderProb) < adaptiveZ) isGated = 1
         } else if (hasSemantic && hasSpread) {
-          // Pre-Cross-Encoder broad firehose fallback: above corpus mean shifted by adaptive gate
-          const adaptiveShiftZ = (gate - 0.34) * 2
-          if (semanticZ < adaptiveShiftZ) isGated = 1
+          // Pre-Cross-Encoder broad firehose fallback: corpus mean shifted by adaptive z-offset
+          if (semanticZ < adaptiveZ) isGated = 1
         }
       }
     }
@@ -1355,17 +1350,18 @@ export async function recomputeAllClusterScores(
         }
       }
 
-      const mutedPenalty = d.mutedHit ? 45 : 0
-      const feedbackDelta = d.feedback === 1 ? 18 : d.feedback === -1 ? -80 : 0
       const fatiguePenalty =
         isGated === 0 && !d.read && !d.saved && d.feedback === 0
           ? computeImpressionFatigue(d.impressionsCount, scoreStd)
           : 0
-      const llmBonus = d.hasWhyItMatters ? 3 : 0
 
-      const tier1 =
-        learnedScore - mutedPenalty + feedbackDelta + ucbDelta - fatiguePenalty
-      const finalScore = Number(Math.max(0, tier1 + llmBonus).toFixed(2))
+      // Preserve the clean model score in tier1_score so undoing a downvote restores it directly.
+      const tier1 = learnedScore + ucbDelta - fatiguePenalty
+      const feedbackBoost = d.feedback === 1 ? scoreStd : 0
+      const finalScore =
+        d.mutedHit || d.feedback === -1
+          ? 0
+          : Number(Math.max(0, tier1 + feedbackBoost).toFixed(2))
       const reportedSemantic =
         d.crossEncoderProb !== null &&
         !d.hasCuratedSource &&
@@ -1489,7 +1485,6 @@ export async function runCrossEncoderBackgroundPass(
         query: string
         hash: string
         biSim: number
-        priority: number
       }> = []
 
       const maxTopicAgeDays =
@@ -1549,14 +1544,12 @@ export async function runCrossEncoderBackgroundPass(
         const cached = existingCE.get(`${topic.id}|${r.id}`)
         if (cached && cached.contentHash === pairHash) continue
 
-        const priority = biSim + (ageDays <= 14 ? 0.03 : 0)
         candidates.push({
           clusterId: r.id,
           doc,
           query: ceQuery,
           hash: pairHash,
           biSim,
-          priority,
         })
       }
 
@@ -1567,7 +1560,7 @@ export async function runCrossEncoderBackgroundPass(
         const meanBiSim = computeSeriesStats(candidates.map((c) => c.biSim)).mean
         shortlist = candidates.filter((c) => c.biSim >= meanBiSim)
       }
-      shortlist.sort((a, b) => b.priority - a.priority)
+      shortlist.sort((a, b) => b.biSim - a.biSim)
       for (const c of shortlist.slice(0, maxPairsPerTopic)) {
         pending.push({
           topicId: topic.id,

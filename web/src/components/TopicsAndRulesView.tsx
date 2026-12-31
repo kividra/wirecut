@@ -1,5 +1,6 @@
 import { Check, Globe, Palette, Plus, ShieldAlert, SlidersHorizontal, Sparkles, Trash2 } from 'lucide-react'
 import { useState } from 'react'
+import { TOPIC_WEIGHT } from '@shared/constants.ts'
 import {
   ALL_CONTENT_KINDS,
   CONTENT_KIND_META,
@@ -131,7 +132,7 @@ export function TopicsAndRulesView({
 }: TopicsAndRulesViewProps) {
   const [name, setName] = useState('')
   const [description, setDescription] = useState('')
-  const [weight, setWeight] = useState(1.1)
+  const [weight, setWeight] = useState<number>(TOPIC_WEIGHT.default)
   const [newLens, setNewLens] = useState<ReaderLens>('auto')
   const [newColor, setNewColor] = useState(CURATED_TOPIC_SWATCHES[0].hex)
   const [savingTopic, setSavingTopic] = useState(false)
@@ -278,7 +279,7 @@ export function TopicsAndRulesView({
       })
       setName('')
       setDescription('')
-      setWeight(1.1)
+      setWeight(TOPIC_WEIGHT.default)
       setNewLens('auto')
       setNewColor(
         CURATED_TOPIC_SWATCHES[(topics.length + 1) % CURATED_TOPIC_SWATCHES.length]
@@ -417,8 +418,8 @@ export function TopicsAndRulesView({
               <input
                 id="new-topic-weight"
                 type="range"
-                min="0.5"
-                max="2.0"
+                min={TOPIC_WEIGHT.min}
+                max={TOPIC_WEIGHT.max}
                 step="0.1"
                 value={weight}
                 onChange={(e) => setWeight(Number(e.target.value))}

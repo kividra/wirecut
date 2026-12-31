@@ -1,6 +1,7 @@
 import { Readability } from '@mozilla/readability'
 import { parseHTML } from 'linkedom'
 import sanitizeHtml from 'sanitize-html'
+import { READING_WPM, SNIPPET_MIN_CHARS } from '../../shared/constants.ts'
 import type {
   CleanArticleResponse,
   ClusterSourceBadge,
@@ -115,7 +116,7 @@ export async function extractCleanArticleAndDiscussions(
     cleanHtml: articlePart.cleanHtml,
     excerpt: articlePart.excerpt ?? (cluster.snippet || null),
     wordCount: articlePart.wordCount,
-    readingTimeMinutes: Math.max(1, Math.round(articlePart.wordCount / 220)),
+    readingTimeMinutes: Math.max(1, Math.round(articlePart.wordCount / READING_WPM)),
     extractedAt: new Date().toISOString(),
     extractionFallback: articlePart.extractionFallback,
     discussions,
@@ -288,12 +289,12 @@ export async function backfillMissingSnippets(
        FROM clusters
        WHERE is_gated = 0
          AND feedback >= 0
-         AND length(trim(coalesce(snippet, ''))) < 25
+         AND length(trim(coalesce(snippet, ''))) < ?
          AND coalesce(summary_takeaway, '') = ''
        ORDER BY final_score DESC
        LIMIT ?`
     )
-    .all(maxClusters) as Array<{
+    .all(SNIPPET_MIN_CHARS, maxClusters) as Array<{
     id: string
     canonical_url: string
     representative_title: string

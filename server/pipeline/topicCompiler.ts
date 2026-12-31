@@ -1,3 +1,4 @@
+import { SOURCE_TRUST } from '../../shared/constants.ts'
 import { normalizeContentMix } from '../../shared/metrics.ts'
 import type {
   ConnectorType,
@@ -209,14 +210,14 @@ function selectArxivCategories(
   fullText: string
 ): string[] {
   if (domain === 'ai_ml') {
-    const cats = ['cs.LG', 'cs.AI', 'cs.CL']
+    const specific: string[] = []
     if (/\b(vision|image|video|multimodal|vlm|diffusion)\b/i.test(fullText)) {
-      cats.push('cs.CV')
+      specific.push('cs.CV')
     }
     if (/\b(robot|robotics|embodied)\b/i.test(fullText)) {
-      cats.push('cs.RO')
+      specific.push('cs.RO')
     }
-    return cats.slice(0, 3)
+    return [...specific, 'cs.LG', 'cs.AI', 'cs.CL'].slice(0, 3)
   }
   if (domain === 'systems') {
     if (/\b(compiler|language|type\s+system|wasm|jit)\b/i.test(fullText)) {
@@ -521,7 +522,7 @@ export function compileTopicIntent(topic: Topic): CompiledTopicIntent {
               facet.canonical
             )}&searchtype=title`,
             status: 'active',
-            trustScore: 0.72,
+            trustScore: SOURCE_TRUST.active,
             discoveryReason: `Title-scoped ArXiv query for "${facet.canonical}"`,
           })
         }
@@ -532,7 +533,7 @@ export function compileTopicIntent(topic: Topic): CompiledTopicIntent {
           urlOrQuery: arxivCategories.join(','),
           siteUrl: `https://arxiv.org/list/${arxivCategories[0]}/recent`,
           status: 'active',
-          trustScore: 0.68,
+          trustScore: SOURCE_TRUST.active,
           discoveryReason: `Compiled ArXiv category stream for ${topic.name}`,
         })
       }
@@ -552,7 +553,7 @@ export function compileTopicIntent(topic: Topic): CompiledTopicIntent {
         urlOrQuery: hnQuery,
         siteUrl: `https://hn.algolia.com/?q=${encodeURIComponent(facet.canonical)}`,
         status: 'active',
-        trustScore: 0.68,
+        trustScore: SOURCE_TRUST.active,
         discoveryReason: `High-signal HN discussions (>=25 pts) for "${facet.canonical}"`,
       })
     }
@@ -567,7 +568,7 @@ export function compileTopicIntent(topic: Topic): CompiledTopicIntent {
         urlOrQuery: hnQuery,
         siteUrl: `https://hn.algolia.com/?q=${encodeURIComponent(facet.canonical)}`,
         status: 'trial',
-        trustScore: 0.58,
+        trustScore: SOURCE_TRUST.trial,
         discoveryReason: `Compiled topic search for "${facet.canonical}"`,
       })
     }

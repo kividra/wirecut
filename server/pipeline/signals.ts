@@ -53,13 +53,6 @@ const PEER_TIER_RANK: Record<PeerReviewTier, number> = {
   oral: 4,
 }
 
-const PEER_TIER_SCORE: Record<PeerReviewTier, number> = {
-  under_review: 1.0,
-  accepted: 2.1,
-  spotlight: 2.6,
-  oral: 3.1,
-}
-
 function formatCompactCount(n: number): string {
   if (n >= 1000) return `${(n / 1000).toFixed(1)}k`
   return String(Math.round(n))
@@ -152,7 +145,7 @@ export function extractClusterSignals(
     if (cType === 'bluesky') {
       socialEngagement = Math.max(
         socialEngagement,
-        Number(row.scorePoints ?? 0) + Number(row.commentCount ?? 0) * 1.5
+        Number(row.scorePoints ?? 0) + Number(row.commentCount ?? 0)
       )
     }
 
@@ -168,8 +161,12 @@ export function extractClusterSignals(
       }
     }
 
-    if (cType === 'github' && row.scorePoints > 0) {
-      githubStars = Math.max(githubStars, Math.round(row.scorePoints * 5))
+    if (
+      cType === 'github' &&
+      row.scorePoints > 0 &&
+      typeof meta.githubStars !== 'number'
+    ) {
+      githubStars = Math.max(githubStars, Number(row.scorePoints))
     }
 
     if (
@@ -180,7 +177,7 @@ export function extractClusterSignals(
     ) {
       const pts = Number(meta.hnPoints ?? row.scorePoints ?? 0)
       const cmts = Number(meta.hnComments ?? row.commentCount ?? 0)
-      if (pts + cmts * 0.5 >= communityPoints + communityComments * 0.5) {
+      if (pts + cmts >= communityPoints + communityComments) {
         communityPoints = Math.max(communityPoints, pts)
         communityComments = Math.max(communityComments, cmts)
         communitySourceLabel =
@@ -197,22 +194,21 @@ export function extractClusterSignals(
     }
   }
 
-  const peerReviewScore = peerReviewTier ? PEER_TIER_SCORE[peerReviewTier] : 0
-  const venueCallScore = venueCallLabel ? 1.5 : 0
-  const forumScore = forumKarma > 0 ? Math.log1p(forumKarma) * 0.6 : 0
-  const socialScore =
-    socialEngagement > 0 ? Math.log1p(socialEngagement) * 0.5 : 0
-  const editorialScore = editorialSource ? 1.2 : 0
+  const peerReviewScore = peerReviewTier ? PEER_TIER_RANK[peerReviewTier] : 0
+  const venueCallScore = venueCallLabel ? 1 : 0
+  const forumScore = forumKarma > 0 ? Math.log1p(forumKarma) : 0
+  const socialScore = socialEngagement > 0 ? Math.log1p(socialEngagement) : 0
+  const editorialScore = editorialSource ? 1 : 0
   const specialistScore = Math.max(forumScore, socialScore, editorialScore)
   const practitionerScore =
     hfUpvotes > 0 || githubStars > 0
-      ? Math.log1p(hfUpvotes) * 0.55 + Math.log1p(githubStars) * 0.3
+      ? Math.log1p(hfUpvotes + githubStars)
       : 0
   const generalistScore =
     communityPoints > 0 || communityComments > 0
-      ? Math.log1p(communityPoints + communityComments * 0.6) * 0.5
+      ? Math.log1p(communityPoints + communityComments)
       : 0
-  const multiSourceBonus = Math.max(0, sourceCount - 1) * 1.15
+  const multiSourceBonus = Math.log1p(Math.max(0, sourceCount - 1))
 
   const hasExternalSignal =
     peerReviewScore > 0 ||
@@ -253,31 +249,21 @@ export function extractClusterSignals(
 }
 
 /**
- * Combines distinct signal dimensions strictly according to the topic's active Lens,
- * optionally applying time-decayed momentum (X.com-style continuous velocity) so breaking
- * items with fast early traction rise naturally and yield as they age.
+ * Combines distinct signal dimensions strictly according to the topic's active Lens.
+ * Freshness is scored as its own per-topic normalized feature in ranker.ts.
  */
 export function computeLensWeightedSignal(
   signals: ExtractedClusterSignals,
-  lens: ResolvedReaderLens,
-  ageHours?: number
+  lens: ResolvedReaderLens
 ): number {
   const w = LENS_SIGNAL_WEIGHTS[lens]
-  const rawDynamic =
+  return (
     signals.generalistScore * w.generalistDiscussion +
     signals.practitionerScore * w.practitionerAdoption +
-    signals.specialistScore * w.specialistEndorsement
-  const staticStructural =
-    signals.peerReviewScore * w.peerReview +
-    signals.venueCallScore * Math.max(0.6, w.peerReview) +
+    signals.specialistScore * w.specialistEndorsement +
+    (signals.peerReviewScore + signals.venueCallScore) * w.peerReview +
     signals.multiSourceBonus
-
-  if (ageHours === undefined || !Number.isFinite(ageHours)) {
-    return rawDynamic + staticStructural
-  }
-  // Smooth continuous velocity factor: strong boost for fresh 0-24h momentum, gentle taper afterward
-  const velocityFactor = 1.65 / Math.pow(Math.max(0, ageHours) / 18 + 1, 0.45)
-  return rawDynamic * velocityFactor + staticStructural
+  )
 }
 
 /**

@@ -44,13 +44,24 @@ const EXPLORATION_CADENCE: Record<
   high: { firstIndex: 3, interval: 4 }, // #4, #8, #12...
 }
 
-function computeMedian(values: number[]): number {
+function computePercentile(values: number[], p: number): number {
   if (values.length === 0) return 0
   const sorted = [...values].sort((a, b) => a - b)
-  const mid = Math.floor(sorted.length / 2)
-  return sorted.length % 2 === 1
-    ? sorted[mid]
-    : (sorted[mid - 1] + sorted[mid]) / 2
+  const idx = Math.max(0, Math.min(sorted.length - 1, Math.floor((sorted.length - 1) * p)))
+  return sorted[idx]
+}
+
+function computeExponentialExposure(
+  history: StoryCluster[],
+  matches: (item: StoryCluster) => boolean
+): number {
+  let exposure = 0
+  let decay = 0.5
+  for (let i = history.length - 1; i >= 0; i -= 1) {
+    if (matches(history[i])) exposure += decay
+    decay *= 0.5
+  }
+  return exposure
 }
 
 function getPrimarySourceId(c: StoryCluster): string {
@@ -85,8 +96,8 @@ function computeSourceUncertainty(
 
 /**
  * Stage 3 Diversity & Exploration Reranker:
- * - Exploit slots: Greedy Maximal Marginal Relevance (MMR) + Soft Sliding-Window
- *   Topic & Source Interleaving.
+ * - Exploit slots: Greedy Maximal Marginal Relevance (MMR) + parameter-free exponential
+ *   recency exposure (2^(-k)) for topic, source, and aggregator channel interleaving.
  * - Exploration slots (Layer B): Every Kth slot (never #1–#3), deterministically
  *   surfaces the highest-utility untested/trial source or above-median novel story
  *   that clears the score-distribution-aware pool median guardrail (>= p50).
@@ -114,7 +125,7 @@ export function diversifyClusters(
   const n = candidates.length
   const targetCount = Math.min(limit, n)
 
-  // 1. Min-max normalize relevance scores into [0, 1] and compute ungated pool median (p50)
+  // 1. Min-max normalize relevance scores into [0, 1] and compute ungated pool quartiles
   let minScore = Infinity
   let maxScore = -Infinity
   const ungatedScores: number[] = []
@@ -125,10 +136,10 @@ export function diversifyClusters(
   }
   const scoreSpan = Math.max(1e-3, maxScore - minScore)
   const normRel = candidates.map((c) => (c.finalScore - minScore) / scoreSpan)
-  const explorationFloor = computeMedian(ungatedScores)
+  const explorationFloor = computePercentile(ungatedScores, 0.5)
 
-  // 2. Estimate pool baseline pairwise cosine (fast sample of up to 40 pairs) so MMR
-  //    works identically across all-MiniLM (baseline ~0.2) and EmbeddingGemma 2 (baseline ~0.6)
+  // 2. Estimate pool baseline pairwise cosine so MMR works identically across
+  //    all-MiniLM (baseline ~0.2) and EmbeddingGemma 2 (baseline ~0.6)
   let baseCosSum = 0
   let baseCosCount = 0
   const sampleLimit = Math.min(n, 24)
@@ -145,7 +156,7 @@ export function diversifyClusters(
   const baselineCos = baseCosCount > 0 ? baseCosSum / baseCosCount : 0.25
   const cosHeadroom = Math.max(0.15, 1 - baselineCos)
 
-  // 3. Greedy selection with sliding semantic, topic, source windows + controlled exploration + content-mix quotas
+  // 3. Greedy selection with semantic MMR, exponential exposure decay, exploration & content-mix quotas
   const selected: StoryCluster[] = []
   const history: StoryCluster[] = (opts.seedWindow ?? []).slice(-6)
   const used = new Uint8Array(n)
@@ -169,7 +180,7 @@ export function diversifyClusters(
   for (const h of opts.seedWindow ?? []) {
     recordSelectedMix(h)
   }
-  const secondaryQualityFloor = Math.max(35, explorationFloor * 0.78)
+  const secondaryQualityFloor = computePercentile(ungatedScores, 0.25)
 
   const computeCenteredRedundancy = (
     c: StoryCluster,
@@ -189,9 +200,6 @@ export function diversifyClusters(
 
   for (let step = 0; step < targetCount; step += 1) {
     const recentSem = history.slice(-SEM_WINDOW)
-    const recentTopic4 = history.slice(-4)
-    const recentSource5 = history.slice(-5)
-    const recentSource2 = history.slice(-2)
 
     // Layer B: Controlled Exploration Slot (never slots #1–#3)
     if (isExplorationSlot(step, explorationMode)) {
@@ -217,11 +225,11 @@ export function diversifyClusters(
         // Score-distribution-aware relevance guardrail: must sit at or above ungated pool median
         if (c.isGated || c.finalScore < explorationFloor) continue
 
-        // Source freshness: don't repeat a source seen in the last 5 slots
+        // Source freshness: don't repeat a source seen in the recent semantic window
         const srcId = getPrimarySourceId(c)
         if (
           srcId &&
-          recentSource5.some((h) => getPrimarySourceId(h) === srcId)
+          recentSem.some((h) => getPrimarySourceId(h) === srcId)
         ) {
           continue
         }
@@ -261,7 +269,7 @@ export function diversifyClusters(
       }
 
       // Pool-novelty-aware trigger: qualify if untested/trial source OR above-median semantic novelty
-      const medianNovelty = computeMedian(noveltySamples)
+      const medianNovelty = computePercentile(noveltySamples, 0.5)
       let bestExploreIdx = -1
       let bestExploreUtil = -Infinity
 
@@ -269,10 +277,9 @@ export function diversifyClusters(
         const isNovel = item.hasVector && item.semanticNovelty > medianNovelty
         if (item.sourceUncertainty <= 0 && !isNovel) continue
 
+        // Unweighted mean over three [0, 1]-normalized signals
         const exploreUtil =
-          0.45 * normRel[item.idx] +
-          0.35 * item.sourceUncertainty +
-          0.2 * item.semanticNovelty
+          (normRel[item.idx] + item.sourceUncertainty + item.semanticNovelty) / 3
 
         if (exploreUtil > bestExploreUtil) {
           bestExploreUtil = exploreUtil
@@ -295,7 +302,7 @@ export function diversifyClusters(
 
     // Content-Mix Quota Check (never overrides slot #1):
     // When a topic defines a primaryKind (e.g. 'paper' at 65%) and secondary enabledKinds,
-    // reserve ~35% of slots round-robin across enabled secondary kinds that pass the quality floor,
+    // reserve remaining slots round-robin across enabled secondary kinds that pass the p25 floor,
     // and ensure primary papers never drop below their target majority share.
     let preferredQuotaIndices: Set<number> | null = null
     if (
@@ -303,7 +310,6 @@ export function diversifyClusters(
       topicContentMixes &&
       topicContentMixes.size > 0
     ) {
-      // Find the highest-scoring remaining candidate's topic to check its quota balance
       let leadTopicId: string | null = null
       for (let i = 0; i < n; i += 1) {
         if (!used[i] && candidates[i].primaryTopicId) {
@@ -325,7 +331,6 @@ export function diversifyClusters(
           totalForTopic > 0 ? primaryCount / totalForTopic : 0
 
         if (totalForTopic >= 2 && primaryRatio >= mix.primaryShare) {
-          // Reserve this slot for an under-represented enabled secondary kind passing quality floor
           const secondaryBuckets = new Map<ContentKind, number[]>()
           for (let i = 0; i < n; i += 1) {
             if (used[i]) continue
@@ -345,7 +350,6 @@ export function diversifyClusters(
             secondaryBuckets.set(c.contentKind, arr)
           }
           if (secondaryBuckets.size > 0) {
-            // Pick the least-represented available secondary kind(s) so all enabled types surface
             let minKindCount = Infinity
             for (const kind of secondaryBuckets.keys()) {
               const cnt = kindMap?.get(kind) ?? 0
@@ -361,11 +365,7 @@ export function diversifyClusters(
               preferredQuotaIndices = chosenPool
             }
           }
-        } else if (
-          totalForTopic >= 2 &&
-          primaryRatio < mix.primaryShare - 0.12
-        ) {
-          // Primary share fell below target — prefer primaryKind candidates so secondary items never crowd out papers
+        } else if (totalForTopic >= 2 && primaryRatio < mix.primaryShare) {
           const primaryPool = new Set<number>()
           for (let i = 0; i < n; i += 1) {
             if (used[i]) continue
@@ -389,25 +389,12 @@ export function diversifyClusters(
     let bestIdx = -1
     let bestObj = -Infinity
 
-    // Compute tail streaks once per step
-    const tail = history[history.length - 1]
-    const prevTail = history[history.length - 2]
-    const tailTopic = tail?.primaryTopicId ?? null
-    const topicStreak2 =
-      Boolean(tailTopic) && prevTail?.primaryTopicId === tailTopic
-    const tailConnector = tail ? getPrimaryConnector(tail) : ''
-    const connectorStreak2 =
-      Boolean(tailConnector) &&
-      prevTail !== undefined &&
-      getPrimaryConnector(prevTail) === tailConnector
-
     for (let i = 0; i < n; i += 1) {
       if (used[i]) continue
       if (preferredQuotaIndices && !preferredQuotaIndices.has(i)) continue
       const c = candidates[i]
 
       if (!mmrParams) {
-        // Diversity off, exploration on: pick highest remaining finalScore
         if (c.finalScore > bestObj) {
           bestObj = c.finalScore
           bestIdx = i
@@ -417,60 +404,37 @@ export function diversifyClusters(
 
       const { lambda, alpha } = mmrParams
 
-      // Axis 1: Centered Semantic Redundancy (MMR) over last 6 selected items
+      // Axis 1: Centered Semantic Redundancy (MMR)
       const maxCenteredRedundancy = computeCenteredRedundancy(c, recentSem)
 
-      // Axis 2: Soft Topic Interleaving
-      let topicPenalty = 0
-      if (!opts.skipTopicDiversity && c.primaryTopicId) {
-        let recentTopicHits = 0
-        for (const h of recentTopic4) {
-          if (h.primaryTopicId === c.primaryTopicId) recentTopicHits += 1
-        }
-        topicPenalty += recentTopicHits * 0.07
-        if (topicStreak2 && c.primaryTopicId === tailTopic) {
-          topicPenalty += 0.24
-        }
-      }
+      // Axis 2: Parameter-free Exponential Recency Exposure for Topic Interleaving
+      const topicExposure =
+        !opts.skipTopicDiversity && c.primaryTopicId
+          ? computeExponentialExposure(
+              history,
+              (h) => h.primaryTopicId === c.primaryTopicId
+            )
+          : 0
 
-      // Axis 3: Source & Connector Channel Fatigue
-      let sourcePenalty = 0
+      // Axis 3: Parameter-free Exponential Recency Exposure for Source & Aggregator Channel Fatigue
+      let sourceExposure = 0
       if (!opts.skipSourceDiversity) {
         const srcId = getPrimarySourceId(c)
         if (srcId) {
-          let hits5 = 0
-          for (const h of recentSource5) {
-            if (getPrimarySourceId(h) === srcId) hits5 += 1
-          }
-          let hits2 = 0
-          for (const h of recentSource2) {
-            if (getPrimarySourceId(h) === srcId) hits2 += 1
-          }
-          if (hits2 > 0) sourcePenalty += 0.18
-          if (hits5 > hits2) sourcePenalty += (hits5 - hits2) * 0.07
+          sourceExposure += computeExponentialExposure(
+            history,
+            (h) => getPrimarySourceId(h) === srcId
+          )
         }
-
         if (!opts.skipConnectorDiversity) {
           const conn = getPrimaryConnector(c)
-          if (conn) {
-            let connHits5 = 0
-            for (const h of recentSource5) {
-              if (getPrimaryConnector(h) === conn) connHits5 += 1
-            }
-            if (conn === 'rss') {
-              // Independent blogs already carry distinct sourceIds; apply only a light RSS streak guard
-              if (connHits5 >= 3) sourcePenalty += (connHits5 - 2) * 0.05
-              if (connectorStreak2 && conn === tailConnector) {
-                sourcePenalty += 0.08
-              }
-            } else {
-              // Aggregator channels (HN, Reddit, Lobsters, Bluesky, GitHub, ArXiv) often span many
-              // synthetic query sourceIds; cap monoculture streaks across the 5-item sliding window
-              if (connHits5 >= 2) sourcePenalty += (connHits5 - 1) * 0.11
-              if (connectorStreak2 && conn === tailConnector) {
-                sourcePenalty += 0.22
-              }
-            }
+          // Independent RSS publications already have distinct sourceIds; apply channel exposure
+          // to shared aggregator channels (HN, Reddit, Lobsters, Bluesky, GitHub, ArXiv)
+          if (conn && conn !== 'rss') {
+            sourceExposure += computeExponentialExposure(
+              history,
+              (h) => getPrimaryConnector(h) === conn
+            )
           }
         }
       }
@@ -478,7 +442,7 @@ export function diversifyClusters(
       const obj =
         lambda * normRel[i] -
         (1 - lambda) * maxCenteredRedundancy -
-        alpha * (topicPenalty + sourcePenalty)
+        alpha * (topicExposure + sourceExposure)
 
       if (obj > bestObj) {
         bestObj = obj

@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { BRIEFING_SCORE_BOOST_MAX } from '../../shared/constants.ts'
 import type {
   BriefingEdition,
   LlmConfig,
@@ -15,7 +16,11 @@ const LlmBriefingResponseSchema = z.object({
   selected: z.array(
     z.object({
       id: z.string(),
-      scoreBoost: z.number().min(-30).max(30).optional(),
+      scoreBoost: z
+        .number()
+        .min(-BRIEFING_SCORE_BOOST_MAX)
+        .max(BRIEFING_SCORE_BOOST_MAX)
+        .optional(),
       takeaway: z.string(),
       whyItMatters: z.string(),
     })
@@ -300,7 +305,7 @@ export async function listAvailableLlmModels(
 
     const filtered =
       provider === 'openai'
-        ? rawIds.filter((m) => /^(gpt-|o[134]|chatgpt-)/i.test(m.id))
+        ? rawIds.filter((m) => /^(gpt-|o\d+|chatgpt-)/i.test(m.id))
         : rawIds
 
     const live: LlmModelOption[] = filtered

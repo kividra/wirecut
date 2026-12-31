@@ -5,6 +5,13 @@ import { serve } from '@hono/node-server'
 import { Hono } from 'hono'
 import { cors } from 'hono/cors'
 import { z } from 'zod'
+import {
+  DEFAULT_PORT,
+  IMPRESSION_BATCH_MAX,
+  SOURCE_TRUST,
+  SYNC_INTERVAL_MINUTES,
+  TOPIC_WEIGHT,
+} from '../shared/constants.ts'
 import type {
   ConnectorType,
   ContentKind,
@@ -272,7 +279,11 @@ export function createServerApp(
       mutedTerms: z.array(z.string().max(120)).max(200).optional(),
       briefingSchedule: z
         .object({
-          syncIntervalMinutes: z.number().min(5).max(1440).optional(),
+          syncIntervalMinutes: z
+            .number()
+            .min(SYNC_INTERVAL_MINUTES.min)
+            .max(SYNC_INTERVAL_MINUTES.max)
+            .optional(),
           briefingTimes: z.array(z.string().max(16)).max(12).optional(),
           maxBriefingItems: z.number().min(3).max(50).optional(),
         })
@@ -374,7 +385,11 @@ export function createServerApp(
             name: z.string().min(2),
             description: z.string(),
             keywords: z.array(z.string()).optional(),
-            weight: z.number().optional(),
+            weight: z
+              .number()
+              .min(TOPIC_WEIGHT.min)
+              .max(TOPIC_WEIGHT.max)
+              .optional(),
             lens: z.enum(['auto', 'researcher', 'engineer', 'balanced']).optional(),
             contentMix: contentMixSchema.optional(),
             enabled: z.boolean().optional(),
@@ -537,7 +552,11 @@ export function createServerApp(
       name: z.string().min(2),
       description: z.string().default(''),
       keywords: z.array(z.string()).optional(),
-      weight: z.number().min(0.2).max(3).optional(),
+      weight: z
+        .number()
+        .min(TOPIC_WEIGHT.min)
+        .max(TOPIC_WEIGHT.max)
+        .optional(),
       color: z.string().regex(/^#[0-9a-fA-F]{6}$/).nullable().optional(),
       lens: z.enum(['auto', 'researcher', 'engineer', 'balanced']).optional(),
       contentMix: contentMixSchema.nullable().optional(),
@@ -951,10 +970,10 @@ export function createServerApp(
         status: item.status,
         trustScore:
           item.status === 'pinned'
-            ? 0.9
+            ? SOURCE_TRUST.pinned
             : item.status === 'active'
-            ? 0.76
-            : 0.62,
+            ? SOURCE_TRUST.active
+            : SOURCE_TRUST.trial,
         discoveryReason: `AI Web Scout (${item.scoutMeta.epistemicRole.replace('_', ' ')}): ${item.scoutMeta.blindspotCovered}`,
         scoutMeta: item.scoutMeta,
         staged: false,
@@ -1215,13 +1234,14 @@ export function createServerApp(
             )
           }
         }
+        const perTopicShare = Math.ceil(limit / enabledTopics.length)
         for (const t of enabledTopics) {
-          if ((countsByTopic.get(t.id) ?? 0) >= 5) continue
+          if ((countsByTopic.get(t.id) ?? 0) >= perTopicShare) continue
           const extra = appDb.queryClusters({
             topicId: t.id,
             unreadOnly,
             minScore,
-            limit: 8,
+            limit: perTopicShare,
             offset: 0,
           })
           for (const ex of extra) {
@@ -1430,7 +1450,7 @@ export function createServerApp(
   app.post('/api/stream/impressions', async (c) => {
     const { clusterIds } = z
       .object({
-        clusterIds: z.array(z.string().min(1)).max(40),
+        clusterIds: z.array(z.string().min(1)).max(IMPRESSION_BATCH_MAX),
       })
       .parse(await c.req.json())
 
@@ -1610,7 +1630,7 @@ export async function startWirecutServer(opts: {
   staticDir?: string
   startBackgroundLoop?: boolean
 } = {}): Promise<RunningWirecutServer> {
-  const port = opts.port ?? Number(process.env.PORT || 3456)
+  const port = opts.port ?? Number(process.env.PORT || DEFAULT_PORT)
   const hostname = opts.hostname ?? process.env.HOST ?? '127.0.0.1'
   const appDb = new AppDatabase(opts.dbPath)
   const { app, syncEngine } = createServerApp(appDb, {
@@ -1681,7 +1701,7 @@ const isMain =
     process.argv[1].replace(/\\/g, '/').endsWith('server/index.ts'))
 
 if (isMain) {
-  const port = Number(process.env.PORT || 3456)
+  const port = Number(process.env.PORT || DEFAULT_PORT)
   const hostname = process.env.HOST ?? '0.0.0.0'
   void startWirecutServer({ port, hostname }).then((running) => {
     let shuttingDown = false

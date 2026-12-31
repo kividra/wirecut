@@ -14,8 +14,9 @@ interface LocalModelProfile {
   pooling: 'mean' | 'cls' | 'last_token'
   queryPrefix: string
   documentPrefix: string
-  batchSize: number
 }
+
+const LOCAL_EMBED_BATCH_SIZE = 4
 
 let localPipelinePromise: Promise<FeatureExtractionPipeline> | null = null
 let localModelLoaded: string | null = null
@@ -45,7 +46,6 @@ export function resolveLocalModelProfile(modelName: string): LocalModelProfile {
       pooling: 'mean',
       queryPrefix: 'task: search result | query: ',
       documentPrefix: 'title: none | text: ',
-      batchSize: 8,
     }
   }
   if (lower.includes('qwen3-embedding')) {
@@ -55,7 +55,6 @@ export function resolveLocalModelProfile(modelName: string): LocalModelProfile {
       queryPrefix:
         'Instruct: Given a topic interest description, retrieve relevant technical articles and research papers\nQuery: ',
       documentPrefix: '',
-      batchSize: 8,
     }
   }
   if (lower.includes('mxbai-embed') || lower.includes('bge-') || lower.includes('arctic-embed')) {
@@ -64,7 +63,6 @@ export function resolveLocalModelProfile(modelName: string): LocalModelProfile {
       pooling: 'cls',
       queryPrefix: 'Represent this sentence for searching relevant passages: ',
       documentPrefix: '',
-      batchSize: 12,
     }
   }
   if (lower.includes('nomic-embed')) {
@@ -73,7 +71,6 @@ export function resolveLocalModelProfile(modelName: string): LocalModelProfile {
       pooling: 'mean',
       queryPrefix: 'search_query: ',
       documentPrefix: 'search_document: ',
-      batchSize: 12,
     }
   }
   return {
@@ -81,7 +78,6 @@ export function resolveLocalModelProfile(modelName: string): LocalModelProfile {
     pooling: 'mean',
     queryPrefix: '',
     documentPrefix: '',
-    batchSize: 16,
   }
 }
 
@@ -188,7 +184,7 @@ async function runLocalOnnxEmbedding(
   const profile = resolveLocalModelProfile(model)
   const prefix = role === 'query' ? profile.queryPrefix : profile.documentPrefix
   const results: Float32Array[] = []
-  const batchSize = Math.min(4, profile.batchSize)
+  const batchSize = LOCAL_EMBED_BATCH_SIZE
 
   for (let i = 0; i < texts.length; i += batchSize) {
     const slice = texts
