@@ -47,6 +47,7 @@ Section "Install" SecInstall
   nsExec::ExecToStack '"$SYSDIR\taskkill.exe" /IM "${APP_EXE}" /T'
   Pop $0
   Pop $1
+  ClearErrors
 
   SetOutPath "$INSTDIR"
 
@@ -55,10 +56,13 @@ Section "Install" SecInstall
   File "/oname=$PLUGINSDIR\app-64.7z" "${APP_64}"
   SetCompress auto
 
+  ; Nsis7z::Extract extracts into $OUTDIR and does not push a return code onto the stack
+  ClearErrors
   Nsis7z::Extract "$PLUGINSDIR\app-64.7z"
-  Pop $0
-  ${If} $0 != "0"
-    MessageBox MB_OK|MB_ICONSTOP "Failed to extract ${PRODUCT_NAME} files (code $0)."
+  Delete "$PLUGINSDIR\app-64.7z"
+  ${IfNot} ${FileExists} "$INSTDIR\${APP_EXE}"
+  ${OrIfNot} ${FileExists} "$INSTDIR\resources\app.asar"
+    MessageBox MB_OK|MB_ICONSTOP "Failed to extract ${PRODUCT_NAME} files to $INSTDIR."
     Abort
   ${EndIf}
 
