@@ -46,9 +46,6 @@ function buildHexPalette(hex: string): TopicPalette {
   }
 }
 
-export const TOPIC_PALETTES: ReadonlyArray<TopicPalette> =
-  CURATED_TOPIC_SWATCHES.map((s) => buildHexPalette(s.hex))
-
 function fnv1aHash(str: string): number {
   let hash = 0x811c9dc5
   for (let i = 0; i < str.length; i += 1) {

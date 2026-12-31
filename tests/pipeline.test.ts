@@ -3191,5 +3191,3 @@ describe('Wirecut Core Pipeline & API', () => {
     }
   })
 })
-
-

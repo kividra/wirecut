@@ -69,7 +69,6 @@ export const BLOCKED_SCOUT_HOSTS = new Set([
 ])
 
 const MAX_RSS_POSTS_PER_MONTH = 45
-const MAX_RSS_SILENT_DAYS = MAX_CURATED_AGE_DAYS
 
 const EpistemicRoleSchema = z.enum([
   'primary_practitioner',
@@ -739,7 +738,7 @@ export async function verifyAndAuditScoutCandidate(
     sampleItems.map((it) => it.publishedAt)
   )
 
-  if (daysSinceLatest !== null && daysSinceLatest > MAX_RSS_SILENT_DAYS) {
+  if (daysSinceLatest !== null && daysSinceLatest > MAX_CURATED_AGE_DAYS) {
     return baseResult({
       connectorType: resolved.connectorType,
       urlOrQuery: resolved.urlOrQuery,

@@ -1,7 +1,7 @@
 import type { Source, Topic } from '../../shared/types.ts'
 import { discoverFeedsFromUrl, fetchRssSource } from '../connectors/rss.ts'
 import { CLEAN_SOURCE_CATALOG, GENERIC_BROAD_TAGS } from '../db/catalog.ts'
-import type { AppDatabase } from '../db/database.ts'
+import { type AppDatabase, matchesWholePhrase } from '../db/database.ts'
 import {
   DEFAULT_CROSS_ENCODER_MODEL,
   scorePairsWithCrossEncoder,
@@ -172,14 +172,6 @@ export async function runAutonomousDiscovery(
       const compiledByTopic = new Map(
         topicsNeedingCatalog.map((t) => [t.id, compileTopicIntent(t)])
       )
-      const matchesWholePhrase = (haystack: string, phrase: string): boolean => {
-        const clean = phrase.trim().toLowerCase()
-        if (!clean) return false
-        const escaped = clean.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-        return new RegExp(`(^|[^a-z0-9])${escaped}([^a-z0-9]|$)`, 'i').test(
-          haystack
-        )
-      }
 
       const catalogTexts = unseenCatalog.map(
         (c) => `${c.name}. Topics: ${c.tags.join(', ')}`
