@@ -378,19 +378,33 @@ export class AppDatabase {
 
       for (const s of linked) {
         const key = `${s.connector_type}|${s.url_or_query}`
-        if (!broadCatalogKeys.has(key)) continue
+        const isLegacyBroad = broadCatalogKeys.has(key)
+        const isLegacyUnvettedAiArxiv =
+          compiled.domain === 'ai_ml' &&
+          s.connector_type === 'arxiv' &&
+          !s.url_or_query.startsWith('hf:')
+        const isLegacyLowSignalHn =
+          compiled.domain === 'ai_ml' &&
+          s.connector_type === 'hackernews' &&
+          s.url_or_query.startsWith('search:')
 
-        // Keep only if a specific (non-generic) catalog tag directly matches one of the topic's focus facets
-        const tags = broadCatalogTagsByKey.get(key) ?? []
-        if (
-          facetBag &&
-          tags.some(
-            (tag) =>
-              !GENERIC_BROAD_TAGS.has(tag.toLowerCase()) &&
-              matchesWholePhrase(facetBag, tag)
-          )
-        ) {
+        if (!isLegacyBroad && !isLegacyUnvettedAiArxiv && !isLegacyLowSignalHn) {
           continue
+        }
+
+        // Keep broad catalog source only if a specific (non-generic) catalog tag directly matches a focus facet
+        if (isLegacyBroad) {
+          const tags = broadCatalogTagsByKey.get(key) ?? []
+          if (
+            facetBag &&
+            tags.some(
+              (tag) =>
+                !GENERIC_BROAD_TAGS.has(tag.toLowerCase()) &&
+                matchesWholePhrase(facetBag, tag)
+            )
+          ) {
+            continue
+          }
         }
 
         try {

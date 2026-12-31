@@ -329,12 +329,16 @@ function expandFacet(
   // Domain-specific high-value recall enrichments for core research terms
   if (domain === 'ai_ml') {
     if (low === 'generalization') {
-      expandedList.push('out-of-distribution generalization', 'grokking')
+      expandedList.push(
+        'generalization language models',
+        'out-of-distribution generalization',
+        'grokking'
+      )
     } else if (
       low === 'recursive self-improvement' ||
       low === 'recursive self improvement'
     ) {
-      expandedList.push('self-improving AI', 'self-play')
+      expandedList.push('self-improving', 'self-improving AI', 'self-play')
     }
   }
 
@@ -349,10 +353,11 @@ function expandFacet(
   }
 }
 
-function escapeArxivClause(term: string): string {
+function escapeArxivTitleClause(term: string): string {
   const clean = term.replace(/["()]/g, ' ').replace(/\s+/g, ' ').trim()
   if (!clean) return ''
-  return clean.includes(' ') ? `all:"${clean}"` : `all:${clean}`
+  // Title-scoped (`ti:`) prevents matching papers that mention a keyword once in passing inside the abstract
+  return clean.includes(' ') ? `ti:"${clean}"` : `ti:${clean}`
 }
 
 function buildArxivFacetQuery(
@@ -361,7 +366,7 @@ function buildArxivFacetQuery(
 ): string {
   const termClauses = facet.expandedTerms
     .slice(0, 2)
-    .map(escapeArxivClause)
+    .map(escapeArxivTitleClause)
     .filter(Boolean)
   if (termClauses.length === 0) return ''
 
@@ -374,6 +379,52 @@ function buildArxivFacetQuery(
       ? `cat:${categories[0]}`
       : `(${categories.map((c) => `cat:${c}`).join(' OR ')})`
   return `${catExpr} AND ${termExpr}`
+}
+
+function buildHfPaperFacetQuery(facet: CompiledFacet): string {
+  const queries: string[] = []
+  const seen = new Set<string>()
+  const add = (term: string) => {
+    const clean = term.replace(/["()|]/g, ' ').replace(/\s+/g, ' ').trim()
+    if (!clean) return
+    const key = clean.toLowerCase()
+    if (seen.has(key)) return
+    seen.add(key)
+    queries.push(clean)
+  }
+
+  // Prefer specific multi-word research phrases over broad single words in HF Papers Search
+  const multiWord = facet.expandedTerms.filter((t) => t.includes(' '))
+  const singleWord = facet.expandedTerms.filter((t) => !t.includes(' '))
+  for (const t of [...multiWord, ...singleWord]) {
+    add(t)
+    if (queries.length >= 3) break
+  }
+  if (queries.length === 0) add(facet.canonical)
+  return `hf:search:${queries.slice(0, 3).join('||')}`
+}
+
+function buildHnResearchFacetQuery(facet: CompiledFacet): string {
+  const clauses: string[] = []
+  const seen = new Set<string>()
+  const addClause = (term: string) => {
+    const clean = term.replace(/["()|]/g, ' ').replace(/\s+/g, ' ').trim()
+    if (!clean) return
+    const key = clean.toLowerCase()
+    if (seen.has(key)) return
+    seen.add(key)
+    clauses.push(clean.includes(' ') ? `"${clean}"` : clean)
+  }
+
+  addClause(facet.canonical)
+  for (const t of facet.expandedTerms) {
+    if (clauses.length >= 2) break
+    // Use concise high-precision secondary phrase (e.g. "self-improving" instead of "self-improving AI")
+    const normalized =
+      t.toLowerCase() === 'self-improving ai' ? 'self-improving' : t
+    addClause(normalized)
+  }
+  return clauses.length > 0 ? `hn-research:${clauses.join('||')}` : ''
 }
 
 function buildHnFacetQuery(
@@ -402,8 +453,9 @@ function buildHnFacetQuery(
  * Compiles a plain-English Topic into a structured Interest Specification:
  * - Classifies domain context & intent (research vs engineering vs analysis)
  * - Extracts distinct focus facets from description/keywords with domain-contextual acronym expansion
- * - Synthesizes high-precision retrieval queries (ArXiv structured facet queries, HF Daily Papers,
- *   and HN paper-discussion queries) so the candidate pool actually contains what the user asked for.
+ * - Synthesizes quality-gated retrieval sources (peer-vetted Hugging Face Papers Search for AI/ML,
+ *   title-scoped ArXiv for other sciences, and high-signal HN paper discussions) so the candidate pool
+ *   contains genuinely high-impact, worth-reading work rather than raw unvetted firehose noise.
  */
 export function compileTopicIntent(topic: Topic): CompiledTopicIntent {
   const combined = `${topic.name} ${topic.description} ${topic.keywords.join(' ')}`
@@ -438,8 +490,40 @@ export function compileTopicIntent(topic: Topic): CompiledTopicIntent {
   const synthesizedSources: CompiledSourceSpec[] = []
 
   if (intent === 'research') {
-    // 1. High-precision ArXiv API queries per focus facet (using real boolean cat + term search!)
-    if (facets.length > 0) {
+    if (domain === 'ai_ml') {
+      // 1. Peer-vetted Hugging Face Papers Search per focus facet (upvotes + GitHub stars + top labs)
+      for (const facet of facets.slice(0, 3)) {
+        const hfQuery = buildHfPaperFacetQuery(facet)
+        if (!hfQuery) continue
+        const label =
+          facet.raw.toLowerCase() !== facet.canonical.toLowerCase()
+            ? `${facet.raw} (${facet.canonical})`
+            : facet.canonical
+        synthesizedSources.push({
+          connectorType: 'arxiv',
+          name: `HF Papers: ${label}`,
+          urlOrQuery: hfQuery,
+          siteUrl: `https://huggingface.co/papers?q=${encodeURIComponent(
+            facet.canonical
+          )}`,
+          status: 'active',
+          trustScore: 0.78,
+          discoveryReason: `Peer-vetted Hugging Face paper search for "${facet.canonical}"`,
+        })
+      }
+
+      // 2. Curated Hugging Face Daily Papers (quality-filtered >=8 upvotes or top lab traction)
+      synthesizedSources.push({
+        connectorType: 'arxiv',
+        name: 'Hugging Face Daily Papers',
+        urlOrQuery: 'hf:daily',
+        siteUrl: 'https://huggingface.co/papers',
+        status: 'active',
+        trustScore: 0.74,
+        discoveryReason: `Curated high-traction daily AI/ML papers for ${topic.name}`,
+      })
+    } else if (facets.length > 0) {
+      // Non-AI research domains: title-scoped ArXiv API queries (avoids abstract noise)
       for (const facet of facets.slice(0, 3)) {
         const arxivQuery = buildArxivFacetQuery(facet, arxivCategories)
         if (!arxivQuery) continue
@@ -453,10 +537,10 @@ export function compileTopicIntent(topic: Topic): CompiledTopicIntent {
           urlOrQuery: arxivQuery,
           siteUrl: `https://arxiv.org/search/?query=${encodeURIComponent(
             facet.canonical
-          )}&searchtype=all`,
+          )}&searchtype=title`,
           status: 'active',
           trustScore: 0.72,
-          discoveryReason: `Compiled ArXiv paper stream for "${facet.canonical}"`,
+          discoveryReason: `Title-scoped ArXiv paper stream for "${facet.canonical}"`,
         })
       }
     } else if (arxivCategories.length > 0) {
@@ -466,27 +550,14 @@ export function compileTopicIntent(topic: Topic): CompiledTopicIntent {
         urlOrQuery: arxivCategories.join(','),
         siteUrl: `https://arxiv.org/list/${arxivCategories[0]}/recent`,
         status: 'active',
-        trustScore: 0.7,
+        trustScore: 0.68,
         discoveryReason: `Compiled ArXiv category stream for ${topic.name}`,
       })
     }
 
-    // 2. Curated Hugging Face Daily Papers (for AI/ML research topics)
-    if (domain === 'ai_ml') {
-      synthesizedSources.push({
-        connectorType: 'arxiv',
-        name: 'Hugging Face Daily Papers',
-        urlOrQuery: 'hf:daily',
-        siteUrl: 'https://huggingface.co/papers',
-        status: 'active',
-        trustScore: 0.74,
-        discoveryReason: `Curated daily AI/ML papers & discussions for ${topic.name}`,
-      })
-    }
-
-    // 3. Paper-discussion streams on Hacker News per focus facet
+    // 3. High-signal HN Research Discussions per focus facet (exact title, >=25 pts, 180d, no tabloid noise)
     for (const facet of facets.slice(0, 2)) {
-      const hnQuery = buildHnFacetQuery(facet, domain, intent)
+      const hnQuery = buildHnResearchFacetQuery(facet)
       if (!hnQuery) continue
       const label =
         facet.raw.toLowerCase() !== facet.canonical.toLowerCase()
@@ -494,12 +565,12 @@ export function compileTopicIntent(topic: Topic): CompiledTopicIntent {
           : facet.canonical
       synthesizedSources.push({
         connectorType: 'hackernews',
-        name: `HN Discussions: ${label}`,
+        name: `HN Research: ${label}`,
         urlOrQuery: hnQuery,
         siteUrl: `https://hn.algolia.com/?q=${encodeURIComponent(facet.canonical)}`,
-        status: 'trial',
-        trustScore: 0.62,
-        discoveryReason: `Compiled HN paper & community discussion query for "${facet.canonical}"`,
+        status: 'active',
+        trustScore: 0.72,
+        discoveryReason: `High-signal HN paper & research discussions (>=25 pts) for "${facet.canonical}"`,
       })
     }
   } else if (facets.length > 0) {

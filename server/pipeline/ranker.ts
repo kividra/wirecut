@@ -37,6 +37,7 @@ import {
 } from './topicCompiler.ts'
 
 export const MAX_FEED_AGE_DAYS = 60
+export const MAX_RESEARCH_AGE_DAYS = 270
 
 let crossEncoderInProgress = false
 
@@ -604,8 +605,10 @@ export async function recomputeAllClusterScores(
     rawTrust: number
     rawFreshness: number
     ageDays: number
+    isResearchTopic: boolean
     rawCorroborationHeat: number
     hasCommunityHeat: boolean
+    isUnvettedPreprint: boolean
     sourceMetaRaw: string
     impressionsCount: number
     read: boolean
@@ -713,9 +716,15 @@ export async function recomputeAllClusterScores(
       Number.isNaN(publishedMs) ? 24 : (nowMs - publishedMs) / 3600000
     )
     const ageDays = ageHours / 24
-    // Exponential freshness decay (~2.8d half-life) plus linear staleness drag past 30 days
-    const rawFreshness =
-      Math.exp(-ageHours / 96) - (ageDays > 30 ? (ageDays - 30) * 0.05 : 0)
+    const isResearchTopic = Boolean(
+      bestTopic && compiledTopics.get(bestTopic.id)?.intent === 'research'
+    )
+    // Intent-aware freshness decay:
+    // - Research topics: ~42-day half-life (270d horizon) so landmark vetted papers beat 1-hour-old slop
+    // - News/Engineering topics: ~2.8-day half-life (60d horizon)
+    const rawFreshness = isResearchTopic
+      ? Math.exp(-ageDays / 60) - (ageDays > 180 ? (ageDays - 180) * 0.01 : 0)
+      : Math.exp(-ageHours / 96) - (ageDays > 30 ? (ageDays - 30) * 0.05 : 0)
 
     const sourceCount = Number(r.source_count ?? 1)
     const points = Number(r.discussion_points ?? 0)
@@ -723,17 +732,25 @@ export async function recomputeAllClusterScores(
     const rawCorroborationHeat =
       (sourceCount - 1) * 2.0 + Math.log1p(points + comments * 0.5) * 0.5
 
-    // Connector-fair heat: ArXiv/RSS sources without community vote counts get neutral heat (0)
-    // instead of a negative z-score penalty relative to upvoted HN/Reddit threads
+    // Peer-quality discrimination:
+    // - Vetted papers (HF upvotes/stars/top-lab) and HN/community discussions have real points -> full heat ranking
+    // - Curated editorial RSS blogs (no upvote API) -> neutral heat (0)
+    // - Raw unvetted ArXiv preprints (0 points, 0 comments, 1 source) -> penalized (-0.75σ) vs vetted work
     const connectorTypes = String(r.connector_types ?? '')
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean)
-    const isPaperOrArticleOnly =
-      connectorTypes.length > 0 &&
-      connectorTypes.every((c) => c === 'arxiv' || c === 'rss')
+    const isRssOnly =
+      connectorTypes.length > 0 && connectorTypes.every((c) => c === 'rss')
+    const isArxivOnly =
+      connectorTypes.length > 0 && connectorTypes.every((c) => c === 'arxiv')
+    const isUnvettedPreprint =
+      isArxivOnly && sourceCount === 1 && points === 0 && comments === 0
     const hasCommunityHeat =
-      !isPaperOrArticleOnly || sourceCount > 1 || points > 0 || comments > 0
+      (!isRssOnly && !isUnvettedPreprint) ||
+      sourceCount > 1 ||
+      points > 0 ||
+      comments > 0
 
     drafts.push({
       id,
@@ -746,8 +763,10 @@ export async function recomputeAllClusterScores(
       rawTrust,
       rawFreshness,
       ageDays,
+      isResearchTopic,
       rawCorroborationHeat,
       hasCommunityHeat,
+      isUnvettedPreprint,
       sourceMetaRaw,
       impressionsCount: Number(r.impressions_count ?? 0),
       read: Boolean(r.read_at),
@@ -796,6 +815,8 @@ export async function recomputeAllClusterScores(
     const rawTrustZ = zNormalize(d.rawTrust, trustStats)
     const rawHeatZ = d.hasCommunityHeat
       ? zNormalize(d.rawCorroborationHeat, heatStats)
+      : d.isUnvettedPreprint
+      ? -0.75
       : 0
 
     const features: Record<RankingFeatureKey, number> = {
@@ -853,10 +874,14 @@ export async function recomputeAllClusterScores(
         ? antiZ >= 2.0 && d.antiSim > d.rawSemantic
         : d.antiSim > d.rawSemantic + 0.04)
 
+    const maxAllowedAgeDays = d.isResearchTopic
+      ? MAX_RESEARCH_AGE_DAYS
+      : MAX_FEED_AGE_DAYS
+
     if (topics.length === 0 && d.feedback !== 1 && !d.saved) {
       isGated = 1
     } else if (topics.length > 0 && d.feedback !== 1 && !d.saved) {
-      if (d.mutedHit || strongAntiHit || d.ageDays > MAX_FEED_AGE_DAYS) {
+      if (d.mutedHit || strongAntiHit || d.ageDays > maxAllowedAgeDays) {
         isGated = 1
       } else if (!d.bestTopic) {
         isGated = 1
@@ -1097,13 +1122,16 @@ export async function runCrossEncoderBackgroundPass(
         priority: number
       }> = []
 
+      const maxTopicAgeDays =
+        compiled.intent === 'research' ? MAX_RESEARCH_AGE_DAYS : MAX_FEED_AGE_DAYS
+
       for (const r of clusterRows) {
         const pubMs = new Date(String(r.published_at)).getTime()
         const ageDays = Number.isNaN(pubMs)
           ? 1
           : Math.max(0, (nowMs - pubMs) / (24 * 3600000))
-        // Skip clusters beyond the 60-day staleness gate so Cross-Encoder capacity goes to fresh candidates
-        if (ageDays > MAX_FEED_AGE_DAYS) continue
+        // Skip clusters beyond the topic's staleness horizon so Cross-Encoder capacity goes to eligible candidates
+        if (ageDays > maxTopicAgeDays) continue
 
         const doc = buildClusterEmbeddingText(
           r.representative_title,
