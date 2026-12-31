@@ -110,6 +110,7 @@ export function stripHtmlToSnippet(htmlOrText: unknown, maxLen = 320): string {
     .replace(/\s+/g, ' ')
     .trim()
 
+  if (!raw || /^[\s.\-–—•·]+$/.test(raw)) return ''
   if (raw.length <= maxLen) return raw
   return `${raw.slice(0, maxLen - 1).trimEnd()}…`
 }

@@ -3190,4 +3190,119 @@ describe('Wirecut Core Pipeline & API', () => {
       appDb.db.close()
     }
   })
+
+  it('prevents same-source recurring series from collapsing into duplicate clusters and keeps slow-cadence topics represented in multi-topic streams', async () => {
+    const appDb = new AppDatabase(':memory:')
+    const { app, syncEngine } = createServerApp(appDb)
+    try {
+      for (const s of appDb.listSources()) appDb.deleteSource(s.id)
+      for (const t of appDb.listTopics()) appDb.deleteTopic(t.id)
+
+      const agTopic = appDb.upsertTopic({
+        name: 'Agricultural Commodity Markets',
+        description: 'Grain basis maps, USDA balance sheets, and futures spreads.',
+        keywords: ['grain basis', 'USDA WASDE', 'futures spread'],
+        lens: 'balanced',
+        weight: 1.15,
+        enabled: true,
+      })
+      const artTopic = appDb.upsertTopic({
+        name: 'Museum Conservation Science',
+        description: 'Pigment spectroscopy, varnish chemistry, and heritage materials.',
+        keywords: ['pigment spectroscopy', 'varnish chemistry', 'heritage conservation'],
+        lens: 'balanced',
+        weight: 0.75,
+        enabled: true,
+      })
+
+      const agSrc = appDb.upsertSource({
+        connectorType: 'rss',
+        name: 'AgManager.info',
+        urlOrQuery: 'https://agmanager.example.org/rss.xml',
+        siteUrl: 'https://agmanager.example.org',
+        topicId: agTopic.id,
+        status: 'active',
+        trustScore: 0.8,
+      })
+      const artSrc = appDb.upsertSource({
+        connectorType: 'rss',
+        name: 'Studies in Conservation',
+        urlOrQuery: 'https://conservation.example.org/rss.xml',
+        siteUrl: 'https://conservation.example.org',
+        topicId: artTopic.id,
+        status: 'active',
+        trustScore: 0.8,
+      })
+
+      const nowMs = Date.now()
+      const daysAgo = (d: number) => new Date(nowMs - d * 24 * 3600 * 1000).toISOString()
+
+      // 1. Recurring weekly series from the SAME source must stay distinct clusters (never merge into 4x duplicate badges)
+      ingestSourceItems(appDb, agSrc, [
+        {
+          externalId: 'bm-1',
+          url: 'https://agmanager.example.org/basis-maps-nov-25',
+          title: 'Basis Maps - November 25, 2026',
+          snippet: 'Weekly regional corn and soybean grain basis maps across Kansas elevators.',
+          publishedAt: daysAgo(1),
+        },
+        {
+          externalId: 'bm-2',
+          url: 'https://agmanager.example.org/basis-maps-dec-02',
+          title: 'Basis Maps - December 2, 2026',
+          snippet: 'Weekly regional corn and soybean grain basis maps across Kansas elevators.',
+          publishedAt: daysAgo(2),
+        },
+        {
+          externalId: 'bm-3',
+          url: 'https://agmanager.example.org/basis-maps-dec-09',
+          title: 'Basis Maps - December 9, 2026',
+          snippet: 'Weekly regional corn and soybean grain basis maps across Kansas elevators.',
+          publishedAt: daysAgo(3),
+        },
+      ])
+
+      const agClusters = appDb.queryClusters({ includeGated: true })
+      expect(agClusters).toHaveLength(3)
+      for (const c of agClusters) {
+        expect(c.sourceCount).toBe(1)
+        expect(c.sources).toHaveLength(1)
+      }
+
+      // 2. Slow-cadence topic (30-45d old monthly journal) must still surface in unfiltered multi-topic /api/stream
+      ingestSourceItems(appDb, artSrc, [
+        {
+          externalId: 'art-1',
+          url: 'https://conservation.example.org/xrf-pigments',
+          title: 'Macro-XRF and Raman Pigment Spectroscopy of 17th-Century Dutch Oil Paintings',
+          snippet: 'Non-invasive pigment spectroscopy identifies lead-tin yellow and smalt degradation in heritage conservation.',
+          publishedAt: daysAgo(32),
+        },
+        {
+          externalId: 'art-2',
+          url: 'https://conservation.example.org/varnish-oxidation',
+          title: 'Natural Resin Varnish Chemistry and Photo-Oxidation Kinetics in Museum Galleries',
+          snippet: 'FTIR analysis of dammar and mastic varnish chemistry under controlled museum microclimates.',
+          publishedAt: daysAgo(38),
+        },
+        {
+          externalId: 'art-3',
+          url: 'https://conservation.example.org/iron-gall-ink',
+          title: 'Iron-Gall Ink Corrosion Mitigation on Historical Parchment Manuscripts',
+          snippet: 'Heritage conservation study of calcium phytate treatments for manuscript preservation.',
+          publishedAt: daysAgo(42),
+        },
+      ])
+
+      await recomputeAllClusterScores(appDb)
+      const res = await app.request('/api/stream?limit=10')
+      expect(res.status).toBe(200)
+      const json = (await res.json()) as { clusters: StoryCluster[] }
+      const artVisible = json.clusters.filter((c) => c.primaryTopicId === artTopic.id)
+      expect(artVisible.length).toBeGreaterThanOrEqual(1)
+    } finally {
+      syncEngine.stop()
+      appDb.db.close()
+    }
+  })
 })

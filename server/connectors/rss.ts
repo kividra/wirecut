@@ -291,6 +291,13 @@ export function parseFeedPayload(
 const MAX_RSS_RECENT_MS = 60 * 24 * 3600 * 1000
 const MAX_RSS_FALLBACK_MS = 180 * 24 * 3600 * 1000
 
+const BOILERPLATE_FEED_STUB_RE =
+  /^(?:issue information|cover image|front cover|back cover|inside (?:front |back )?cover|table of contents|editorial board|masthead|list of reviewers|acknowledgment of reviewers|index to volume\b.*|author index|subject index|erratum|corrigendum|welcome,\s+[A-Z][\w'-]+(?:\s+[A-Z][\w'-]+){0,3}!?|congratulations,\s+[A-Z][\w'-]+(?:\s+[A-Z][\w'-]+){0,3}!?)$/i
+
+function isBoilerplateFeedStub(title: string): boolean {
+  return BOILERPLATE_FEED_STUB_RE.test(title.trim())
+}
+
 export async function fetchRssSource(
   source: Source
 ): Promise<FetchSourceResponse> {
@@ -308,18 +315,21 @@ export async function fetchRssSource(
 
   const text = await res.text()
   const parsed = parseFeedPayload(text, source.urlOrQuery)
+  const substantiveItems = parsed.items.filter(
+    (it) => !isBoilerplateFeedStub(it.title)
+  )
 
   // Drop stale multi-year archive entries that many blogs keep in their Atom/RSS XML
   const nowMs = Date.now()
-  const recentItems = parsed.items.filter((it) => {
+  const recentItems = substantiveItems.filter((it) => {
     const t = new Date(it.publishedAt).getTime()
     return Number.isNaN(t) || nowMs - t <= MAX_RSS_RECENT_MS
   })
 
   let filteredItems = recentItems
   if (filteredItems.length === 0) {
-    // Low-cadence independent blogs: keep up to 4 posts within 6 months
-    filteredItems = parsed.items
+    // Low-cadence independent blogs: keep up to 4 substantive posts within 6 months
+    filteredItems = substantiveItems
       .filter((it) => {
         const t = new Date(it.publishedAt).getTime()
         return !Number.isNaN(t) && nowMs - t <= MAX_RSS_FALLBACK_MS

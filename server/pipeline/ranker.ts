@@ -1013,6 +1013,23 @@ export async function recomputeAllClusterScores(
   const antiStats = computeSeriesStats(drafts.map((d) => d.antiSim))
   const trustStats = computeSeriesStats(drafts.map((d) => d.rawTrust))
   const freshStats = computeSeriesStats(drafts.map((d) => d.rawFreshness))
+  const topicFreshBuckets = new Map<string, number[]>()
+  for (const d of drafts) {
+    if (!d.bestTopic) continue
+    const arr = topicFreshBuckets.get(d.bestTopic.id) ?? []
+    arr.push(d.rawFreshness)
+    topicFreshBuckets.set(d.bestTopic.id, arr)
+  }
+  const topicFreshStats = new Map<
+    string,
+    { count: number; stats: ReturnType<typeof computeSeriesStats> }
+  >()
+  for (const [tid, vals] of topicFreshBuckets.entries()) {
+    topicFreshStats.set(tid, {
+      count: vals.length,
+      stats: computeSeriesStats(vals),
+    })
+  }
   const noveltyStats = computeSeriesStats(
     drafts.map((d) => rawNoveltyById.get(d.id) ?? 0.5)
   )
@@ -1131,6 +1148,14 @@ export async function recomputeAllClusterScores(
         ? zNormalize(rawNoveltyById.get(d.id) ?? 0.5, noveltyStats)
         : 0
 
+    const tFreshEntry = d.bestTopic
+      ? topicFreshStats.get(d.bestTopic.id)
+      : undefined
+    const activeFreshStats =
+      tFreshEntry && tFreshEntry.count >= 3 && tFreshEntry.stats.std > 0.01
+        ? tFreshEntry.stats
+        : freshStats
+
     const features: Record<RankingFeatureKey, number> = {
       semanticRelevance: semanticZ * (d.bestTopic?.weight ?? 1),
       crossEncoderProb: crossFeature,
@@ -1147,7 +1172,7 @@ export async function recomputeAllClusterScores(
       antiInterest:
         antiVector && d.antiSim > d.rawSemantic ? Math.max(0, antiZ) : 0,
       sourceTrust: rawTrustZ > 0 ? rawTrustZ * relAmp : rawTrustZ,
-      freshness: zNormalize(d.rawFreshness, freshStats),
+      freshness: zNormalize(d.rawFreshness, activeFreshStats),
       corroborationHeat: rawHeatZ > 0 ? rawHeatZ * relAmp : rawHeatZ,
       // Gate positive novelty by relevance so off-topic outliers are never boosted,
       // while repetitive near-clones (rawNoveltyZ < 0) always receive the redundancy penalty

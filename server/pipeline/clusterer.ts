@@ -105,26 +105,50 @@ export function ingestSourceItems(
   const now = new Date().toISOString()
   const stagedFlag = opts.staged ? 1 : 0
 
-  // Load recent 72h clusters for fuzzy title deduplication across mirrors
-  const cutoffIso = new Date(Date.now() - 72 * 3600 * 1000).toISOString()
-  const recentClusters = appDb.db
+  // Load recent 72h clusters with their participating source IDs for cross-source mirror dedup
+  const FUZZY_WINDOW_MS = 72 * 3600 * 1000
+  const cutoffIso = new Date(Date.now() - FUZZY_WINDOW_MS).toISOString()
+  const recentClusterRows = appDb.db
     .prepare(
-      `SELECT id, canonical_url, representative_title
-       FROM clusters
-       WHERE published_at >= ?
-       ORDER BY published_at DESC
+      `SELECT
+        c.id,
+        c.canonical_url,
+        c.representative_title,
+        c.published_at,
+        GROUP_CONCAT(DISTINCT i.source_id) AS source_ids
+       FROM clusters c
+       LEFT JOIN items i ON i.cluster_id = c.id
+       WHERE c.published_at >= ?
+       GROUP BY c.id
+       ORDER BY c.published_at DESC
        LIMIT 400`
     )
     .all(cutoffIso) as Array<{
     id: string
     canonical_url: string
     representative_title: string
+    published_at: string
+    source_ids: string | null
   }>
+
+  const recentClusters = recentClusterRows.map((row) => ({
+    id: row.id,
+    canonical_url: row.canonical_url,
+    representative_title: row.representative_title,
+    publishedMs: new Date(row.published_at).getTime(),
+    sourceIds: new Set(
+      String(row.source_ids ?? '')
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+    ),
+  }))
 
   appDb.transaction(() => {
     for (const raw of items) {
       if (!raw.url || !raw.title) continue
       const canonical = canonicalizeUrl(raw.url)
+      const rawPubMs = new Date(raw.publishedAt).getTime()
 
       // Check if exact (source_id, external_id) already ingested
       const existingItem = appDb.db
@@ -158,10 +182,20 @@ export function ingestSourceItems(
         .get(canonical) as
         | { id: string; snippet: string; representative_title: string }
         | undefined
+      let matchedRecent: (typeof recentClusters)[number] | null = null
 
-      // 2. Or fuzzy match against recent 72h story titles
+      // 2. Or fuzzy match against recent 72h story titles from DIFFERENT sources only
+      //    (never collapse recurring weekly series from the same source into one cluster)
       if (!targetCluster) {
         for (const cand of recentClusters) {
+          if (cand.sourceIds.has(source.id)) continue
+          if (
+            Number.isFinite(rawPubMs) &&
+            Number.isFinite(cand.publishedMs) &&
+            Math.abs(rawPubMs - cand.publishedMs) > FUZZY_WINDOW_MS
+          ) {
+            continue
+          }
           if (titleJaccardSimilarity(raw.title, cand.representative_title) >= 0.75) {
             targetCluster = appDb.db
               .prepare(
@@ -170,6 +204,7 @@ export function ingestSourceItems(
               .get(cand.id) as
               | { id: string; snippet: string; representative_title: string }
               | undefined
+            matchedRecent = cand
             break
           }
         }
@@ -213,9 +248,17 @@ export function ingestSourceItems(
           id: clusterId,
           canonical_url: canonical,
           representative_title: raw.title,
+          publishedMs: rawPubMs,
+          sourceIds: new Set([source.id]),
         })
       } else {
         clusterId = targetCluster.id
+        if (matchedRecent) {
+          matchedRecent.sourceIds.add(source.id)
+        } else {
+          const hit = recentClusters.find((c) => c.id === clusterId)
+          hit?.sourceIds.add(source.id)
+        }
         // Enrich snippet if the earlier source (e.g. HN link post) had an empty or terse snippet
         if ((!targetCluster.snippet || targetCluster.snippet.length < 30) && raw.snippet) {
           appDb.db

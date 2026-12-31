@@ -1193,6 +1193,48 @@ export function createServerApp(
       clusters = clusters.filter((item) => item.contentKind === contentKind)
     }
 
+    // In unfiltered multi-topic streams, ensure slower-cadence active topics
+    // have candidate representation in Stage 3 diversification even when other topics publish daily.
+    if (
+      shouldRerank &&
+      !topicId &&
+      !sourceId &&
+      !connectorType &&
+      !showGated
+    ) {
+      const enabledTopics = appDb.listTopics().filter((t) => t.enabled)
+      if (enabledTopics.length > 1) {
+        const countsByTopic = new Map<string, number>()
+        const seenIds = new Set<string>()
+        for (const item of clusters) {
+          seenIds.add(item.id)
+          if (item.primaryTopicId) {
+            countsByTopic.set(
+              item.primaryTopicId,
+              (countsByTopic.get(item.primaryTopicId) ?? 0) + 1
+            )
+          }
+        }
+        for (const t of enabledTopics) {
+          if ((countsByTopic.get(t.id) ?? 0) >= 5) continue
+          const extra = appDb.queryClusters({
+            topicId: t.id,
+            unreadOnly,
+            minScore,
+            limit: 8,
+            offset: 0,
+          })
+          for (const ex of extra) {
+            if (contentKind && ex.contentKind !== contentKind) continue
+            if (!seenIds.has(ex.id)) {
+              seenIds.add(ex.id)
+              clusters.push(ex)
+            }
+          }
+        }
+      }
+    }
+
     if (shouldRerank && clusters.length > 1) {
       const { vectors, positiveCentroids, sourceInteractionCounts } =
         buildStreamRerankContext(
