@@ -720,66 +720,66 @@ export function SettingsModal({
                     )
                   )
                   return FEATURE_KEYS.map((key) => {
-                  const meta = RANKING_FEATURE_META[key]
-                  const val = rankingModel.weights[key] ?? 0
-                  const pct = Math.min(
-                    100,
-                    Math.round((Math.abs(val) / maxAbsWeight) * 100)
-                  )
-                  const isNeg = val < 0
-                  return (
-                    <div
-                      key={key}
-                      style={{
-                        display: 'grid',
-                        gridTemplateColumns: '180px 1fr 44px',
-                        alignItems: 'center',
-                        gap: 10,
-                        fontSize: '0.78rem',
-                      }}
-                    >
-                      <span
-                        className="label-with-help"
-                        style={{ color: 'var(--ink-secondary)' }}
-                      >
-                        <span>{meta.label}</span>
-                        <HelpTip label={`About ${meta.label}`}>
-                          <strong>Measures:</strong> {meta.measures}{' '}
-                          <strong>Watch out:</strong> {meta.blindSpot}
-                        </HelpTip>
-                      </span>
+                    const meta = RANKING_FEATURE_META[key]
+                    const val = rankingModel.weights[key] ?? 0
+                    const pct = Math.min(
+                      100,
+                      Math.round((Math.abs(val) / maxAbsWeight) * 100)
+                    )
+                    const isNeg = val < 0
+                    return (
                       <div
+                        key={key}
                         style={{
-                          height: 6,
-                          borderRadius: 999,
-                          background: 'var(--bg-subtle)',
-                          overflow: 'hidden',
+                          display: 'grid',
+                          gridTemplateColumns: '180px 1fr 44px',
+                          alignItems: 'center',
+                          gap: 10,
+                          fontSize: '0.78rem',
                         }}
                       >
+                        <span
+                          className="label-with-help"
+                          style={{ color: 'var(--ink-secondary)' }}
+                        >
+                          <span>{meta.label}</span>
+                          <HelpTip label={`About ${meta.label}`}>
+                            <strong>Measures:</strong> {meta.measures}{' '}
+                            <strong>Watch out:</strong> {meta.blindSpot}
+                          </HelpTip>
+                        </span>
                         <div
                           style={{
-                            width: `${pct}%`,
-                            height: '100%',
+                            height: 6,
                             borderRadius: 999,
-                            background: isNeg
-                              ? 'var(--signal-danger)'
-                              : 'var(--ink-secondary)',
-                            opacity: 0.72,
+                            background: 'var(--bg-subtle)',
+                            overflow: 'hidden',
                           }}
-                        />
+                        >
+                          <div
+                            style={{
+                              width: `${pct}%`,
+                              height: '100%',
+                              borderRadius: 999,
+                              background: isNeg
+                                ? 'var(--signal-danger)'
+                                : 'var(--ink-secondary)',
+                              opacity: 0.72,
+                            }}
+                          />
+                        </div>
+                        <span
+                          style={{
+                            textAlign: 'right',
+                            fontFamily: 'var(--font-mono)',
+                            color: 'var(--ink-muted)',
+                          }}
+                        >
+                          {val >= 0 ? `+${val.toFixed(2)}` : val.toFixed(2)}
+                        </span>
                       </div>
-                      <span
-                        style={{
-                          textAlign: 'right',
-                          fontFamily: 'var(--font-mono)',
-                          color: 'var(--ink-muted)',
-                        }}
-                      >
-                        {val >= 0 ? `+${val.toFixed(2)}` : val.toFixed(2)}
-                      </span>
-                    </div>
-                  )
-                })
+                    )
+                  })
                 })()}
               </div>
               <div

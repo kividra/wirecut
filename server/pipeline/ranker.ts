@@ -336,7 +336,6 @@ export async function recomputeAllClusterScores(
         c.feedback_at,
         c.saved_at,
         c.impressions_count,
-        c.why_it_matters,
         ac.excerpt AS article_excerpt,
         ac.clean_html AS article_html,
         MAX(s.trust_score) AS max_trust,
@@ -694,7 +693,6 @@ export async function recomputeAllClusterScores(
     isUnvettedPreprint: boolean
     primaryConnector: string
     sourceCount: number
-    snippetLength: number
     sourceMetaRaw: string
     hasCuratedSource: boolean
     hasScoutedAggregator: boolean
@@ -703,7 +701,6 @@ export async function recomputeAllClusterScores(
     mutedHit: boolean
     feedback: number
     saved: boolean
-    hasWhyItMatters: boolean
   }
 
   const drafts: ClusterSignalDraft[] = []
@@ -883,8 +880,6 @@ export async function recomputeAllClusterScores(
       sigRows[0]?.connectorType ??
       String(r.connector_types ?? '').split(',')[0] ??
       'rss'
-    const articleExcerptLen = String(r.article_excerpt ?? '').trim().length
-    const snippetLength = Math.max(snippet.trim().length, articleExcerptLen)
 
     drafts.push({
       id,
@@ -905,7 +900,6 @@ export async function recomputeAllClusterScores(
       isUnvettedPreprint,
       primaryConnector,
       sourceCount,
-      snippetLength,
       sourceMetaRaw,
       hasCuratedSource,
       hasScoutedAggregator,
@@ -914,7 +908,6 @@ export async function recomputeAllClusterScores(
       mutedHit,
       feedback: Number(r.feedback ?? 0),
       saved: Boolean(r.saved_at),
-      hasWhyItMatters: Boolean(r.why_it_matters),
     })
   }
 
