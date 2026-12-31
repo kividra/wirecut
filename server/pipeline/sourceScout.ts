@@ -735,11 +735,7 @@ export async function verifyAndAuditScoutCandidate(
     sampleItems.map((it) => it.publishedAt)
   )
 
-  if (
-    resolved.connectorType === 'rss' &&
-    daysSinceLatest !== null &&
-    daysSinceLatest > MAX_RSS_SILENT_DAYS
-  ) {
+  if (daysSinceLatest !== null && daysSinceLatest > MAX_RSS_SILENT_DAYS) {
     return baseResult({
       connectorType: resolved.connectorType,
       urlOrQuery: resolved.urlOrQuery,
