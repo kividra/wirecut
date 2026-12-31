@@ -33,10 +33,10 @@ export const DEFAULT_SEARCH_MODELS: Record<LlmProviderType, string> = {
   none: '',
   openrouter: 'google/gemini-2.5-flash:online',
   perplexity: 'sonar-pro',
-  gemini: 'gemini-2.5-flash',
+  gemini: 'gemini-flash-latest',
   openai: 'gpt-4o-mini',
   anthropic: 'claude-3-5-haiku-latest',
-  cheaperinference: 'gemini-2.5-flash',
+  cheaperinference: 'gemini-flash-latest',
   ollama: 'llama3.2',
 }
 
@@ -72,7 +72,8 @@ export function buildWebSearchRequest(
   userPrompt: string,
   opts?: { maxTokens?: number }
 ): BuiltWebSearchRequest {
-  const maxTokens = opts?.maxTokens ?? 4000
+  // Generous output budget so reasoning/thinking models (e.g. Gemini 3 Flash) never truncate JSON
+  const maxTokens = opts?.maxTokens ?? 16384
   const wantSearch =
     cfg.webSearchEnabled !== false && providerSupportsWebSearch(cfg.provider)
 
@@ -201,7 +202,7 @@ export function buildWebSearchRequest(
     const model = cfg.model?.trim() || DEFAULT_SEARCH_MODELS.anthropic
     const body: Record<string, unknown> = {
       model,
-      max_tokens: maxTokens,
+      max_tokens: Math.min(maxTokens, 8192),
       temperature: 0.2,
       system: `${systemPrompt}\nRespond ONLY with valid JSON.`,
       messages: [{ role: 'user', content: userPrompt }],
@@ -234,10 +235,11 @@ export function buildWebSearchRequest(
     /\/+$/,
     ''
   )
-  let model = cfg.model?.trim() || 'gemini-2.5-flash'
+  let model = cfg.model?.trim() || DEFAULT_SEARCH_MODELS.gemini
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   }
+  const extraBody: Record<string, unknown> = {}
   if (cfg.provider === 'ollama') {
     base = `${(cfg.baseUrl || 'http://127.0.0.1:11434').replace(/\/+$/, '')}/v1`
     model = cfg.model?.trim() || 'llama3.2'
@@ -246,8 +248,9 @@ export function buildWebSearchRequest(
       cfg.baseUrl?.trim() ||
       'https://generativelanguage.googleapis.com/v1beta/openai'
     ).replace(/\/+$/, '')
-    model = cfg.model?.trim() || 'gemini-2.5-flash'
+    model = cfg.model?.trim() || DEFAULT_SEARCH_MODELS.gemini
     headers.Authorization = `Bearer ${cfg.apiKey}`
+    extraBody.reasoning_effort = 'low'
   } else if (cfg.provider === 'openai') {
     base = (cfg.baseUrl?.trim() || 'https://api.openai.com/v1').replace(
       /\/+$/,
@@ -267,6 +270,7 @@ export function buildWebSearchRequest(
       temperature: 0.2,
       max_tokens: maxTokens,
       response_format: { type: 'json_object' },
+      ...extraBody,
       messages: [
         { role: 'system', content: systemPrompt },
         { role: 'user', content: userPrompt },
@@ -384,13 +388,15 @@ export async function callLlmWithWebSearch(
   // OpenAI-compatible chat completions (OpenRouter :online, Perplexity, Ollama, etc.)
   const choices = Array.isArray(data.choices)
     ? (data.choices as Array<{
+        finish_reason?: string
         message?: {
           content?: string
           annotations?: Array<{ url_citation?: { url?: string }; url?: string }>
         }
       }>)
     : []
-  const msg = choices[0]?.message
+  const choice = choices[0]
+  const msg = choice?.message
   if (Array.isArray(data.citations)) {
     for (const u of data.citations) {
       if (typeof u === 'string') citations.add(u)
@@ -401,8 +407,17 @@ export async function callLlmWithWebSearch(
     if (u) citations.add(u)
   }
 
+  const content = (msg?.content ?? '').trim()
+  if (!content) {
+    throw new Error(
+      `${cfg.provider} (${req.model}) returned an empty response${
+        choice?.finish_reason ? ` (finish_reason: ${choice.finish_reason})` : ''
+      }. Try increasing token budget or selecting a different model.`
+    )
+  }
+
   return {
-    text: (msg?.content ?? '{}').trim(),
+    text: content,
     usedWebSearch: req.usedWebSearch,
     model: req.model,
     citations: Array.from(citations),

@@ -436,14 +436,17 @@ export async function discoverFeedsFromUrl(
   if (parsedUrl.hostname === 'lobste.rs') {
     const tagMatch = parsedUrl.pathname.match(/^\/t\/([a-z0-9\-+.]+)/i)
     if (tagMatch) {
-      return [
-        {
-          name: `Lobsters #${tagMatch[1]}`,
-          connectorType: 'lobsters',
-          urlOrQuery: `tag:${tagMatch[1]}`,
-          siteUrl: `https://lobste.rs/t/${tagMatch[1]}`,
-        },
-      ]
+      const cleanTag = tagMatch[1].replace(/\.(?:rss|json|atom|xml)$/i, '')
+      if (cleanTag) {
+        return [
+          {
+            name: `Lobsters #${cleanTag}`,
+            connectorType: 'lobsters',
+            urlOrQuery: `tag:${cleanTag}`,
+            siteUrl: `https://lobste.rs/t/${cleanTag}`,
+          },
+        ]
+      }
     }
   }
 
@@ -564,6 +567,13 @@ export async function discoverFeedsFromUrl(
         }
       })
   )
+
+  verified.sort((a, b) => {
+    const aComment = /\/comments?(?:\/|$)/i.test(a.urlOrQuery) ? 1 : 0
+    const bComment = /\/comments?(?:\/|$)/i.test(b.urlOrQuery) ? 1 : 0
+    if (aComment !== bComment) return aComment - bComment
+    return (b.sampleCount ?? 0) - (a.sampleCount ?? 0)
+  })
 
   return verified
 }

@@ -490,7 +490,7 @@ export function SettingsModal({
       setLlmBaseUrl('https://api.perplexity.ai')
       setLlmWebSearch(true)
     } else if (next === 'gemini') {
-      setLlmModel('gemini-2.5-flash')
+      setLlmModel('gemini-flash-latest')
       setLlmBaseUrl('')
       setLlmWebSearch(true)
     } else if (next === 'openai') {
@@ -961,7 +961,7 @@ export function SettingsModal({
                         : llmProvider === 'perplexity'
                         ? 'sonar-pro or sonar-deep-research'
                         : llmProvider === 'gemini'
-                        ? 'gemini-2.5-flash'
+                        ? 'gemini-flash-latest'
                         : llmProvider === 'openai'
                         ? 'gpt-4o-mini'
                         : llmProvider === 'anthropic'

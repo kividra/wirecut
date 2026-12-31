@@ -2390,6 +2390,25 @@ describe('Wirecut Core Pipeline & API', () => {
     expect(arxiv).toHaveLength(1)
     expect(arxiv[0].connectorType).toBe('arxiv')
     expect(arxiv[0].urlOrQuery).toBe('cs.DB')
+
+    const lobstersRss = await discoverFeedsFromUrl(
+      'https://lobste.rs/t/databases.rss'
+    )
+    expect(lobstersRss).toHaveLength(1)
+    expect(lobstersRss[0].connectorType).toBe('lobsters')
+    expect(lobstersRss[0].urlOrQuery).toBe('tag:databases')
+
+    const gemDefault = buildWebSearchRequest(
+      {
+        provider: 'gemini',
+        apiKey: 'AIza-test-key',
+        model: '',
+        webSearchEnabled: true,
+      },
+      'sys',
+      'usr'
+    )
+    expect(gemDefault.model).toBe('gemini-flash-latest')
   })
 
   it('runs Deep 2-Pass Source Scout using explicit taste history, blocks pop-tech mills, and identifies broad firehoses', async () => {

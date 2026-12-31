@@ -74,38 +74,112 @@ const EpistemicRoleSchema = z.enum([
   'artifact_stream',
 ])
 
-const RawScoutCandidateSchema = z.object({
-  name: z.string().min(2).max(120),
-  authorOrOrg: z.string().max(120).optional().default(''),
-  siteUrl: z.string().min(4).max(500),
-  feedUrl: z.string().max(500).optional().nullable(),
-  connectorHint: z
-    .enum([
-      'rss',
-      'bluesky',
-      'github',
-      'arxiv',
-      'lobsters',
-      'reddit',
-      'hackernews',
-    ])
-    .optional(),
-  epistemicRole: EpistemicRoleSchema.catch('primary_practitioner'),
-  rationale: z.string().min(5).max(500),
-  blindspotCovered: z.string().max(260).optional().default(''),
-  knownBias: z.string().max(260).optional().default(''),
-  scope: z.enum(['topic', 'global']).optional().default('topic'),
-  targetTopicName: z.string().max(140).optional().nullable(),
-  recentEvidenceTitles: z.array(z.string().max(200)).max(5).optional(),
-})
+const ConnectorHintSchema = z
+  .string()
+  .optional()
+  .transform((val): ConnectorType | undefined => {
+    const v = (val ?? '').trim().toLowerCase()
+    if (
+      v === 'rss' ||
+      v === 'bluesky' ||
+      v === 'github' ||
+      v === 'arxiv' ||
+      v === 'lobsters' ||
+      v === 'reddit' ||
+      v === 'hackernews'
+    ) {
+      return v
+    }
+    if (v === 'youtube' || v === 'substack' || v === 'blog' || v === 'atom') {
+      return 'rss'
+    }
+    return undefined
+  })
 
-const RawScoutPass1Schema = z.object({
-  blindspotSummary: z.string().max(800).optional().default(''),
-  anchorMinds: z.array(z.string().max(140)).max(15).optional().default([]),
-  candidates: z.array(RawScoutCandidateSchema).max(24).default([]),
+const RawScoutCandidateSchema = z.object({
+  name: z.string().min(1).transform((s) => s.trim().slice(0, 120)),
+  authorOrOrg: z
+    .string()
+    .optional()
+    .nullable()
+    .transform((s) => (s ?? '').trim().slice(0, 120)),
+  siteUrl: z.string().min(4).transform((s) => s.trim().slice(0, 500)),
+  feedUrl: z
+    .string()
+    .optional()
+    .nullable()
+    .transform((s) => {
+      const clean = (s ?? '').trim().slice(0, 500)
+      return clean.length > 0 ? clean : null
+    }),
+  connectorHint: ConnectorHintSchema,
+  epistemicRole: EpistemicRoleSchema.catch('primary_practitioner'),
+  rationale: z
+    .string()
+    .optional()
+    .nullable()
+    .transform((s) => (s ?? '').trim().slice(0, 500) || 'Primary domain source.'),
+  blindspotCovered: z
+    .string()
+    .optional()
+    .nullable()
+    .transform((s) => (s ?? '').trim().slice(0, 260)),
+  knownBias: z
+    .string()
+    .optional()
+    .nullable()
+    .transform((s) => (s ?? '').trim().slice(0, 260)),
+  scope: z
+    .string()
+    .optional()
+    .nullable()
+    .transform((s): 'topic' | 'global' =>
+      (s ?? '').trim().toLowerCase() === 'global' ? 'global' : 'topic'
+    ),
+  targetTopicName: z
+    .string()
+    .optional()
+    .nullable()
+    .transform((s) => (s ? s.trim().slice(0, 140) : null)),
+  recentEvidenceTitles: z
+    .array(z.string().transform((s) => s.trim().slice(0, 200)))
+    .max(8)
+    .optional(),
 })
 
 export type RawScoutCandidate = z.infer<typeof RawScoutCandidateSchema>
+
+interface ParsedScoutPass {
+  blindspotSummary: string
+  anchorMinds: string[]
+  candidates: RawScoutCandidate[]
+}
+
+function parseScoutPassPayload(rawObj: unknown): ParsedScoutPass {
+  const obj =
+    rawObj && typeof rawObj === 'object'
+      ? (rawObj as Record<string, unknown>)
+      : {}
+  const blindspotSummary =
+    typeof obj.blindspotSummary === 'string'
+      ? obj.blindspotSummary.trim().slice(0, 800)
+      : ''
+  const anchorMinds = Array.isArray(obj.anchorMinds)
+    ? obj.anchorMinds
+        .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+        .map((x) => x.trim().slice(0, 140))
+        .slice(0, 15)
+    : []
+  const rawList = Array.isArray(obj.candidates) ? obj.candidates : []
+  const candidates: RawScoutCandidate[] = []
+  for (const item of rawList) {
+    const parsed = RawScoutCandidateSchema.safeParse(item)
+    if (parsed.success) {
+      candidates.push(parsed.data)
+    }
+  }
+  return { blindspotSummary, anchorMinds, candidates }
+}
 
 export interface BuiltScoutContext {
   targetTopics: Topic[]
@@ -337,7 +411,7 @@ Return ONLY valid JSON matching this exact schema (no markdown fences, no commen
 
 function buildPass2Prompts(
   ctx: BuiltScoutContext,
-  pass1: z.infer<typeof RawScoutPass1Schema>
+  pass1: ParsedScoutPass
 ): { system: string; user: string } {
   const system = `You are executing Pass 2 (Peer-Citation & Deep Tributary Expansion) of Wirecut's profound source scout.
 Pass 1 already found well-known anchor minds. Your job in Pass 2 is to search the live web for SECOND-DEGREE PROFOUND SOURCES that NEVER appear on "Top 10 Blogs" SEO lists:
@@ -416,6 +490,10 @@ function computeCadenceMetrics(publishedDates: string[]): {
   }
 
   const oldestMs = timestamps[timestamps.length - 1]
+  // Feeds with missing or identical fallback timestamps cannot yield a reliable cadence
+  if (latestMs - oldestMs < 60_000) {
+    return { postsPerMonth: null, daysSinceLatest }
+  }
   const spanDays = Math.max(1, (latestMs - oldestMs) / (24 * 3600 * 1000))
   const postsPerMonth = Number(
     (((timestamps.length - 1) / spanDays) * 30).toFixed(1)
@@ -807,9 +885,9 @@ export async function runWebSearchScout(
     profile.llmConfig,
     pass1Prompts.system,
     pass1Prompts.user,
-    { timeoutMs: 65000, maxTokens: 4000 }
+    { timeoutMs: 75000, maxTokens: 16384 }
   )
-  const parsed1 = RawScoutPass1Schema.parse(extractJsonObjectFromText(res1.text))
+  const parsed1 = parseScoutPassPayload(extractJsonObjectFromText(res1.text))
 
   let combinedCandidates: RawScoutCandidate[] = [...parsed1.candidates]
   let blindspotSummary = parsed1.blindspotSummary
@@ -823,10 +901,10 @@ export async function runWebSearchScout(
         profile.llmConfig,
         pass2Prompts.system,
         pass2Prompts.user,
-        { timeoutMs: 65000, maxTokens: 3500 }
+        { timeoutMs: 75000, maxTokens: 16384 }
       )
       usedWebSearch = usedWebSearch || res2.usedWebSearch
-      const parsed2 = RawScoutPass1Schema.parse(
+      const parsed2 = parseScoutPassPayload(
         extractJsonObjectFromText(res2.text)
       )
       if (parsed2.blindspotSummary && !blindspotSummary) {
