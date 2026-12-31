@@ -13,13 +13,14 @@ import type {
   FeedbackValue,
   StoryCluster,
 } from '@shared/types.ts'
-import { formatRelativeTime, getHostname } from './StoryCard.tsx'
 import { getTopicPalette } from '../topicColors.ts'
+import { formatRelativeTime, getHostname } from '../utils.ts'
 
 interface ReaderDrawerProps {
   cluster: StoryCluster
   article: CleanArticleResponse | null
   loading: boolean
+  topicColor?: string | null
   onClose: () => void
   onRefreshExtract: () => void
   onInteract: (
@@ -32,6 +33,7 @@ export function ReaderDrawer({
   cluster,
   article,
   loading,
+  topicColor,
   onClose,
   onRefreshExtract,
   onInteract,
@@ -133,7 +135,7 @@ export function ReaderDrawer({
 
         <div className="reader-scroll">
           {cluster.primaryTopicName && (() => {
-            const p = getTopicPalette(cluster.primaryTopicName)
+            const p = getTopicPalette(cluster.primaryTopicName, topicColor)
             return (
               <span
                 className="story-topic-pill"

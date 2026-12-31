@@ -9,6 +9,7 @@ import {
   hashContent,
   resolveEffectiveEmbeddingConfig,
 } from '../embeddings/provider.ts'
+import { buildTopicEmbeddingText } from './ranker.ts'
 
 const SKIP_LINKGRAPH_HOSTS = new Set([
   'github.com',
@@ -74,13 +75,13 @@ export async function runAutonomousDiscovery(
   )
   let modelId = getEmbeddingModelId(effCfg)
 
-  // Ensure topic embeddings are ready
+  // Ensure topic embeddings are ready (using identical text + 'query' role as ranker.ts)
   const cachedTopics = appDb.getEmbeddingsMap('topic', modelId)
   const topicVectors = new Map<string, Float32Array>()
   const missingTopics: Array<{ topic: Topic; text: string; hash: string }> = []
 
   for (const t of topics) {
-    const text = `${t.name}. ${t.description}. ${t.keywords.join(', ')}`
+    const text = buildTopicEmbeddingText(t)
     const h = hashContent(text)
     const hit = cachedTopics.get(t.id)
     if (hit && hit.contentHash === h) {
@@ -94,7 +95,8 @@ export async function runAutonomousDiscovery(
     const res = await embedTexts(
       missingTopics.map((m) => m.text),
       profile.embeddingConfig,
-      profile.llmConfig
+      profile.llmConfig,
+      'query'
     )
     modelId = res.modelId
     appDb.saveEmbeddingsBatch(
@@ -382,8 +384,10 @@ export async function runAutonomousDiscovery(
           if (
             primaryMatchTopic &&
             avgTopSim >= primaryMatchTopic.adaptiveThreshold &&
-            addedSources.length < maxNew
+            addedSources.length < maxNew &&
+            !existingKeys.has(key)
           ) {
+            existingKeys.add(key)
             const added = appDb.upsertSource({
               connectorType: 'rss',
               name: rssFeed.name,
@@ -397,7 +401,6 @@ export async function runAutonomousDiscovery(
                 2
               )} semantic match to ${primaryMatchTopic.name})`,
             })
-            existingKeys.add(key)
             addedSources.push(added)
             appDb.recordProbedDomain(cand.host, 'added')
           } else {

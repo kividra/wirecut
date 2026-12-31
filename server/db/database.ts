@@ -780,7 +780,15 @@ export class AppDatabase {
   }
 
   public deleteTopic(id: string): void {
-    this.db.prepare('DELETE FROM topics WHERE id = ?').run(id)
+    this.transaction(() => {
+      this.db.prepare('DELETE FROM topics WHERE id = ?').run(id)
+      this.db
+        .prepare("DELETE FROM embeddings WHERE entity_type = 'topic' AND entity_id = ?")
+        .run(id)
+      this.db
+        .prepare('DELETE FROM cross_encoder_scores WHERE topic_id = ?')
+        .run(id)
+    })
   }
 
   public listSources(): Source[] {
@@ -839,12 +847,19 @@ export class AppDatabase {
 
     if (existing) {
       const id = String(existing.id)
+      const nextStaged =
+        input.staged !== undefined
+          ? input.staged
+            ? 1
+            : 0
+          : Number(existing.staged ?? 0)
       this.db
         .prepare(
           `UPDATE sources SET
             name = ?, site_url = ?, topic_id = COALESCE(?, topic_id),
             status = COALESCE(?, status), trust_score = COALESCE(?, trust_score),
-            discovery_reason = COALESCE(?, discovery_reason)
+            discovery_reason = COALESCE(?, discovery_reason),
+            staged = ?
            WHERE id = ?`
         )
         .run(
@@ -854,6 +869,7 @@ export class AppDatabase {
           input.status ?? null,
           input.trustScore ?? null,
           input.discoveryReason ?? null,
+          nextStaged,
           id
         )
       return this.getSourceById(id)!
@@ -916,7 +932,32 @@ export class AppDatabase {
   }
 
   public deleteSource(id: string): void {
-    this.db.prepare('DELETE FROM sources WHERE id = ?').run(id)
+    this.transaction(() => {
+      this.db.prepare('DELETE FROM sources WHERE id = ?').run(id)
+      const orphanRows = this.db
+        .prepare(
+          `SELECT c.id FROM clusters c
+           WHERE NOT EXISTS (SELECT 1 FROM items i WHERE i.cluster_id = c.id)`
+        )
+        .all() as Array<{ id: string }>
+
+      if (orphanRows.length > 0) {
+        const delFts = this.db.prepare('DELETE FROM clusters_fts WHERE cluster_id = ?')
+        const delEmb = this.db.prepare(
+          "DELETE FROM embeddings WHERE entity_type = 'cluster' AND entity_id = ?"
+        )
+        const delCe = this.db.prepare(
+          'DELETE FROM cross_encoder_scores WHERE cluster_id = ?'
+        )
+        const delCluster = this.db.prepare('DELETE FROM clusters WHERE id = ?')
+        for (const r of orphanRows) {
+          delFts.run(r.id)
+          delEmb.run(r.id)
+          delCe.run(r.id)
+          delCluster.run(r.id)
+        }
+      }
+    })
   }
 
   public recordSourceSyncResult(
@@ -1024,11 +1065,16 @@ export class AppDatabase {
       where.push('c.staged = 0')
     }
 
+    const ftsQuery =
+      opts.searchQuery && opts.searchQuery.trim().length > 0
+        ? buildSafeFtsMatchQuery(opts.searchQuery)
+        : ''
+
     if (
       !opts.includeGated &&
       !opts.savedOnly &&
       !opts.clusterIds &&
-      !(opts.searchQuery && opts.searchQuery.trim().length > 0)
+      !ftsQuery
     ) {
       where.push('c.is_gated = 0')
     }
@@ -1088,14 +1134,11 @@ export class AppDatabase {
     let joinFts = ''
     let orderClause = 'c.final_score DESC, c.published_at DESC'
 
-    if (opts.searchQuery && opts.searchQuery.trim().length > 0) {
-      const ftsQuery = buildSafeFtsMatchQuery(opts.searchQuery)
-      if (ftsQuery) {
-        joinFts = 'JOIN clusters_fts fts ON fts.cluster_id = c.id'
-        where.push('clusters_fts MATCH ?')
-        params.push(ftsQuery)
-        orderClause = 'bm25(clusters_fts) ASC, c.final_score DESC'
-      }
+    if (ftsQuery) {
+      joinFts = 'JOIN clusters_fts fts ON fts.cluster_id = c.id'
+      where.push('clusters_fts MATCH ?')
+      params.push(ftsQuery)
+      orderClause = 'bm25(clusters_fts) ASC, c.final_score DESC'
     }
 
     const limit = opts.limit ?? 60
@@ -1248,6 +1291,10 @@ export class AppDatabase {
       }
 
       // Propagate signals to contributing sources (Trial & Auto-Decay loop!)
+      const wasSaved = Boolean(current.savedAt)
+      const isNowSaved = Boolean(savedAt)
+      const saveChanged = isNowSaved !== wasSaved
+
       for (const badge of current.sources) {
         const source = this.getSourceById(badge.sourceId)
         if (!source) continue
@@ -1260,12 +1307,25 @@ export class AppDatabase {
           trustDelta += 0.015
         }
 
-        if (savedAt && !current.savedAt) {
-          stats.saves += 1
-          trustDelta += 0.06
+        if (saveChanged) {
+          if (isNowSaved) {
+            stats.saves += 1
+            trustDelta += 0.06
+          } else {
+            stats.saves = Math.max(0, stats.saves - 1)
+            trustDelta -= 0.06
+          }
         }
 
         if (nextFeedback !== prevFeedback) {
+          if (prevFeedback === 1) {
+            stats.upvotes = Math.max(0, stats.upvotes - 1)
+            trustDelta -= 0.08
+          } else if (prevFeedback === -1) {
+            stats.downvotes = Math.max(0, stats.downvotes - 1)
+            trustDelta += 0.12
+          }
+
           if (nextFeedback === 1) {
             stats.upvotes += 1
             trustDelta += 0.08
@@ -1275,7 +1335,7 @@ export class AppDatabase {
           }
         }
 
-        if (trustDelta !== 0 || action.markRead || action.toggleSaved) {
+        if (trustDelta !== 0 || (action.markRead && !current.readAt) || saveChanged || feedbackChanged) {
           const nextTrust = Math.max(
             0.05,
             Math.min(1.0, source.trustScore + trustDelta)
@@ -1323,8 +1383,20 @@ export class AppDatabase {
           let topicWeightDelta = 0
 
           if (nextFeedback !== prevFeedback) {
+            // Undo previous vote effect first so toggling doesn't drift infinitely
+            if (prevFeedback === 1) {
+              topicWeightDelta -= 0.04
+              nextGate +=
+                current.semanticScore > 0 && current.semanticScore < nextGate + 0.05
+                  ? 0.015
+                  : 0.005
+            } else if (prevFeedback === -1) {
+              topicWeightDelta += 0.03
+              nextGate -= 0.018
+            }
+
             if (nextFeedback === 1) {
-              topicWeightDelta = 0.04
+              topicWeightDelta += 0.04
               // If user liked a borderline story, gently relax gate toward its semantic score
               if (current.semanticScore > 0 && current.semanticScore < nextGate + 0.05) {
                 nextGate = nextGate - 0.015
@@ -1332,13 +1404,15 @@ export class AppDatabase {
                 nextGate = nextGate - 0.005
               }
             } else if (nextFeedback === -1) {
-              topicWeightDelta = -0.03
+              topicWeightDelta -= 0.03
               // User rejected this story -> tighten relevance gate so borderline noise gets filtered
               nextGate = nextGate + 0.018
             }
-          } else if (savedAt && !current.savedAt) {
-            if (current.semanticScore > 0 && current.semanticScore < nextGate + 0.04) {
+          } else if (saveChanged) {
+            if (isNowSaved && current.semanticScore > 0 && current.semanticScore < nextGate + 0.04) {
               nextGate = nextGate - 0.01
+            } else if (!isNowSaved && current.semanticScore > 0 && current.semanticScore < nextGate + 0.04) {
+              nextGate = nextGate + 0.01
             }
           }
 
@@ -1671,8 +1745,13 @@ export class AppDatabase {
   public getStagedSummary(): StagedSummary {
     const clustersRow = this.db
       .prepare(
-        `SELECT COUNT(*) AS c FROM clusters
-         WHERE staged = 1 AND is_gated = 0 AND feedback >= 0`
+        `SELECT COUNT(*) AS c FROM clusters c
+         WHERE c.staged = 1 AND c.is_gated = 0 AND c.feedback >= 0
+           AND EXISTS (
+             SELECT 1 FROM items i
+             JOIN sources s ON s.id = i.source_id
+             WHERE i.cluster_id = c.id AND s.status != 'muted'
+           )`
       )
       .get() as { c: number }
     const sourcesRow = this.db

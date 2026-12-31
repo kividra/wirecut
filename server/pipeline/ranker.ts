@@ -99,7 +99,7 @@ export function extractNegativePhrases(
   return Array.from(phrases)
 }
 
-function buildTopicEmbeddingText(t: Topic): string {
+export function buildTopicEmbeddingText(t: Topic): string {
   const kw = t.keywords.length > 0 ? ` Keywords: ${t.keywords.join(', ')}.` : ''
   return `${t.name}. ${t.description}.${kw}`.trim()
 }
@@ -451,7 +451,7 @@ export async function recomputeAllClusterScores(
     }
   } catch (err) {
     console.warn(
-      '[SignalFeed] Semantic embedding step failed, using BM25 fallback:',
+      '[Wirecut] Semantic embedding step failed, using BM25 fallback:',
       err
     )
   }
@@ -987,7 +987,7 @@ export async function runCrossEncoderBackgroundPass(
       modelId: activeCEModel,
     }
   } catch (err) {
-    console.warn('[SignalFeed] Cross-Encoder background pass failed:', err)
+    console.warn('[Wirecut] Cross-Encoder background pass failed:', err)
     return { scoredPairs: 0, modelId: DEFAULT_CROSS_ENCODER_MODEL }
   } finally {
     crossEncoderInProgress = false

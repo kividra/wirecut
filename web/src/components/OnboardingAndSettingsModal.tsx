@@ -65,6 +65,7 @@ export function OnboardingModal({
   const [customDesc, setCustomDesc] = useState('')
   const [antiText, setAntiText] = useState(antiInterestsText)
   const [submitting, setSubmitting] = useState(false)
+  const [submitError, setSubmitError] = useState<string | null>(null)
 
   const toggleTopic = (idx: number) => {
     setDraftTopics((prev) =>
@@ -91,6 +92,7 @@ export function OnboardingModal({
   const handleFinish = async (e: React.FormEvent) => {
     e.preventDefault()
     setSubmitting(true)
+    setSubmitError(null)
     try {
       const finalTopics = [...draftTopics]
       if (customName.trim()) {
@@ -106,6 +108,10 @@ export function OnboardingModal({
         antiInterestsText: antiText,
         topics: finalTopics,
       })
+    } catch (err) {
+      setSubmitError(
+        err instanceof Error ? err.message : 'Could not complete onboarding'
+      )
     } finally {
       setSubmitting(false)
     }
@@ -239,6 +245,12 @@ export function OnboardingModal({
             />
           </div>
 
+          {submitError && (
+            <div style={{ fontSize: '0.82rem', color: 'var(--signal-danger)' }}>
+              {submitError}
+            </div>
+          )}
+
           <div
             style={{
               display: 'flex',
@@ -267,12 +279,14 @@ export function OnboardingModal({
 
 interface SettingsModalProps {
   profile: UserProfile
+  feedToken?: string | null
   onClose: () => void
   onSave: (patch: Partial<UserProfile>) => Promise<void>
 }
 
 export function SettingsModal({
   profile,
+  feedToken,
   onClose,
   onSave,
 }: SettingsModalProps) {
@@ -327,10 +341,22 @@ export function SettingsModal({
     profile.uiPrefs?.explorationMode || 'low'
   )
   const [saving, setSaving] = useState(false)
+  const [saveError, setSaveError] = useState<string | null>(null)
   const [rankingModel, setRankingModel] = useState<RankingModelState | null>(
     null
   )
   const [resettingModel, setResettingModel] = useState(false)
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        onClose()
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [onClose])
 
   useEffect(() => {
     void api
@@ -343,9 +369,14 @@ export function SettingsModal({
 
   const handleResetRankingModel = async () => {
     setResettingModel(true)
+    setSaveError(null)
     try {
       const res = await api.resetRankingModel()
       setRankingModel(res.rankingModel)
+    } catch (err) {
+      setSaveError(
+        err instanceof Error ? err.message : 'Could not reset ranking model'
+      )
     } finally {
       setResettingModel(false)
     }
@@ -423,6 +454,7 @@ export function SettingsModal({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     setSaving(true)
+    setSaveError(null)
     try {
       await onSave({
         embeddingConfig: {
@@ -446,10 +478,18 @@ export function SettingsModal({
         },
       })
       onClose()
+    } catch (err) {
+      setSaveError(
+        err instanceof Error ? err.message : 'Could not save settings'
+      )
     } finally {
       setSaving(false)
     }
   }
+
+  const feedHref = feedToken
+    ? `/feed.xml?token=${encodeURIComponent(feedToken)}`
+    : '/feed.xml'
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -473,7 +513,7 @@ export function SettingsModal({
               margin: 0,
             }}
           >
-            Engine, LLM &amp; Syndication Settings
+            Engine &amp; Syndication Settings
           </h2>
           <button
             type="button"
@@ -694,7 +734,7 @@ export function SettingsModal({
             <span className="field-label label-with-help" style={{ marginBottom: 10 }}>
               <span>Semantic Embedding Engine</span>
               <HelpTip label="About Semantic Embedding Engine">
-                Powers the relevance gate and auto-discovery. Runs locally via quantized ONNX by default (zero API cost), or via CheaperInference API / Ollama embeddings.
+                Powers the relevance gate and auto-discovery. Runs locally via quantized ONNX by default (zero API cost), or via OpenRouter / OpenAI-compatible APIs or local Ollama embeddings.
               </HelpTip>
             </span>
             <div className="form-grid">
@@ -1027,14 +1067,20 @@ export function SettingsModal({
               <span>Personal RSS Syndication Feed:</span>
             </span>
             <a
-              href="/feed.xml"
+              href={feedHref}
               target="_blank"
               rel="noopener noreferrer"
               style={{ fontFamily: 'var(--font-mono)' }}
             >
-              /feed.xml ↗
+              {feedToken ? '/feed.xml?token=… ↗' : '/feed.xml ↗'}
             </a>
           </div>
+
+          {saveError && (
+            <div style={{ fontSize: '0.82rem', color: 'var(--signal-danger)' }}>
+              {saveError}
+            </div>
+          )}
 
           <div
             style={{

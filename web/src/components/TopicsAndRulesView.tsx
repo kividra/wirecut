@@ -108,11 +108,13 @@ export function TopicsAndRulesView({
   const [mutedCsv, setMutedCsv] = useState(profile.mutedTerms.join(', '))
   const [savingRules, setSavingRules] = useState(false)
   const [savedBanner, setSavedBanner] = useState<string | null>(null)
+  const [errorBanner, setErrorBanner] = useState<string | null>(null)
 
   const handleAddTopic = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!name.trim()) return
     setSavingTopic(true)
+    setErrorBanner(null)
     try {
       await onSaveTopic({
         name: name.trim(),
@@ -132,6 +134,10 @@ export function TopicsAndRulesView({
         'Topic added — matching clean feeds & search streams auto-activated on trial.'
       )
       setTimeout(() => setSavedBanner(null), 4000)
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Could not add topic'
+      )
     } finally {
       setSavingTopic(false)
     }
@@ -140,6 +146,7 @@ export function TopicsAndRulesView({
   const handleSaveNoiseRules = async (e: React.FormEvent) => {
     e.preventDefault()
     setSavingRules(true)
+    setErrorBanner(null)
     try {
       const terms = mutedCsv
         .split(',')
@@ -148,6 +155,10 @@ export function TopicsAndRulesView({
       await onSaveAntiInterests(antiText, terms)
       setSavedBanner('Anti-interest & mute rules updated and scores recomputed.')
       setTimeout(() => setSavedBanner(null), 3500)
+    } catch (err) {
+      setErrorBanner(
+        err instanceof Error ? err.message : 'Could not save mute rules'
+      )
     } finally {
       setSavingRules(false)
     }
@@ -177,6 +188,20 @@ export function TopicsAndRulesView({
           }}
         >
           {savedBanner}
+        </div>
+      )}
+
+      {errorBanner && (
+        <div
+          className="panel-card"
+          style={{
+            borderColor: 'var(--signal-danger)',
+            color: 'var(--signal-danger)',
+            padding: '10px 16px',
+            fontWeight: 500,
+          }}
+        >
+          {errorBanner}
         </div>
       )}
 

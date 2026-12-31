@@ -64,6 +64,7 @@ export async function cleanHttpFetch(
       res.headers.get('location')
     ) {
       if (hop === MAX_REDIRECT_HOPS) {
+        await res.body?.cancel().catch(() => {})
         throw new Error('Too many redirects while fetching outbound URL.')
       }
       const nextRaw = new URL(res.headers.get('location')!, currentUrl).toString()
@@ -79,6 +80,15 @@ export async function cleanHttpFetch(
   throw new Error('Too many redirects while fetching outbound URL.')
 }
 
+function safeFromCodePoint(cp: number, fallback: string): string {
+  if (!Number.isInteger(cp) || cp < 0 || cp > 0x10ffff) return fallback
+  try {
+    return String.fromCodePoint(cp)
+  } catch {
+    return fallback
+  }
+}
+
 export function stripHtmlToSnippet(htmlOrText: unknown, maxLen = 320): string {
   if (!htmlOrText) return ''
   const raw = String(htmlOrText)
@@ -91,10 +101,12 @@ export function stripHtmlToSnippet(htmlOrText: unknown, maxLen = 320): string {
     .replace(/&gt;/gi, '>')
     .replace(/&quot;/gi, '"')
     .replace(/&#39;|&apos;/gi, "'")
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex) =>
-      String.fromCodePoint(parseInt(hex, 16))
+    .replace(/&#x([0-9a-f]+);/gi, (match, hex) =>
+      safeFromCodePoint(parseInt(hex, 16), match)
     )
-    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
+    .replace(/&#(\d+);/g, (match, dec) =>
+      safeFromCodePoint(parseInt(dec, 10), match)
+    )
     .replace(/\s+/g, ' ')
     .trim()
 

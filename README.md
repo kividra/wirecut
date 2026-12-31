@@ -61,6 +61,16 @@ npm run build
 npm start
 ```
 
+### Option 3: Windows Desktop App (NSIS Installer)
+
+Build an installable Windows x64 desktop app (bundles the local Hono API, React UI, SQLite database in `%APPDATA%\Wirecut`, and Windows ONNX Runtime):
+
+```bash
+npm run dist:win
+```
+
+The installer is written to `release/Wirecut-Setup-1.0.0-x64.exe`.
+
 ---
 
 ## Configuration
@@ -84,8 +94,10 @@ When `WIRECUT_PASSWORD` is unset, Wirecut opens directly with zero login frictio
 ## Development & Tests
 
 ```bash
-npm run build   # Type-checks server & builds Vite frontend
-npm test        # Runs Vitest unit & integration suite
+npm run build      # Type-checks server & Electron main, builds Vite frontend
+npm run lint       # Runs Oxlint on the web frontend
+npm test           # Runs Vitest unit & integration suite
+npm run dist:win   # Builds Windows x64 NSIS installer into release/
 ```
 
 ---
