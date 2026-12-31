@@ -29,15 +29,16 @@ export interface ExtractedClusterSignals {
   venueCallScore: number
   forumName: string | null
   forumKarma: number
+  socialEngagement: number
   editorialSource: string | null
-  curatorNames: string[]
   specialistScore: number
   hfUpvotes: number
   githubStars: number
   orgName: string | null
   practitionerScore: number
-  hnPoints: number
-  hnComments: number
+  communityPoints: number
+  communityComments: number
+  communitySourceLabel: string | null
   generalistScore: number
   multiSourceBonus: number
   explicitContentKind: ContentKind | null
@@ -53,10 +54,10 @@ const PEER_TIER_RANK: Record<PeerReviewTier, number> = {
 }
 
 const PEER_TIER_SCORE: Record<PeerReviewTier, number> = {
-  under_review: 1.15,
-  accepted: 2.35,
-  spotlight: 2.95,
-  oral: 3.6,
+  under_review: 1.0,
+  accepted: 2.1,
+  spotlight: 2.6,
+  oral: 3.1,
 }
 
 function formatCompactCount(n: number): string {
@@ -66,8 +67,8 @@ function formatCompactCount(n: number): string {
 
 /**
  * Extracts distinct, non-conflated signal dimensions from all items belonging to a cluster.
- * Keeps Peer Review, Specialist & Curator Endorsement, Practitioner Adoption (HF/GitHub), and
- * Generalist Discussion (HN/Lobsters/Reddit) strictly separate.
+ * Works identically across any domain and keeps community discussion, builder adoption,
+ * social shares, peer-reviewed metadata, and multi-source corroboration transparently separated.
  */
 export function extractClusterSignals(
   items: RawItemSignalRow[],
@@ -78,13 +79,14 @@ export function extractClusterSignals(
   let venueCallLabel: string | null = null
   let forumName: string | null = null
   let forumKarma = 0
+  let socialEngagement = 0
   let editorialSource: string | null = null
-  const curatorSet = new Set<string>()
   let hfUpvotes = 0
   let githubStars = 0
   let orgName: string | null = null
-  let hnPoints = 0
-  let hnComments = 0
+  let communityPoints = 0
+  let communityComments = 0
+  let communitySourceLabel: string | null = null
   let explicitContentKind: ContentKind | null = null
   let hasExplicitUnvettedPreprint = false
   let hasAnyNonArxiv = false
@@ -118,7 +120,7 @@ export function extractClusterSignals(
       const label =
         typeof meta.venue === 'string' && meta.venue.trim()
           ? meta.venue.trim()
-          : 'Venue Call'
+          : 'Open Call'
       if (!venueCallLabel) venueCallLabel = label
     }
 
@@ -142,19 +144,16 @@ export function extractClusterSignals(
         forumName =
           typeof meta.forumName === 'string' ? meta.forumName : row.sourceName
       }
-      if (meta.curatorCited === true) {
-        const cName =
-          typeof meta.curatorName === 'string' && meta.curatorName.trim()
-            ? meta.curatorName.trim()
-            : typeof meta.editorialSource === 'string' &&
-              meta.editorialSource.trim()
-            ? meta.editorialSource.trim()
-            : row.sourceName
-        curatorSet.add(cName)
-      }
       if (typeof meta.editorialSource === 'string' && !editorialSource) {
         editorialSource = meta.editorialSource
       }
+    }
+
+    if (cType === 'bluesky') {
+      socialEngagement = Math.max(
+        socialEngagement,
+        Number(row.scorePoints ?? 0) + Number(row.commentCount ?? 0) * 1.5
+      )
     }
 
     if (
@@ -170,7 +169,6 @@ export function extractClusterSignals(
     }
 
     if (cType === 'github' && row.scorePoints > 0) {
-      // GitHub repo discovery items represent practitioner tool adoption
       githubStars = Math.max(githubStars, Math.round(row.scorePoints * 5))
     }
 
@@ -180,14 +178,18 @@ export function extractClusterSignals(
       cType === 'lobsters' ||
       cType === 'reddit'
     ) {
-      hnPoints = Math.max(
-        hnPoints,
-        Number(meta.hnPoints ?? row.scorePoints ?? 0)
-      )
-      hnComments = Math.max(
-        hnComments,
-        Number(meta.hnComments ?? row.commentCount ?? 0)
-      )
+      const pts = Number(meta.hnPoints ?? row.scorePoints ?? 0)
+      const cmts = Number(meta.hnComments ?? row.commentCount ?? 0)
+      if (pts + cmts * 0.5 >= communityPoints + communityComments * 0.5) {
+        communityPoints = Math.max(communityPoints, pts)
+        communityComments = Math.max(communityComments, cmts)
+        communitySourceLabel =
+          cType === 'lobsters'
+            ? 'Lobsters'
+            : cType === 'reddit'
+            ? 'Reddit'
+            : 'HN'
+      }
     }
 
     if (kind === 'unvetted_preprint') {
@@ -195,23 +197,22 @@ export function extractClusterSignals(
     }
   }
 
-  const curatorNames = Array.from(curatorSet)
   const peerReviewScore = peerReviewTier ? PEER_TIER_SCORE[peerReviewTier] : 0
-  const venueCallScore = venueCallLabel ? 1.85 : 0
-  const curatorScore =
-    curatorNames.length > 0 ? 2.65 + (curatorNames.length - 1) * 1.15 : 0
-  const forumScore = forumKarma > 0 ? Math.log1p(forumKarma) * 0.65 : 0
-  const editorialScore = editorialSource ? 1.7 : 0
-  const specialistScore = Math.max(curatorScore, forumScore, editorialScore)
+  const venueCallScore = venueCallLabel ? 1.5 : 0
+  const forumScore = forumKarma > 0 ? Math.log1p(forumKarma) * 0.6 : 0
+  const socialScore =
+    socialEngagement > 0 ? Math.log1p(socialEngagement) * 0.5 : 0
+  const editorialScore = editorialSource ? 1.2 : 0
+  const specialistScore = Math.max(forumScore, socialScore, editorialScore)
   const practitionerScore =
     hfUpvotes > 0 || githubStars > 0
-      ? Math.log1p(hfUpvotes) * 0.55 + Math.log1p(githubStars) * 0.25
+      ? Math.log1p(hfUpvotes) * 0.55 + Math.log1p(githubStars) * 0.3
       : 0
   const generalistScore =
-    hnPoints > 0 || hnComments > 0
-      ? Math.log1p(hnPoints + hnComments * 0.5) * 0.45
+    communityPoints > 0 || communityComments > 0
+      ? Math.log1p(communityPoints + communityComments * 0.6) * 0.5
       : 0
-  const multiSourceBonus = Math.max(0, sourceCount - 1) * 1.1
+  const multiSourceBonus = Math.max(0, sourceCount - 1) * 1.15
 
   const hasExternalSignal =
     peerReviewScore > 0 ||
@@ -233,15 +234,16 @@ export function extractClusterSignals(
     venueCallScore,
     forumName,
     forumKarma,
+    socialEngagement,
     editorialSource,
-    curatorNames,
     specialistScore,
     hfUpvotes,
     githubStars,
     orgName,
     practitionerScore,
-    hnPoints,
-    hnComments,
+    communityPoints,
+    communityComments,
+    communitySourceLabel,
     generalistScore,
     multiSourceBonus,
     explicitContentKind,
@@ -251,23 +253,31 @@ export function extractClusterSignals(
 }
 
 /**
- * Combines distinct signal dimensions strictly according to the topic's active Reader Lens:
- * - Researcher lens prioritizes Peer Review + Specialist Endorsement and discounts HF upvotes/GitHub stars.
- * - AI Engineer lens prioritizes HF upvotes + GitHub stars + HN engineering discussion.
+ * Combines distinct signal dimensions strictly according to the topic's active Lens,
+ * optionally applying time-decayed momentum (X.com-style continuous velocity) so breaking
+ * items with fast early traction rise naturally and yield as they age.
  */
 export function computeLensWeightedSignal(
   signals: ExtractedClusterSignals,
-  lens: ResolvedReaderLens
+  lens: ResolvedReaderLens,
+  ageHours?: number
 ): number {
   const w = LENS_SIGNAL_WEIGHTS[lens]
-  return (
-    signals.peerReviewScore * w.peerReview +
-    signals.venueCallScore * Math.max(0.65, w.peerReview) +
-    signals.specialistScore * w.specialistEndorsement +
-    signals.practitionerScore * w.practitionerAdoption +
+  const rawDynamic =
     signals.generalistScore * w.generalistDiscussion +
+    signals.practitionerScore * w.practitionerAdoption +
+    signals.specialistScore * w.specialistEndorsement
+  const staticStructural =
+    signals.peerReviewScore * w.peerReview +
+    signals.venueCallScore * Math.max(0.6, w.peerReview) +
     signals.multiSourceBonus
-  )
+
+  if (ageHours === undefined || !Number.isFinite(ageHours)) {
+    return rawDynamic + staticStructural
+  }
+  // Smooth continuous velocity factor: strong boost for fresh 0-24h momentum, gentle taper afterward
+  const velocityFactor = 1.65 / Math.pow(Math.max(0, ageHours) / 18 + 1, 0.45)
+  return rawDynamic * velocityFactor + staticStructural
 }
 
 /**
@@ -300,33 +310,19 @@ export function buildClusterSignalBadges(
     })
   }
 
-  if (signals.curatorNames.length > 0) {
+  if (signals.forumKarma > 0 && signals.forumName) {
     const def = SIGNAL_DEFINITIONS.specialist_endorsement
-    const label =
-      signals.curatorNames.length === 1
-        ? `Cited by ${signals.curatorNames[0]}`
-        : `Curated by ${signals.curatorNames.slice(0, 2).join(' + ')}${
-            signals.curatorNames.length > 2
-              ? ` +${signals.curatorNames.length - 2}`
-              : ''
-          }`
     badges.push({
       kind: 'specialist_endorsement',
-      label,
+      label: `${signals.forumName} ${signals.forumKarma}`,
       meaning: def.measures,
       biasWarning: def.biasWarning,
     })
-  } else if (signals.forumKarma > 0 && signals.forumName) {
+  } else if (signals.socialEngagement >= 5) {
     const def = SIGNAL_DEFINITIONS.specialist_endorsement
-    const shortForum =
-      signals.forumName === 'Alignment Forum'
-        ? 'AF'
-        : signals.forumName === 'LessWrong'
-        ? 'LW'
-        : signals.forumName
     badges.push({
       kind: 'specialist_endorsement',
-      label: `${shortForum} Karma ${signals.forumKarma}`,
+      label: `Bluesky ${formatCompactCount(signals.socialEngagement)}`,
       meaning: def.measures,
       biasWarning: def.biasWarning,
     })
@@ -335,7 +331,7 @@ export function buildClusterSignalBadges(
     const shortBlog = signals.editorialSource.split(/[—(]/)[0].trim()
     badges.push({
       kind: 'specialist_endorsement',
-      label: `Curated · ${shortBlog}`,
+      label: shortBlog,
       meaning: def.measures,
       biasWarning: def.biasWarning,
     })
@@ -359,11 +355,12 @@ export function buildClusterSignalBadges(
     })
   }
 
-  if (signals.hnPoints > 0) {
+  if (signals.communityPoints > 0) {
     const def = SIGNAL_DEFINITIONS.generalist_discussion
+    const prefix = signals.communitySourceLabel ?? 'HN'
     badges.push({
       kind: 'generalist_discussion',
-      label: `HN ${signals.hnPoints} pts`,
+      label: `${prefix} ${formatCompactCount(signals.communityPoints)} pts`,
       meaning: def.measures,
       biasWarning: def.biasWarning,
     })
@@ -383,7 +380,7 @@ export function buildClusterSignalBadges(
     const def = SIGNAL_DEFINITIONS.unvetted_preprint
     badges.push({
       kind: 'unvetted_preprint',
-      label: 'Unvetted preprint',
+      label: 'Preprint',
       meaning: def.measures,
       biasWarning: def.biasWarning,
     })
@@ -393,52 +390,17 @@ export function buildClusterSignalBadges(
 }
 
 const OPPORTUNITY_TITLE_RE =
-  /^\[(CFP|Challenge|Opportunity|Grant|Fellowship)\b|\b(call for papers|cfp|fellowship|research residency|research grant|workshop on|challenge track|submission policies|scholarship|rfp|prize|postdoc|phd position|internship program|open call)\b/i
+  /^\[(CFP|Challenge|Opportunity|Grant|Fellowship)\b|\b(call for papers|call for proposals|cfp|fellowship|research residency|research grant|workshop on|challenge track|scholarship|rfp|prize|postdoc|open call)\b/i
 
-const INDUSTRY_POLICY_HOSTS = new Set([
-  'openai.com',
-  'anthropic.com',
-  'deepmind.google',
-  'epoch.ai',
-  'technologyreview.com',
-  'importai.substack.com',
-  '80000hours.org',
-])
+const RELEASE_TITLE_RE =
+  /\b(released?|releasing|introducing|announcing|open[- ]?sourc(?:e|ed|ing)|v\d+\.\d+|changelog|sdk|cli|benchmark|framework|library|package)\b/i
 
-const ESSAY_BLOG_HOSTS = new Set([
-  'bair.berkeley.edu',
-  'lilianweng.github.io',
-  'interconnects.ai',
-  'magazine.sebastianraschka.com',
-  'thegradient.pub',
-  'nlp.elvissaravia.com',
-  'turingpost.com',
-  'mail.bycloud.ai',
-  'dwarkesh.com',
-  'metr.org',
-  'blog.iclr.cc',
-  'blog.neurips.cc',
-  'distill.pub',
-  'transformer-circuits.pub',
-  'simonwillison.net',
-  'karpathy.bearblog.dev',
-  'colah.github.io',
-])
-
-const RELEASE_HOSTS = new Set(['github.com', 'huggingface.co'])
-
-function extractHost(url: string): string {
-  try {
-    return new URL(url).hostname.replace(/^www\./, '').toLowerCase()
-  } catch {
-    return ''
-  }
-}
+const POLICY_TITLE_RE =
+  /\b(policy|regulation|antitrust|legislation|executive order|treaty|lawsuit|tariff|central bank|federal reserve|acquisition|earnings|ipo)\b/i
 
 /**
- * Classifies a cluster into a clear, user-filterable ContentKind so feeds can
- * balance primary research papers against opportunities, essays, releases,
- * community debates, and lab/policy shifts without distorting relevance scores.
+ * Classifies any cluster into one of Wirecut's domain-agnostic content kinds
+ * purely from URL structure, connector type, and neutral title patterns.
  */
 export function classifyClusterContentKind(
   title: string,
@@ -446,68 +408,76 @@ export function classifyClusterContentKind(
   items: RawItemSignalRow[],
   signals: ExtractedClusterSignals
 ): ContentKind {
-  const host = extractHost(canonicalUrl)
-  const isPaperUrlOrPrefix =
-    title.startsWith('[Paper]') ||
-    host === 'arxiv.org' ||
-    (host === 'openreview.net' && canonicalUrl.includes('/forum')) ||
-    Boolean(signals.peerReviewTier) ||
-    signals.isUnvettedPreprint
-
-  // 1. Official venue calls & opportunity announcements (never misclassified as papers)
-  if (
-    signals.venueCallLabel ||
-    signals.explicitContentKind === 'opportunity' ||
-    (!isPaperUrlOrPrefix && OPPORTUNITY_TITLE_RE.test(title))
-  ) {
+  if (signals.explicitContentKind) return signals.explicitContentKind
+  if (signals.venueCallLabel || OPPORTUNITY_TITLE_RE.test(title)) {
     return 'opportunity'
   }
 
-  // 2. Research papers (OpenReview, ArXiv, HF Papers)
-  if (isPaperUrlOrPrefix) {
+  let host = ''
+  try {
+    host = new URL(canonicalUrl).hostname.toLowerCase().replace(/^www\./, '')
+  } catch {
+    // ignore invalid URL
+  }
+
+  const isAcademicHost =
+    host === 'arxiv.org' ||
+    host === 'openreview.net' ||
+    host === 'aclanthology.org' ||
+    host === 'proceedings.mlr.press' ||
+    host === 'biorxiv.org' ||
+    host === 'medrxiv.org' ||
+    host === 'ssrn.com' ||
+    host === 'doi.org' ||
+    host === 'nature.com' ||
+    host === 'science.org'
+
+  if (
+    isAcademicHost ||
+    signals.peerReviewTier !== null ||
+    /^\[paper\]/i.test(title)
+  ) {
     return 'paper'
   }
 
-  // 3. Explicit connector-tagged contentKind (e.g. GitHub release, curated lab policy, HF blog)
-  if (signals.explicitContentKind) {
-    return signals.explicitContentKind
-  }
+  const connectors = new Set(items.map((i) => String(i.connectorType ?? '')))
 
-  // 4. Open-source releases, repositories, weights, and HF engineering blog
-  const hasGithubConnector = items.some((i) => i.connectorType === 'github')
   if (
-    hasGithubConnector ||
-    (host === 'huggingface.co' && canonicalUrl.includes('/blog/')) ||
-    (RELEASE_HOSTS.has(host) && !canonicalUrl.includes('/papers/'))
+    host === 'github.com' ||
+    host === 'gitlab.com' ||
+    host === 'npmjs.com' ||
+    host === 'pypi.org' ||
+    host === 'crates.io' ||
+    connectors.has('github') ||
+    RELEASE_TITLE_RE.test(title)
   ) {
     return 'release'
   }
 
-  // 5. Frontier lab announcements, compute/scaling reports, and AI policy
-  if (INDUSTRY_POLICY_HOSTS.has(host)) {
+  if (POLICY_TITLE_RE.test(title)) {
     return 'industry_policy'
   }
 
-  // 6. Research blogs, lab essays, and interviews
-  if (ESSAY_BLOG_HOSTS.has(host)) {
+  if (
+    host === 'news.ycombinator.com' ||
+    host === 'lobste.rs' ||
+    host === 'reddit.com' ||
+    host === 'bsky.app' ||
+    /^(ask hn|tell hn|show hn):/i.test(title)
+  ) {
+    return 'discussion'
+  }
+
+  if (connectors.has('rss')) {
     return 'essay'
   }
 
-  // 7. Specialist forums (Alignment Forum / LessWrong) and generalist debates (HN / Lobsters / Reddit)
-  const isCommunityConnector = items.some(
-    (i) =>
-      i.connectorType === 'hackernews' ||
-      i.connectorType === 'lobsters' ||
-      i.connectorType === 'reddit'
-  )
-  if (host === 'alignmentforum.org' || host === 'lesswrong.com') {
-    return /\b(debate|critique|response to|against|why .* wrong|open thread)\b/i.test(
-      title
-    )
-      ? 'discussion'
-      : 'essay'
-  }
-  if (isCommunityConnector || signals.hnPoints > 0) {
+  if (
+    connectors.has('hackernews') ||
+    connectors.has('lobsters') ||
+    connectors.has('reddit') ||
+    connectors.has('bluesky')
+  ) {
     return 'discussion'
   }
 

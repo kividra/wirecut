@@ -401,30 +401,7 @@ function buildArxivFacetQuery(
   return `${catExpr} AND ${termExpr}`
 }
 
-function buildHfPaperFacetQuery(facet: CompiledFacet): string {
-  const queries: string[] = []
-  const seen = new Set<string>()
-  const add = (term: string) => {
-    const clean = term.replace(/["()|]/g, ' ').replace(/\s+/g, ' ').trim()
-    if (!clean) return
-    const key = clean.toLowerCase()
-    if (seen.has(key)) return
-    seen.add(key)
-    queries.push(clean)
-  }
-
-  // Prefer specific multi-word research phrases over broad single words in HF Papers Search
-  const multiWord = facet.expandedTerms.filter((t) => t.includes(' '))
-  const singleWord = facet.expandedTerms.filter((t) => !t.includes(' '))
-  for (const t of [...multiWord, ...singleWord]) {
-    add(t)
-    if (queries.length >= 3) break
-  }
-  if (queries.length === 0) add(facet.canonical)
-  return `hf:search:${queries.slice(0, 3).join('||')}`
-}
-
-function buildHnResearchFacetQuery(facet: CompiledFacet): string {
+function buildHnTopicFacetQuery(facet: CompiledFacet): string {
   const clauses: string[] = []
   const seen = new Set<string>()
   const addClause = (term: string) => {
@@ -439,12 +416,11 @@ function buildHnResearchFacetQuery(facet: CompiledFacet): string {
   addClause(facet.canonical)
   for (const t of facet.expandedTerms) {
     if (clauses.length >= 2) break
-    // Use concise high-precision secondary phrase (e.g. "self-improving" instead of "self-improving AI")
     const normalized =
       t.toLowerCase() === 'self-improving ai' ? 'self-improving' : t
     addClause(normalized)
   }
-  return clauses.length > 0 ? `hn-research:${clauses.join('||')}` : ''
+  return clauses.length > 0 ? `hn-topic:${clauses.join('||')}` : ''
 }
 
 function buildHnFacetQuery(
@@ -469,27 +445,6 @@ function buildHnFacetQuery(
   return domainAnchor ? `search:${primary} ${domainAnchor}` : `search:${primary}`
 }
 
-function buildOpenReviewFacetQuery(facet: CompiledFacet): string {
-  const queries: string[] = []
-  const seen = new Set<string>()
-  const add = (term: string) => {
-    const clean = term.replace(/["()|]/g, ' ').replace(/\s+/g, ' ').trim()
-    if (!clean) return
-    const key = clean.toLowerCase()
-    if (seen.has(key)) return
-    seen.add(key)
-    queries.push(clean)
-  }
-
-  add(facet.canonical)
-  for (const t of facet.expandedTerms) {
-    if (queries.length >= 2) break
-    if (t.toLowerCase() === 'generalization language models') continue
-    add(t)
-  }
-  return queries.length > 0 ? `openreview:${queries.join('||')}` : ''
-}
-
 export function resolveEffectiveLens(
   topic: Pick<Topic, 'lens'>,
   intent: TopicIntent
@@ -507,13 +462,11 @@ export function resolveEffectiveLens(
 }
 
 /**
- * Compiles a plain-English Topic into a structured Interest Specification:
- * - Classifies domain context, intent, and resolved Reader Lens (Researcher vs AI Engineer vs Balanced)
- * - Extracts distinct focus facets from description/keywords with domain-contextual acronym expansion
- * - Synthesizes lens-appropriate retrieval sources:
- *   - Researcher lens: OpenReview peer-reviewed papers + title-scoped venue-parsed ArXiv + HN research discussions
- *     (HF Papers kept as optional trial clearly labeled as Engineer Adoption, not dominating the feed)
- *   - AI Engineer lens: Hugging Face Papers Search + HF Daily Papers + HN discussions
+ * Compiles a plain-English Topic into a domain-agnostic Interest Specification:
+ * - Classifies domain context, intent, and resolved Signal Balance Lens
+ * - Extracts distinct focus facets from keywords/description with domain-contextual acronym expansion
+ * - Synthesizes clean, domain-agnostic discovery queries (high-signal HN topic discussions for any domain,
+ *   and title-scoped ArXiv streams only when a topic explicitly seeks academic/scientific papers)
  */
 export function compileTopicIntent(topic: Topic): CompiledTopicIntent {
   const combined = `${topic.name} ${topic.description} ${topic.keywords.join(' ')}`
@@ -527,7 +480,7 @@ export function compileTopicIntent(topic: Topic): CompiledTopicIntent {
   const facets = rawFacets.map((raw) => expandFacet(raw, domain, topic.name))
   const hasNarrowFocus = facets.length > 0
 
-  // Build acronym-expanded embedding text so e.g. "RSI" embeds as "recursive self-improvement"
+  // Build acronym-expanded embedding text so abbreviations resolve cleanly in domain context
   const expandedFacetSummary = facets
     .map((f) =>
       f.raw.toLowerCase() !== f.canonical.toLowerCase()
@@ -550,30 +503,9 @@ export function compileTopicIntent(topic: Topic): CompiledTopicIntent {
   const synthesizedSources: CompiledSourceSpec[] = []
 
   if (intent === 'research' || effectiveLens === 'researcher') {
-    if (domain === 'ai_ml') {
-      if (effectiveLens === 'researcher' || effectiveLens === 'balanced') {
-        // 1. OpenReview peer-reviewed & conference-submitted papers per focus facet (ICLR/NeurIPS/ICML/TMLR)
-        for (const facet of facets.slice(0, 3)) {
-          const orQuery = buildOpenReviewFacetQuery(facet)
-          if (!orQuery) continue
-          const label =
-            facet.raw.toLowerCase() !== facet.canonical.toLowerCase()
-              ? `${facet.raw} (${facet.canonical})`
-              : facet.canonical
-          synthesizedSources.push({
-            connectorType: 'arxiv',
-            name: `OpenReview: ${label}`,
-            urlOrQuery: orQuery,
-            siteUrl: `https://openreview.net/search?term=${encodeURIComponent(
-              facet.canonical
-            )}`,
-            status: 'active',
-            trustScore: 0.8,
-            discoveryReason: `Peer-reviewed OpenReview conference search for "${facet.canonical}"`,
-          })
-        }
-
-        // 2. Title-scoped ArXiv with <arxiv:comment> venue extraction (prioritizes NeurIPS/ICLR/ICML/COLT accepted papers)
+    // 1. General title-scoped ArXiv stream across any academic/scientific discipline when papers are enabled
+    if (contentMix.enabledKinds.includes('paper')) {
+      if (facets.length > 0) {
         for (const facet of facets.slice(0, 3)) {
           const arxivQuery = buildArxivFacetQuery(facet, arxivCategories)
           if (!arxivQuery) continue
@@ -583,192 +515,32 @@ export function compileTopicIntent(topic: Topic): CompiledTopicIntent {
               : facet.canonical
           synthesizedSources.push({
             connectorType: 'arxiv',
-            name: `ArXiv Venues: ${label}`,
+            name: `ArXiv: ${label}`,
             urlOrQuery: `arxiv-vetted:${arxivQuery}`,
             siteUrl: `https://arxiv.org/search/?query=${encodeURIComponent(
               facet.canonical
             )}&searchtype=title`,
             status: 'active',
-            trustScore: 0.74,
-            discoveryReason: `Title-scoped ArXiv search prioritizing peer-reviewed venue acceptances for "${facet.canonical}"`,
+            trustScore: 0.72,
+            discoveryReason: `Title-scoped ArXiv query for "${facet.canonical}"`,
           })
         }
-      }
-
-      // 3. Hugging Face Papers Search: primary active source for Engineer lens;
-      //    secondary trial source for Researcher lens (transparently tagged as Engineer Adoption)
-      for (const facet of facets.slice(0, 3)) {
-        const hfQuery = buildHfPaperFacetQuery(facet)
-        if (!hfQuery) continue
-        const label =
-          facet.raw.toLowerCase() !== facet.canonical.toLowerCase()
-            ? `${facet.raw} (${facet.canonical})`
-            : facet.canonical
+      } else if (arxivCategories.length > 0) {
         synthesizedSources.push({
           connectorType: 'arxiv',
-          name: `HF Papers: ${label}`,
-          urlOrQuery: hfQuery,
-          siteUrl: `https://huggingface.co/papers?q=${encodeURIComponent(
-            facet.canonical
-          )}`,
-          status: effectiveLens === 'researcher' ? 'trial' : 'active',
-          trustScore: effectiveLens === 'researcher' ? 0.58 : 0.78,
-          discoveryReason:
-            effectiveLens === 'researcher'
-              ? `Hugging Face practitioner-voted papers for "${facet.canonical}" (engineer adoption signal; discounted under Researcher lens)`
-              : `Hugging Face practitioner-voted papers for "${facet.canonical}"`,
+          name: `ArXiv (${arxivCategories.join(', ')})`,
+          urlOrQuery: arxivCategories.join(','),
+          siteUrl: `https://arxiv.org/list/${arxivCategories[0]}/recent`,
+          status: 'active',
+          trustScore: 0.68,
+          discoveryReason: `Compiled ArXiv category stream for ${topic.name}`,
         })
       }
-
-      // 4. Human-curated AI research publications (also automatically extract cited ArXiv papers & breakdowns)
-      if (
-        contentMix.enabledKinds.includes('paper') ||
-        contentMix.enabledKinds.includes('essay')
-      ) {
-        synthesizedSources.push({
-          connectorType: 'rss',
-          name: 'DAIR.AI — Top AI Papers of the Week',
-          urlOrQuery: 'https://nlp.elvissaravia.com/feed',
-          siteUrl: 'https://nlp.elvissaravia.com',
-          status: 'active',
-          trustScore: 0.82,
-          discoveryReason: `Human-curated weekly AI paper selections & breakdowns for ${topic.name}`,
-        })
-        synthesizedSources.push({
-          connectorType: 'rss',
-          name: 'The AI Timeline (bycloud)',
-          urlOrQuery: 'https://mail.bycloud.ai/feed',
-          siteUrl: 'https://mail.bycloud.ai',
-          status: 'active',
-          trustScore: 0.82,
-          discoveryReason: `Weekly cutting-edge AI paper breakdowns & cited preprints for ${topic.name}`,
-        })
-        synthesizedSources.push({
-          connectorType: 'rss',
-          name: 'Turing Post',
-          urlOrQuery: 'https://www.turingpost.com/feed',
-          siteUrl: 'https://www.turingpost.com',
-          status: 'active',
-          trustScore: 0.8,
-          discoveryReason: `First-principles AI 101 guides, deep dives & research maps for ${topic.name}`,
-        })
-      }
-
-      // 4a. Hugging Face Daily Papers (active for Engineer/Balanced, trial for Researcher)
-      if (effectiveLens !== 'researcher') {
-        synthesizedSources.push({
-          connectorType: 'arxiv',
-          name: 'Hugging Face Daily Papers',
-          urlOrQuery: 'hf:daily',
-          siteUrl: 'https://huggingface.co/papers',
-          status: 'active',
-          trustScore: 0.74,
-          discoveryReason: `Curated high-traction daily AI/ML papers for ${topic.name}`,
-        })
-      }
-
-      // 4b. Research Opportunities (Active Tier-1 OpenReview CFPs/Workshops + ICLR/NeurIPS official announcements)
-      if (contentMix.enabledKinds.includes('opportunity')) {
-        synthesizedSources.push({
-          connectorType: 'arxiv',
-          name: 'OpenReview: Active AI CFPs & Workshops',
-          urlOrQuery: 'openreview-venues:ai',
-          siteUrl: 'https://openreview.net/venues',
-          status: 'active',
-          trustScore: 0.72,
-          discoveryReason: `Active tier-1 ML/AI conferences, workshops, and challenge calls for ${topic.name}`,
-        })
-        synthesizedSources.push({
-          connectorType: 'rss',
-          name: 'ICLR Blog',
-          urlOrQuery: 'https://blog.iclr.cc/feed/',
-          siteUrl: 'https://blog.iclr.cc',
-          status: 'active',
-          trustScore: 0.74,
-          discoveryReason: `Official ICLR submission policies, workshops, and outstanding paper announcements for ${topic.name}`,
-        })
-        synthesizedSources.push({
-          connectorType: 'rss',
-          name: 'NeurIPS Blog',
-          urlOrQuery: 'https://blog.neurips.cc/feed/',
-          siteUrl: 'https://blog.neurips.cc',
-          status: 'active',
-          trustScore: 0.74,
-          discoveryReason: `Official NeurIPS tracks, awards, prizes, and calls for ${topic.name}`,
-        })
-      }
-
-      // 4c. Open-Source Releases, Weights & Benchmarks (Hugging Face Blog)
-      if (contentMix.enabledKinds.includes('release')) {
-        synthesizedSources.push({
-          connectorType: 'rss',
-          name: 'Hugging Face Blog',
-          urlOrQuery: 'https://huggingface.co/blog/feed.xml',
-          siteUrl: 'https://huggingface.co/blog',
-          status: effectiveLens === 'engineer' ? 'active' : 'trial',
-          trustScore: effectiveLens === 'engineer' ? 0.74 : 0.62,
-          discoveryReason: `Open-weight model, adapter, and evaluation releases for ${topic.name}`,
-        })
-      }
-
-      // 4d. Frontier Lab Announcements, Compute & Policy Shifts (Epoch AI + Anthropic News)
-      if (contentMix.enabledKinds.includes('industry_policy')) {
-        synthesizedSources.push({
-          connectorType: 'rss',
-          name: 'Epoch AI',
-          urlOrQuery: 'https://epoch.ai/atom.xml',
-          siteUrl: 'https://epoch.ai',
-          status: 'active',
-          trustScore: 0.74,
-          discoveryReason: `Empirical AI scaling, compute, and frontier capability analysis for ${topic.name}`,
-        })
-        synthesizedSources.push({
-          connectorType: 'rss',
-          name: 'Anthropic News',
-          urlOrQuery:
-            'https://raw.githubusercontent.com/Olshansk/rss-feeds/main/feeds/feed_anthropic_news.xml',
-          siteUrl: 'https://www.anthropic.com/news',
-          status: 'active',
-          trustScore: 0.72,
-          discoveryReason: `Frontier lab research, safety, and policy updates for ${topic.name}`,
-        })
-      }
-    } else if (facets.length > 0) {
-      // Non-AI research domains: title-scoped ArXiv API queries with venue-comment extraction
-      for (const facet of facets.slice(0, 3)) {
-        const arxivQuery = buildArxivFacetQuery(facet, arxivCategories)
-        if (!arxivQuery) continue
-        const label =
-          facet.raw.toLowerCase() !== facet.canonical.toLowerCase()
-            ? `${facet.raw} (${facet.canonical})`
-            : facet.canonical
-        synthesizedSources.push({
-          connectorType: 'arxiv',
-          name: `ArXiv Venues: ${label}`,
-          urlOrQuery: `arxiv-vetted:${arxivQuery}`,
-          siteUrl: `https://arxiv.org/search/?query=${encodeURIComponent(
-            facet.canonical
-          )}&searchtype=title`,
-          status: 'active',
-          trustScore: 0.74,
-          discoveryReason: `Title-scoped ArXiv stream prioritizing venue-accepted papers for "${facet.canonical}"`,
-        })
-      }
-    } else if (arxivCategories.length > 0) {
-      synthesizedSources.push({
-        connectorType: 'arxiv',
-        name: `ArXiv (${arxivCategories.join(', ')})`,
-        urlOrQuery: arxivCategories.join(','),
-        siteUrl: `https://arxiv.org/list/${arxivCategories[0]}/recent`,
-        status: 'active',
-        trustScore: 0.68,
-        discoveryReason: `Compiled ArXiv category stream for ${topic.name}`,
-      })
     }
 
-    // 5. High-signal HN Research Discussions per focus facet (exact title, >=25 pts, 180d, no tabloid noise)
+    // 2. High-signal exact-title HN discussions per focus facet (works across any technical/scientific domain)
     for (const facet of facets.slice(0, 2)) {
-      const hnQuery = buildHnResearchFacetQuery(facet)
+      const hnQuery = buildHnTopicFacetQuery(facet)
       if (!hnQuery) continue
       const label =
         facet.raw.toLowerCase() !== facet.canonical.toLowerCase()
@@ -776,16 +548,16 @@ export function compileTopicIntent(topic: Topic): CompiledTopicIntent {
           : facet.canonical
       synthesizedSources.push({
         connectorType: 'hackernews',
-        name: `HN Research: ${label}`,
+        name: `HN Topic: ${label}`,
         urlOrQuery: hnQuery,
         siteUrl: `https://hn.algolia.com/?q=${encodeURIComponent(facet.canonical)}`,
         status: 'active',
         trustScore: 0.68,
-        discoveryReason: `High-signal HN research discussions (>=25 pts) for "${facet.canonical}"`,
+        discoveryReason: `High-signal HN discussions (>=25 pts) for "${facet.canonical}"`,
       })
     }
   } else if (facets.length > 0) {
-    // Non-research topic with specific focus facets -> synthesize targeted HN search streams
+    // Non-academic topic with specific focus facets -> synthesize targeted HN search streams
     for (const facet of facets.slice(0, 2)) {
       const hnQuery = buildHnFacetQuery(facet, domain, intent)
       if (!hnQuery) continue

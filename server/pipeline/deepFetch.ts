@@ -85,7 +85,7 @@ export async function digDeeperForStream(
         ? compiled.facets[(page - 1) % compiled.facets.length]
         : null
     const arxivSpec = compiled.synthesizedSources.find(
-      (s) => s.connectorType === 'arxiv' && s.urlOrQuery !== 'hf:daily'
+      (s) => s.connectorType === 'arxiv'
     )
     const fallbackPhrase = t.name.replace(/[^\w\s-]/g, '').trim()
     return {

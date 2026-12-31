@@ -1,8 +1,4 @@
 import { describe, expect, it } from 'vitest'
-import {
-  extractArxivIdFromHref,
-  extractCitedPapersFromIssueHtml,
-} from '../server/connectors/curatorPapers.ts'
 import { parseFeedPayload } from '../server/connectors/rss.ts'
 import { AppDatabase } from '../server/db/database.ts'
 import { createServerApp } from '../server/index.ts'
@@ -14,6 +10,7 @@ import {
 import { diversifyClusters } from '../server/pipeline/diversifier.ts'
 import {
   buildClusterSignalBadges,
+  computeLensWeightedSignal,
   extractClusterSignals,
 } from '../server/pipeline/signals.ts'
 import { compileTopicIntent } from '../server/pipeline/topicCompiler.ts'
@@ -311,6 +308,7 @@ describe('Wirecut Core Pipeline & API', () => {
       sourceTrust: 0,
       freshness: 0,
       corroborationHeat: 0,
+      novelty: 0,
     }
 
     // User consistently upvotes fresh, high-trust stories and downvotes stale, low-trust stories
@@ -551,6 +549,7 @@ describe('Wirecut Core Pipeline & API', () => {
       sourceTrust: 0.6,
       freshness: 0.4,
       corroborationHeat: 0.2,
+      novelty: 0.3,
     }
     const doubledWeights = Object.fromEntries(
       Object.entries(PRIOR_WEIGHTS).map(([k, v]) => [k, v * 2])
@@ -1422,11 +1421,11 @@ describe('Wirecut Core Pipeline & API', () => {
     }
   })
 
-  it('compiles research topics into domain-expanded facets, synthesizes lens-matched OpenReview/ArXiv/HF/HN sources, and blocks broad firehoses', async () => {
+  it('compiles narrow topics into domain-expanded facets, synthesizes domain-agnostic HN/ArXiv sources, and blocks broad firehoses', async () => {
     const { compileTopicIntent } = await import('../server/pipeline/topicCompiler.ts')
     const now = new Date().toISOString()
 
-    // 1. AI & LLM Research with "Generalization, RSI" resolves to Researcher lens (OpenReview + ArXiv Venues + HN Research; HF Papers as trial)
+    // 1. AI & LLM Research with "Generalization, RSI" resolves to Deep/Primary lens with domain-agnostic ArXiv + HN sources
     const aiCompiled = compileTopicIntent({
       id: 'topic-ai-research',
       name: 'AI & LLM Research',
@@ -1451,14 +1450,17 @@ describe('Wirecut Core Pipeline & API', () => {
     expect(aiCompiled.expandedTopicText.toLowerCase()).toContain(
       'recursive self-improvement'
     )
+    // Domain-agnostic synthesis: no hardcoded AI-only OpenReview/HF/newsletter crutches
     expect(
       aiCompiled.synthesizedSources.some(
         (s) =>
-          s.connectorType === 'arxiv' &&
-          s.urlOrQuery.startsWith('openreview:') &&
-          s.status === 'active'
+          s.urlOrQuery.startsWith('openreview:') ||
+          s.urlOrQuery.startsWith('hf:') ||
+          s.urlOrQuery.includes('elvissaravia.com') ||
+          s.urlOrQuery.includes('turingpost.com') ||
+          s.urlOrQuery.includes('bycloud.ai')
       )
-    ).toBe(true)
+    ).toBe(false)
     expect(
       aiCompiled.synthesizedSources.some(
         (s) =>
@@ -1470,16 +1472,8 @@ describe('Wirecut Core Pipeline & API', () => {
     expect(
       aiCompiled.synthesizedSources.some(
         (s) =>
-          s.connectorType === 'arxiv' &&
-          s.urlOrQuery.startsWith('hf:search:') &&
-          s.status === 'trial'
-      )
-    ).toBe(true)
-    expect(
-      aiCompiled.synthesizedSources.some(
-        (s) =>
           s.connectorType === 'hackernews' &&
-          s.urlOrQuery.startsWith('hn-research:') &&
+          s.urlOrQuery.startsWith('hn-topic:') &&
           s.urlOrQuery.toLowerCase().includes('recursive self-improvement')
       )
     ).toBe(true)
@@ -1548,15 +1542,6 @@ describe('Wirecut Core Pipeline & API', () => {
         sources: Array<{ name: string; connectorType: string; urlOrQuery: string }>
       }
 
-      // Compiled OpenReview + ArXiv Venues + HF Papers trial sources exist
-      expect(
-        json.sources.some(
-          (s) =>
-            s.connectorType === 'arxiv' &&
-            s.urlOrQuery.startsWith('openreview:') &&
-            s.urlOrQuery.toLowerCase().includes('generalization')
-        )
-      ).toBe(true)
       expect(
         json.sources.some(
           (s) =>
@@ -1565,8 +1550,15 @@ describe('Wirecut Core Pipeline & API', () => {
             s.urlOrQuery.toLowerCase().includes('recursive self-improvement')
         )
       ).toBe(true)
+      expect(
+        json.sources.some(
+          (s) =>
+            s.connectorType === 'hackernews' &&
+            s.urlOrQuery.startsWith('hn-topic:')
+        )
+      ).toBe(true)
 
-      // Broad general-interest firehoses & unfiltered raw ArXiv MUST NOT drown out a narrow research topic
+      // Broad general-interest firehoses & unfiltered raw ArXiv MUST NOT drown out a narrow topic
       expect(json.sources.some((s) => s.urlOrQuery === 'top')).toBe(false)
       expect(json.sources.some((s) => s.urlOrQuery === 'cs.LG,cs.AI,cs.CL')).toBe(false)
       expect(json.sources.some((s) => s.name === 'OpenAI News')).toBe(false)
@@ -1577,7 +1569,7 @@ describe('Wirecut Core Pipeline & API', () => {
     }
   })
 
-  it('automatically upgrades existing narrow research topics on DB reopen by adding peer-reviewed sources and muting legacy broad/raw firehoses', async () => {
+  it('automatically upgrades existing topics on DB reopen by muting legacy broad/deprecated AI-only firehoses', async () => {
     const fs = await import('node:fs')
     const os = await import('node:os')
     const path = await import('node:path')
@@ -1585,7 +1577,6 @@ describe('Wirecut Core Pipeline & API', () => {
     const dbPath = path.join(tmpDir, 'wirecut.db')
 
     try {
-      // Simulate pre-upgrade DB: AI & LLM Research topic with legacy broad HN Frontpage & raw ArXiv firehose attached
       const db1 = new AppDatabase(dbPath)
       const existingTopics = db1.listTopics()
       for (const t of existingTopics) db1.deleteTopic(t.id)
@@ -1595,7 +1586,6 @@ describe('Wirecut Core Pipeline & API', () => {
         keywords: ['Generalization', 'RSI'],
         enabled: true,
       })
-      // Remove compiled sources and manually attach legacy broad HN Frontpage + raw unvetted ArXiv
       db1.db
         .prepare("DELETE FROM sources WHERE connector_type = 'arxiv'")
         .run()
@@ -1604,6 +1594,15 @@ describe('Wirecut Core Pipeline & API', () => {
         name: 'Hacker News (Frontpage)',
         urlOrQuery: 'top',
         siteUrl: 'https://news.ycombinator.com',
+        topicId: topic.id,
+        status: 'active',
+        trustScore: 0.72,
+      })
+      db1.upsertSource({
+        connectorType: 'arxiv',
+        name: 'OpenReview: Generalization (deprecated)',
+        urlOrQuery: 'openreview:generalization',
+        siteUrl: 'https://openreview.net',
         topicId: topic.id,
         status: 'active',
         trustScore: 0.72,
@@ -1625,19 +1624,15 @@ describe('Wirecut Core Pipeline & API', () => {
       const hnTop = sources.find(
         (s) => s.connectorType === 'hackernews' && s.urlOrQuery === 'top'
       )
+      const deprecatedOr = sources.find(
+        (s) => s.urlOrQuery === 'openreview:generalization'
+      )
       const legacyRawArxiv = sources.find(
         (s) => s.name === 'ArXiv: RSI (legacy raw)'
       )
       expect(hnTop?.status).toBe('muted')
+      expect(deprecatedOr?.status).toBe('muted')
       expect(legacyRawArxiv?.status).toBe('muted')
-      expect(
-        sources.some(
-          (s) =>
-            s.connectorType === 'arxiv' &&
-            s.urlOrQuery.startsWith('openreview:') &&
-            s.status === 'active'
-        )
-      ).toBe(true)
       expect(
         sources.some(
           (s) =>
@@ -1652,7 +1647,7 @@ describe('Wirecut Core Pipeline & API', () => {
     }
   })
 
-  it('separates peer review from engineer adoption (HF/GitHub), flips ranking between Researcher and AI Engineer lenses, and attaches transparent signal badges', async () => {
+  it('separates peer review from builder adoption, flips ranking between Deep and Builder lenses, and attaches transparent signal badges', async () => {
     const { extractVenueFromText } = await import('../server/connectors/community.ts')
     expect(extractVenueFromText('Accepted to ICLR 2026 (Oral)')).toEqual({
       venue: 'ICLR 2026 Oral',
@@ -1677,7 +1672,7 @@ describe('Wirecut Core Pipeline & API', () => {
       .find(
         (s) =>
           s.connectorType === 'arxiv' &&
-          s.urlOrQuery.startsWith('openreview:')
+          s.urlOrQuery.startsWith('arxiv-vetted:')
       )!
     expect(paperSrc).toBeDefined()
 
@@ -1819,325 +1814,223 @@ describe('Wirecut Core Pipeline & API', () => {
     expect(hfUnderEng.finalScore).toBeGreaterThan(oralUnderEng.finalScore)
   })
 
-  it('balances primary research papers (~65%) with opportunities, essays, releases, and lab policy via contentMix quotas and strictly filters unchecked kinds', async () => {
+  it('supports configurable contentMix quotas and strict opt-out filtering while defaulting to unconstrained natural ranking', async () => {
     const appDb = new AppDatabase(':memory:')
     const { app, syncEngine } = createServerApp(appDb)
     try {
+      appDb.reconcileOnboardingTopicsAndSources({
+        topics: [
+          {
+            name: 'AI & LLM Research',
+            description: 'Generalization, RSI',
+            keywords: ['Generalization', 'RSI'],
+            lens: 'researcher',
+            enabled: true,
+          },
+        ],
+      })
+      const topic = appDb.listTopics()[0]
+      expect(compileTopicIntent(topic).contentMix.primaryKind).toBeNull()
 
-    appDb.reconcileOnboardingTopicsAndSources({
-      topics: [
+      const paperSrc = appDb
+        .listSources()
+        .find(
+          (s) =>
+            s.connectorType === 'arxiv' &&
+            s.urlOrQuery.startsWith('arxiv-vetted:')
+        )!
+      expect(paperSrc).toBeDefined()
+
+      const nowMs = Date.now()
+      const daysAgo = (d: number) =>
+        new Date(nowMs - d * 24 * 3600 * 1000).toISOString()
+
+      const distinctPapers = [
+        'PAC-Bayes Bounds for Out-of-Distribution Generalization in Transformers',
+        'Iterative Self-Play Convergence in Recursive Self-Improvement Loops',
+        'Compositional Generalization Under Length and Distribution Shift',
+        'Verifiable Self-Improvement for Mathematical Theorem Proving',
+        'Spectral Scaling Laws of Generalization Error in Large Language Models',
+        'Meta-Learned Curricula for Recursive Self-Improving Agents',
+        'In-Context Generalization Beyond Pretraining Mixtures',
+        'Theoretical Limits of Synthetic Data Self-Training Without Collapse',
+      ]
+
+      ingestSourceItems(appDb, paperSrc, [
+        ...distinctPapers.map((pTitle, idx) => ({
+          externalId: `paper-rsi-${idx}`,
+          url: `https://arxiv.org/abs/2612.9000${idx}`,
+          title: `[Paper] ${pTitle}`,
+          snippet: `Research analyzing ${pTitle.toLowerCase()} with formal proofs and controlled benchmarks.`,
+          publishedAt: daysAgo(5 + idx),
+          scorePoints: 0,
+          rawMeta: {
+            signalKind: 'peer_review',
+            venue: 'ICML 2026',
+            peerReviewTier: 'accepted',
+          },
+        })),
         {
-          name: 'AI & LLM Research',
-          description: 'Generalization, RSI',
-          keywords: ['Generalization', 'RSI'],
+          externalId: 'policy-1',
+          url: 'https://policy.example.org/compute-scaling-2026',
+          title: 'Compute Scaling Policy and Self-Improvement Regulation',
+          snippet:
+            'Empirical analysis of compute budgets, scaling laws, and recursive self-improvement policy milestones.',
+          publishedAt: daysAgo(3),
+          scorePoints: 0,
+          rawMeta: {
+            contentKind: 'industry_policy',
+          },
+        },
+        {
+          externalId: 'gh-bench-1',
+          url: 'https://github.com/open-eval/rsi-generalization-bench',
+          title:
+            'open-eval/rsi-generalization-bench — Open benchmark for LLM generalization and self-improvement',
+          snippet:
+            'Reproducible evaluation harness and benchmark suite for AI language model generalization and self-improvement research.',
+          publishedAt: daysAgo(4),
+          scorePoints: 180,
+          rawMeta: {
+            signalKind: 'practitioner_adoption',
+            contentKind: 'release',
+            githubStars: 1400,
+          },
+        },
+        {
+          externalId: 'cfp-workshop-1',
+          url: 'https://gen-workshop.example.org/',
+          title:
+            '[CFP / Workshop] Workshop on Generalization and Self-Improving Systems',
+          snippet:
+            'Call for papers on out-of-distribution generalization, language models, and recursive self-improvement.',
+          publishedAt: daysAgo(2),
+          scorePoints: 0,
+          rawMeta: {
+            signalKind: 'venue_call',
+            contentKind: 'opportunity',
+            venue: 'CFP · 2027 Workshop',
+          },
+        },
+        {
+          externalId: 'off-topic-cooking',
+          url: 'https://cooking.example.org/pasta-water',
+          title: 'Salting Pasta Water for Traditional Italian Carbonara',
+          snippet: 'Kitchen tips for pecorino romano, guanciale, and emulsified egg yolk sauces.',
+          publishedAt: daysAgo(1),
+          scorePoints: 5,
+        },
+        {
+          externalId: 'off-topic-garden',
+          url: 'https://garden.example.org/tomato-pruning',
+          title: 'Pruning Heirloom Tomato Vines for Late Summer Harvests',
+          snippet: 'Soil pH, drip irrigation schedules, and companion planting with basil.',
+          publishedAt: daysAgo(1),
+          scorePoints: 5,
+        },
+        {
+          externalId: 'off-topic-cycling',
+          url: 'https://cycling.example.org/gravel-tires',
+          title: 'Tubeless Gravel Tire Pressure Guide for Wet Mountain Trails',
+          snippet: 'Comparing 42mm casing suppleness, sealant volume, and rim internal width.',
+          publishedAt: daysAgo(1),
+          scorePoints: 5,
+        },
+      ])
+
+      await recomputeAllClusterScores(appDb)
+
+      // 1. Direct ?contentKind=opportunity stream filter returns ONLY opportunities
+      const oppOnlyRes = await app.request(
+        '/api/stream?limit=10&contentKind=opportunity'
+      )
+      const oppOnlyJson = (await oppOnlyRes.json()) as {
+        clusters: Array<{ contentKind?: string }>
+      }
+      expect(oppOnlyJson.clusters.length).toBeGreaterThanOrEqual(1)
+      expect(
+        oppOnlyJson.clusters.every((c) => c.contentKind === 'opportunity')
+      ).toBe(true)
+
+      // 2. User-configured primaryKind quota + strict opt-out filtering via topic contentMix
+      const updateRes = await app.request('/api/topics', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: topic.id,
+          name: topic.name,
+          description: topic.description,
           lens: 'researcher',
+          contentMix: {
+            primaryKind: 'paper',
+            primaryShare: 0.75,
+            enabledKinds: ['paper', 'essay', 'release', 'discussion'],
+          },
           enabled: true,
-        },
-      ],
-    })
-    const topic = appDb.listTopics()[0]
-    const paperSrc = appDb
-      .listSources()
-      .find(
-        (s) =>
-          s.connectorType === 'arxiv' &&
-          s.urlOrQuery.startsWith('openreview:')
-      )!
-    const oppSrc = appDb
-      .listSources()
-      .find(
-        (s) =>
-          s.connectorType === 'arxiv' &&
-          s.urlOrQuery.startsWith('openreview-venues:')
-      )!
-    expect(oppSrc).toBeDefined()
+        }),
+      })
+      expect(updateRes.status).toBe(200)
 
-    const nowMs = Date.now()
-    const daysAgo = (d: number) =>
-      new Date(nowMs - d * 24 * 3600 * 1000).toISOString()
-
-    const distinctPapers = [
-      'PAC-Bayes Bounds for Out-of-Distribution Generalization in Transformers',
-      'Iterative Self-Play Convergence in Recursive Self-Improvement Loops',
-      'Compositional Generalization Under Length and Distribution Shift',
-      'Verifiable Self-Improvement for Mathematical Theorem Proving',
-      'Spectral Scaling Laws of Generalization Error in Large Language Models',
-      'Meta-Learned Curricula for Recursive Self-Improving Agents',
-      'In-Context Generalization Beyond Pretraining Mixtures',
-      'Theoretical Limits of Synthetic Data Self-Training Without Collapse',
-    ]
-
-    // Ingest 8 distinct peer-reviewed papers + 1 OpenReview CFP opportunity + 1 Epoch AI policy update + 1 GitHub release + 1 distractor
-    ingestSourceItems(appDb, paperSrc, [
-      ...distinctPapers.map((pTitle, idx) => ({
-        externalId: `paper-rsi-${idx}`,
-        url: `https://openreview.net/forum?id=rsi2026paper${idx}`,
-        title: `[Paper] ${pTitle}`,
-        snippet: `Peer-reviewed research analyzing ${pTitle.toLowerCase()} with formal proofs and controlled benchmarks.`,
-        publishedAt: daysAgo(5 + idx),
-        scorePoints: 0,
-        rawMeta: {
-          signalKind: 'peer_review',
-          venue: 'ICML 2026',
-          peerReviewTier: 'accepted',
-        },
-      })),
-      {
-        externalId: 'epoch-policy-1',
-        url: 'https://epoch.ai/blog/compute-scaling-2026',
-        title: 'Frontier AI Compute Scaling and Self-Improvement Bottlenecks',
-        snippet:
-          'Empirical analysis of frontier AI compute budgets, training scaling laws, and recursive self-improvement milestones.',
-        publishedAt: daysAgo(3),
-        scorePoints: 0,
-        rawMeta: {
-          signalKind: 'specialist_endorsement',
-          editorialSource: 'Epoch AI',
-          contentKind: 'industry_policy',
-        },
-      },
-      {
-        externalId: 'gh-bench-1',
-        url: 'https://github.com/open-eval/rsi-generalization-bench',
-        title: 'open-eval/rsi-generalization-bench — Open benchmark for LLM generalization and self-improvement',
-        snippet:
-          'Reproducible evaluation harness and benchmark suite for AI language model generalization and self-improvement research.',
-        publishedAt: daysAgo(4),
-        scorePoints: 180,
-        rawMeta: {
-          signalKind: 'practitioner_adoption',
-          contentKind: 'release',
-          githubStars: 1400,
-        },
-      },
-      {
-        externalId: 'off-topic-cooking',
-        url: 'https://cooking.example.org/pasta-water',
-        title: 'Salting Pasta Water for Traditional Italian Carbonara',
-        snippet: 'Kitchen tips for pecorino romano, guanciale, and emulsified egg yolk sauces.',
-        publishedAt: daysAgo(1),
-        scorePoints: 5,
-      },
-      {
-        externalId: 'off-topic-garden',
-        url: 'https://garden.example.org/tomato-pruning',
-        title: 'Pruning Heirloom Tomato Vines for Late Summer Harvests',
-        snippet: 'Soil pH, drip irrigation schedules, and companion planting with basil.',
-        publishedAt: daysAgo(1),
-        scorePoints: 5,
-      },
-      {
-        externalId: 'off-topic-cycling',
-        url: 'https://cycling.example.org/gravel-tires',
-        title: 'Tubeless Gravel Tire Pressure Guide for Wet Mountain Trails',
-        snippet: 'Comparing 42mm casing suppleness, sealant volume, and rim internal width.',
-        publishedAt: daysAgo(1),
-        scorePoints: 5,
-      },
-      {
-        externalId: 'off-topic-sourdough',
-        url: 'https://baking.example.org/sourdough-crust',
-        title: 'High-Hydration Sourdough Crumb Structure and Dutch Oven Steam',
-        snippet: 'Wild yeast starter feeding ratios, bulk fermentation temperature, and scoring.',
-        publishedAt: daysAgo(1),
-        scorePoints: 5,
-      },
-      {
-        externalId: 'off-topic-woodwork',
-        url: 'https://wood.example.org/dovetail-joints',
-        title: 'Hand-Cut Through Dovetail Joints in American Black Walnut',
-        snippet: 'Sharpening chisels, layout gauges, and shellac finishing for heirloom furniture.',
-        publishedAt: daysAgo(1),
-        scorePoints: 5,
-      },
-      {
-        externalId: 'off-topic-sailing',
-        url: 'https://sail.example.org/mainsail-trim',
-        title: 'Upwind Mainsail Twist and Boom Vang Trim in Heavy Chop',
-        snippet: 'Adjusting cunningham tension, traveler position, and telltales for coastal racing.',
-        publishedAt: daysAgo(1),
-        scorePoints: 5,
-      },
-    ])
-
-    ingestSourceItems(appDb, oppSrc, [
-      {
-        externalId: 'openreview-venue-iclr2027-workshop',
-        url: 'https://iclr2027-gen-workshop.github.io/',
-        title:
-          '[CFP / Workshop] ICLR 2027 Workshop on Generalization and Self-Improving AI Systems',
-        snippet:
-          'Call for papers for the ICLR 2027 Workshop on out-of-distribution generalization, LLM research, and recursive self-improvement.',
-        publishedAt: daysAgo(2),
-        scorePoints: 0,
-        rawMeta: {
-          signalKind: 'venue_call',
-          contentKind: 'opportunity',
-          venue: 'CFP · ICLR 2027',
-        },
-      },
-    ])
-
-    await recomputeAllClusterScores(appDb)
-
-    // 1. Default Researcher contentMix (65% primary papers + 35% diverse secondary slots)
-    const streamRes = await app.request('/api/stream?limit=10')
-    expect(streamRes.status).toBe(200)
-    const streamJson = (await streamRes.json()) as {
-      clusters: Array<{
-        representativeTitle: string
-        contentKind?: string
-        signalBadges?: Array<{ kind: string; label: string }>
-      }>
-    }
-    const kinds = streamJson.clusters.map((c) => c.contentKind)
-    const paperCount = kinds.filter((k) => k === 'paper').length
-    expect(paperCount).toBeGreaterThanOrEqual(5)
-    expect(kinds).toContain('opportunity')
-    expect(kinds).toContain('industry_policy')
-    expect(kinds).toContain('release')
-    const oppCard = streamJson.clusters.find(
-      (c) => c.contentKind === 'opportunity'
-    )!
-    expect(
-      oppCard.signalBadges?.some(
-        (b) => b.kind === 'venue_call' && b.label === 'CFP · ICLR 2027'
+      const filteredRes = await app.request('/api/stream?limit=20')
+      const filteredJson = (await filteredRes.json()) as {
+        clusters: Array<{ contentKind?: string }>
+      }
+      expect(
+        filteredJson.clusters.some(
+          (c) =>
+            c.contentKind === 'opportunity' ||
+            c.contentKind === 'industry_policy'
+        )
+      ).toBe(false)
+      expect(filteredJson.clusters.some((c) => c.contentKind === 'paper')).toBe(
+        true
       )
-    ).toBe(true)
-
-    // 2. Direct ?contentKind=opportunity stream filter returns ONLY opportunities
-    const oppOnlyRes = await app.request(
-      '/api/stream?limit=10&contentKind=opportunity'
-    )
-    const oppOnlyJson = (await oppOnlyRes.json()) as {
-      clusters: Array<{ contentKind?: string }>
-    }
-    expect(oppOnlyJson.clusters.length).toBeGreaterThanOrEqual(1)
-    expect(
-      oppOnlyJson.clusters.every((c) => c.contentKind === 'opportunity')
-    ).toBe(true)
-
-    // 3. Strictly filter out 'opportunity' and 'industry_policy' via topic contentMix
-    const updateRes = await app.request('/api/topics', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        id: topic.id,
-        name: topic.name,
-        description: topic.description,
-        lens: 'researcher',
-        contentMix: {
-          primaryKind: 'paper',
-          primaryShare: 0.75,
-          enabledKinds: ['paper', 'essay', 'release', 'discussion'],
-        },
-        enabled: true,
-      }),
-    })
-    expect(updateRes.status).toBe(200)
-
-    const filteredRes = await app.request('/api/stream?limit=20')
-    const filteredJson = (await filteredRes.json()) as {
-      clusters: Array<{ contentKind?: string }>
-    }
-    expect(
-      filteredJson.clusters.some(
-        (c) =>
-          c.contentKind === 'opportunity' ||
-          c.contentKind === 'industry_policy'
-      )
-    ).toBe(false)
-    expect(filteredJson.clusters.some((c) => c.contentKind === 'paper')).toBe(
-      true
-    )
     } finally {
       syncEngine.stop()
       appDb.db.close()
     }
   }, 15000)
 
-  it('extracts cited ArXiv papers & curator breakdowns cleanly from digest HTML and stacks multi-curator provenance badges', () => {
-    expect(
-      extractArxivIdFromHref(
-        'https://academy.dair.ai/papers/from-failures-to-evolution-2612.33053'
-      )
-    ).toBe('2612.33053')
-    expect(
-      extractArxivIdFromHref(
-        'https://arxiv.org/abs/2612.35428?utm_source=mail.bycloud.ai'
-      )
-    ).toBe('2612.35428')
-    expect(
-      extractArxivIdFromHref('https://huggingface.co/papers/2612.37755')
-    ).toBe('2612.37755')
-
-    const issueHtml = `
-      <h3>1. From Failures to Evolution</h3>
-      <p>Researchers introduce behavioral rubrics derived from execution failures so self-evolving agent harnesses refine their policies without collapsing on out-of-distribution generalization benchmarks.</p>
-      <p>Why it matters: This closes the feedback loop between failure diagnosis and iterative self-improvement on real coding benchmarks.</p>
-      <p><a href="https://academy.dair.ai/papers/from-failures-to-evolution-2612.33053">Paper</a> | <a href="https://x.com/example">Tweet</a></p>
-      <p>Message from the Editor: Subscribe to our paid newsletter for bonus tutorials.</p>
-    `
-    const cited = extractCitedPapersFromIssueHtml({
-      html: issueHtml,
-      curatorName: 'DAIR.AI',
-      issueTitle: 'Top AI Papers of the Week',
-      issueUrl: 'https://nlp.elvissaravia.com/p/top-ai-papers',
-      issuePublishedAt: new Date().toISOString(),
-    })
-
-    expect(cited).toHaveLength(1)
-    expect(cited[0].arxivId).toBe('2612.33053')
-    expect(cited[0].curatorExcerpt).toContain('behavioral rubrics')
-    expect(cited[0].curatorExcerpt).not.toContain('Message from the Editor')
-
-    const multiSignals = extractClusterSignals(
+  it('applies continuous time-decayed velocity across community & social signals and prioritizes explicit topic keywords over prose descriptions', () => {
+    const signals = extractClusterSignals(
       [
         {
-          connectorType: 'rss',
-          sourceName: 'DAIR.AI — Top AI Papers of the Week',
-          scorePoints: 0,
-          commentCount: 0,
+          connectorType: 'hackernews',
+          sourceName: 'Hacker News',
+          scorePoints: 140,
+          commentCount: 65,
           rawMetaJson: JSON.stringify({
-            signalKind: 'specialist_endorsement',
-            contentKind: 'paper',
-            curatorCited: true,
-            curatorName: 'DAIR.AI',
+            signalKind: 'generalist_discussion',
+            hnPoints: 140,
+            hnComments: 65,
           }),
         },
         {
-          connectorType: 'rss',
-          sourceName: 'The AI Timeline (bycloud)',
-          scorePoints: 0,
-          commentCount: 0,
-          rawMetaJson: JSON.stringify({
-            signalKind: 'specialist_endorsement',
-            contentKind: 'paper',
-            curatorCited: true,
-            curatorName: 'The AI Timeline',
-          }),
+          connectorType: 'bluesky',
+          sourceName: 'Bluesky Voices',
+          scorePoints: 45,
+          commentCount: 12,
+          rawMetaJson: null,
         },
       ],
       2
     )
-    expect(multiSignals.curatorNames).toEqual(['DAIR.AI', 'The AI Timeline'])
-    expect(multiSignals.specialistScore).toBeGreaterThan(3.5)
-    const badges = buildClusterSignalBadges(multiSignals, 2)
-    expect(
-      badges.some(
-        (b) =>
-          b.kind === 'specialist_endorsement' &&
-          b.label === 'Curated by DAIR.AI + The AI Timeline'
-      )
-    ).toBe(true)
-  })
 
-  it('prioritizes explicit topic keywords over prose descriptions so generic words never leak into OpenReview queries, and wires curated digests', () => {
+    const freshVelocity = computeLensWeightedSignal(signals, 'balanced', 2)
+    const staleVelocity = computeLensWeightedSignal(signals, 'balanced', 240)
+    expect(freshVelocity).toBeGreaterThan(staleVelocity * 1.4)
+
+    const badges = buildClusterSignalBadges(signals, 2)
+    expect(badges.some((b) => b.label.includes('HN 140 pts'))).toBe(true)
+    expect(badges.some((b) => b.label.includes('Bluesky'))).toBe(true)
+    expect(badges.some((b) => b.label === '2 sources')).toBe(true)
+
+    // Explicit keywords take priority over prose descriptions so generic words never leak into queries
     const compiled = compileTopicIntent({
-      id: 't-ai-res',
-      name: 'AI & LLM Research',
-      description: 'AI research papers on generalization and RSI',
-      keywords: ['Generalization', 'RSI'],
+      id: 't-sys',
+      name: 'Distributed Systems & Databases',
+      description: 'Deep technical articles on Raft consensus and LSM storage',
+      keywords: ['Raft', 'LSM'],
       weight: 1,
       adaptiveThreshold: 0.34,
       color: null,
@@ -2145,29 +2038,99 @@ describe('Wirecut Core Pipeline & API', () => {
       enabled: true,
       createdAt: new Date().toISOString(),
     })
-
-    expect(compiled.facets.map((f) => f.raw)).toEqual(['Generalization', 'RSI'])
+    expect(compiled.facets.map((f) => f.raw)).toEqual(['Raft', 'LSM'])
     expect(
       compiled.synthesizedSources.some((s) =>
-        s.urlOrQuery.toLowerCase().includes('ai research papers')
+        s.urlOrQuery.toLowerCase().includes('deep technical articles')
       )
     ).toBe(false)
-    expect(
-      compiled.synthesizedSources.some(
-        (s) => s.urlOrQuery === 'https://nlp.elvissaravia.com/feed'
-      )
-    ).toBe(true)
-    expect(
-      compiled.synthesizedSources.some(
-        (s) => s.urlOrQuery === 'https://mail.bycloud.ai/feed'
-      )
-    ).toBe(true)
-    expect(
-      compiled.synthesizedSources.some(
-        (s) => s.urlOrQuery === 'https://www.turingpost.com/feed'
-      )
-    ).toBe(true)
   })
+
+  it('penalizes repetitive near-duplicate rehashes via local ONNX embedding novelty while surfacing distinct fresh angles in any domain', async () => {
+    const appDb = new AppDatabase(':memory:')
+    try {
+      for (const t of appDb.listTopics()) appDb.deleteTopic(t.id)
+      appDb.upsertTopic({
+        name: 'Systems & Databases',
+        description: 'SQLite, Postgres, Linux kernel, storage engines, Rust',
+        keywords: ['SQLite', 'Postgres', 'Linux', 'storage', 'Rust'],
+        lens: 'balanced',
+        enabled: true,
+      })
+
+      const src = appDb.upsertSource({
+        connectorType: 'rss',
+        name: 'Systems Feed',
+        urlOrQuery: 'https://systems.example.org/feed.xml',
+        siteUrl: 'https://systems.example.org',
+        status: 'active',
+        trustScore: 0.72,
+      })
+
+      const nowMs = Date.now()
+      const hoursAgo = (h: number) =>
+        new Date(nowMs - h * 3600 * 1000).toISOString()
+
+      // 4 near-identical derivative rehashes of the exact same SQLite WAL article + 1 distinct relevant storage engine article
+      ingestSourceItems(appDb, src, [
+        {
+          externalId: 'dup-1',
+          url: 'https://systems.example.org/sqlite-wal-1',
+          title: 'Understanding SQLite WAL Mode Checkpointing Performance',
+          snippet:
+            'A walkthrough of SQLite write-ahead log checkpoint frames, fsync overhead, and busy timeout tuning for concurrent readers.',
+          publishedAt: hoursAgo(6),
+        },
+        {
+          externalId: 'dup-2',
+          url: 'https://systems.example.org/sqlite-wal-2',
+          title: 'Guide to SQLite WAL Mode Checkpointing Performance Tuning',
+          snippet:
+            'Explaining SQLite write-ahead log checkpoint frames, fsync overhead, and busy timeout tuning for concurrent readers.',
+          publishedAt: hoursAgo(6),
+        },
+        {
+          externalId: 'dup-3',
+          url: 'https://systems.example.org/sqlite-wal-3',
+          title: 'SQLite WAL Mode Checkpointing Performance Explained',
+          snippet:
+            'Overview of SQLite write-ahead log checkpoint frames, fsync overhead, and busy timeout tuning for concurrent readers.',
+          publishedAt: hoursAgo(6),
+        },
+        {
+          externalId: 'dup-4',
+          url: 'https://systems.example.org/sqlite-wal-4',
+          title: 'Deep Dive: SQLite WAL Mode Checkpointing Performance',
+          snippet:
+            'Notes on SQLite write-ahead log checkpoint frames, fsync overhead, and busy timeout tuning for concurrent readers.',
+          publishedAt: hoursAgo(6),
+        },
+        {
+          externalId: 'distinct-1',
+          url: 'https://systems.example.org/io-uring-postgres',
+          title: 'Postgres Asynchronous I/O Benchmarks on Linux io_uring Storage Engines',
+          snippet:
+            'Measuring direct I/O throughput, NVMe queue depth, and kernel page-cache bypass in PostgreSQL 18 on Linux.',
+          publishedAt: hoursAgo(6),
+        },
+      ])
+
+      await recomputeAllClusterScores(appDb)
+      const ranked = appDb.queryClusters({ includeGated: true })
+      const distinct = ranked.find((c) =>
+        c.representativeTitle.includes('io_uring')
+      )!
+      const avgDupScore =
+        ranked
+          .filter((c) => c.representativeTitle.includes('WAL Mode'))
+          .reduce((acc, c) => acc + c.finalScore, 0) / 4
+
+      expect(distinct).toBeDefined()
+      expect(distinct.finalScore).toBeGreaterThan(avgDupScore)
+    } finally {
+      appDb.db.close()
+    }
+  }, 15000)
 })
 
 

@@ -836,7 +836,11 @@ export async function recomputeAllClusterScores(
       ? Math.exp(-ageDays / 40) - (ageDays > 75 ? (ageDays - 75) * 0.01 : 0)
       : Math.exp(-ageHours / 96) - (ageDays > 30 ? (ageDays - 30) * 0.05 : 0)
 
-    const rawCorroborationHeat = computeLensWeightedSignal(extracted, activeLens)
+    const rawCorroborationHeat = computeLensWeightedSignal(
+      extracted,
+      activeLens,
+      ageHours
+    )
     const isUnvettedPreprint = extracted.isUnvettedPreprint
     const hasCommunityHeat = extracted.hasExternalSignal
 
@@ -867,6 +871,44 @@ export async function recomputeAllClusterScores(
     })
   }
 
+  // Compute local ONNX embedding novelty (1 - mean top-2 similarity to recent 14d peers)
+  // Demotes derivative near-duplicate rehashes across any domain while rewarding distinct angles
+  const recentPeerVecs: Array<{ id: string; vec: Float32Array }> = []
+  if (hasSemantic && clusterVectors.size >= 3) {
+    const sortedByRecency = [...drafts]
+      .filter((d) => d.ageDays <= 14 && clusterVectors.has(d.id))
+      .sort((a, b) => a.ageDays - b.ageDays)
+      .slice(0, 120)
+    for (const d of sortedByRecency) {
+      const v = clusterVectors.get(d.id)
+      if (v) recentPeerVecs.push({ id: d.id, vec: v })
+    }
+  }
+  const rawNoveltyById = new Map<string, number>()
+  if (recentPeerVecs.length >= 3) {
+    for (const d of drafts) {
+      const v = clusterVectors.get(d.id)
+      if (!v) {
+        rawNoveltyById.set(d.id, 0.5)
+        continue
+      }
+      let top1 = 0
+      let top2 = 0
+      for (const peer of recentPeerVecs) {
+        if (peer.id === d.id) continue
+        const sim = cosineSimilarity(v, peer.vec)
+        if (sim > top1) {
+          top2 = top1
+          top1 = sim
+        } else if (sim > top2) {
+          top2 = sim
+        }
+      }
+      const avgNearest = top2 > 0 ? (top1 + top2) * 0.5 : top1
+      rawNoveltyById.set(d.id, Math.max(0, 1 - avgNearest))
+    }
+  }
+
   // Compute corpus statistics for Distribution-Calibrated Normalization (#1)
   const semanticStats = computeSeriesStats(drafts.map((d) => d.rawSemantic))
   const posStats = computeSeriesStats(drafts.map((d) => d.posSim))
@@ -874,6 +916,9 @@ export async function recomputeAllClusterScores(
   const antiStats = computeSeriesStats(drafts.map((d) => d.antiSim))
   const trustStats = computeSeriesStats(drafts.map((d) => d.rawTrust))
   const freshStats = computeSeriesStats(drafts.map((d) => d.rawFreshness))
+  const noveltyStats = computeSeriesStats(
+    drafts.map((d) => rawNoveltyById.get(d.id) ?? 0.5)
+  )
   const communityHeatValues = drafts
     .filter((d) => d.hasCommunityHeat)
     .map((d) => d.rawCorroborationHeat)
@@ -896,8 +941,8 @@ export async function recomputeAllClusterScores(
         ? (d.crossEncoderProb - 0.5) * 4
         : Math.max(-2, Math.min(2, semanticZ * 0.65))
 
-    // Relevance-gated amplification: source trust & community heat boost genuinely
-    // relevant stories without letting off-topic viral hits override interest relevance
+    // Relevance-gated amplification: source trust, momentum & novelty boost genuinely
+    // relevant stories without letting off-topic outliers override interest relevance
     const relAmp =
       d.crossEncoderProb !== null
         ? Math.max(0.15, d.crossEncoderProb)
@@ -908,6 +953,10 @@ export async function recomputeAllClusterScores(
       : d.isUnvettedPreprint
       ? -0.75
       : 0
+    const rawNoveltyZ =
+      rawNoveltyById.size > 0
+        ? zNormalize(rawNoveltyById.get(d.id) ?? 0.5, noveltyStats)
+        : 0
 
     const features: Record<RankingFeatureKey, number> = {
       semanticRelevance: semanticZ * (d.bestTopic?.weight ?? 1),
@@ -925,6 +974,9 @@ export async function recomputeAllClusterScores(
       sourceTrust: rawTrustZ > 0 ? rawTrustZ * relAmp : rawTrustZ,
       freshness: zNormalize(d.rawFreshness, freshStats),
       corroborationHeat: rawHeatZ > 0 ? rawHeatZ * relAmp : rawHeatZ,
+      // Gate positive novelty by relevance so off-topic outliers are never boosted,
+      // while repetitive near-clones (rawNoveltyZ < 0) always receive the redundancy penalty
+      novelty: rawNoveltyZ > 0 ? rawNoveltyZ * relAmp : rawNoveltyZ,
     }
 
     featureVectors.set(d.id, features)

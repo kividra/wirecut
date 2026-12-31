@@ -412,12 +412,14 @@ export class AppDatabase {
       for (const s of linked) {
         const key = `${s.connector_type}|${s.url_or_query}`
         const isLegacyBroad = broadCatalogKeys.has(key)
+        const isDeprecatedAiOnlySource =
+          s.connector_type === 'arxiv' &&
+          (s.url_or_query.startsWith('openreview:') ||
+            s.url_or_query.startsWith('openreview-venues:') ||
+            s.url_or_query.startsWith('hf:'))
         const isLegacyUnvettedAiArxiv =
           compiled.domain === 'ai_ml' &&
           s.connector_type === 'arxiv' &&
-          !s.url_or_query.startsWith('hf:') &&
-          !s.url_or_query.startsWith('openreview:') &&
-          !s.url_or_query.startsWith('openreview-venues:') &&
           !s.url_or_query.startsWith('arxiv-vetted:')
         const isLegacyLowSignalHn =
           compiled.domain === 'ai_ml' &&
@@ -432,6 +434,7 @@ export class AppDatabase {
 
         if (
           !isLegacyBroad &&
+          !isDeprecatedAiOnlySource &&
           !isLegacyUnvettedAiArxiv &&
           !isLegacyLowSignalHn &&
           !isBloatedProseQuery
@@ -706,15 +709,6 @@ export class AppDatabase {
         }
 
         if (broadOverlap === 0 && facetOverlap === 0) continue
-
-        // Practitioner daily trending feed (HF Daily) is great for AI Engineer / Balanced
-        // lenses, but Researcher-lens topics prioritize peer-reviewed venues & specialist forums
-        if (
-          compiled.effectiveLens === 'researcher' &&
-          entry.urlOrQuery === 'hf:daily'
-        ) {
-          continue
-        }
 
         // Specificity guard: never drown narrow research topics in broad general-interest firehoses
         // unless the source explicitly matches one of the user's focus facets

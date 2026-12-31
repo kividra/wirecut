@@ -259,6 +259,7 @@ export type RankingFeatureKey =
   | 'sourceTrust'
   | 'freshness'
   | 'corroborationHeat'
+  | 'novelty'
 
 export interface RankingModelState {
   weights: Record<RankingFeatureKey, number>

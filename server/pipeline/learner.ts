@@ -9,6 +9,7 @@ export const RANKING_FEATURE_KEYS: ReadonlyArray<RankingFeatureKey> = [
   'sourceTrust',
   'freshness',
   'corroborationHeat',
+  'novelty',
 ]
 
 /**
@@ -25,6 +26,7 @@ export const PRIOR_WEIGHTS: Record<RankingFeatureKey, number> = {
   sourceTrust: 0.42,
   freshness: 0.78,
   corroborationHeat: 0.68,
+  novelty: 0.38,
 }
 
 export interface FeatureStats {
@@ -127,19 +129,22 @@ export function fitRegularizedLogisticModel(
       sourceTrust: 0,
       freshness: 0,
       corroborationHeat: 0,
+      novelty: 0,
     }
     let biasGrad = 0
 
     for (const s of samples) {
       let linear = bias
       for (const k of RANKING_FEATURE_KEYS) {
-        linear += weights[k] * s.features[k]
+        const f = Number.isFinite(s.features[k]) ? s.features[k] : 0
+        linear += weights[k] * f
       }
       const pred = sigmoid(linear)
       const err = (pred - s.label) * (s.label === 1 ? posWeight : negWeight)
       biasGrad += err
       for (const k of RANKING_FEATURE_KEYS) {
-        grad[k] += err * s.features[k]
+        const f = Number.isFinite(s.features[k]) ? s.features[k] : 0
+        grad[k] += err * f
       }
     }
 
@@ -173,15 +178,16 @@ export function scoreWithModel(
   weights: Record<RankingFeatureKey, number>,
   bias: number
 ): number {
-  let linear = bias
+  let linear = Number.isFinite(bias) ? bias : 0
   let weightNormSq = 0
   for (const k of RANKING_FEATURE_KEYS) {
-    const w = weights[k]
-    linear += w * features[k]
+    const w = Number.isFinite(weights[k]) ? weights[k] : PRIOR_WEIGHTS[k]
+    const f = Number.isFinite(features[k]) ? features[k] : 0
+    linear += w * f
     weightNormSq += w * w
   }
   // Weight-norm-aware temperature keeps logit spread invariant as learned weights evolve
-  // (for PRIOR_WEIGHTS, ||w||_2 ≈ 2.59, preventing top-end sigmoid saturation)
+  // (for PRIOR_WEIGHTS, ||w||_2 ≈ 2.62, preventing top-end sigmoid saturation)
   const temperature = Math.max(1.5, Math.sqrt(weightNormSq))
   return sigmoid(linear / temperature) * 100
 }

@@ -2,19 +2,42 @@ import { XMLParser } from 'fast-xml-parser'
 import { parseHTML } from 'linkedom'
 import type { DiscoveredFeedCandidate, Source } from '../../shared/types.ts'
 import {
-  type CitedPaperCandidate,
-  extractCitedPapersFromIssueHtml,
-  extractRichLeadFromHtml,
-  getCuratorPublicationName,
-  resolveCuratedPaperItems,
-} from './curatorPapers.ts'
-import {
   cleanHttpFetch,
   type FetchSourceResponse,
   type RawFetchedItem,
   safeIsoDate,
   stripHtmlToSnippet,
 } from './types.ts'
+
+const LEAD_BOILERPLATE_RE =
+  /^(?:message from the editor|subscribe|sign up|get started|share this|sponsored|advertisement|upgrade to paid|support us|follow us|join our|read more at|check out our|view in browser|read in browser|view online|forward to a friend|unsubscribe|thanks for reading|estimated reading time)/i
+
+function extractRichLeadFromHtml(
+  html: string,
+  title: string,
+  maxLen = 360
+): string {
+  if (!html || html.length < 80) return ''
+  try {
+    const { document } = parseHTML(`<div>${html}</div>`)
+    const paragraphs = Array.from(document.querySelectorAll('p, li'))
+      .map((el) => stripHtmlToSnippet(el.textContent ?? '', 340))
+      .filter((t) => {
+        if (t.length < 48) return false
+        if (LEAD_BOILERPLATE_RE.test(t)) return false
+        if (t.toLowerCase() === title.toLowerCase()) return false
+        return true
+      })
+
+    if (paragraphs.length === 0) return ''
+    const lead = paragraphs.slice(0, 2).join(' ')
+    return lead.length <= maxLen
+      ? lead
+      : `${lead.slice(0, maxLen - 1).trimEnd()}…`
+  } catch {
+    return ''
+  }
+}
 
 const xmlParser = new XMLParser({
   ignoreAttributes: false,
@@ -55,10 +78,8 @@ export function parseFeedPayload(
   feedTitle?: string
   siteUrl?: string
   items: RawFetchedItem[]
-  itemHtmlByExternalId?: Map<string, string>
 } {
   const trimmed = body.trim()
-  const itemHtmlByExternalId = new Map<string, string>()
 
   const pickBestSnippet = (
     rawSummary: string,
@@ -111,7 +132,6 @@ export function parseFeedPayload(
           (entry.author as Record<string, unknown> | undefined)
         const externalId = String(entry.id ?? url)
         const contentHtml = String(entry.content_html ?? '')
-        if (contentHtml) itemHtmlByExternalId.set(externalId, contentHtml)
 
         items.push({
           externalId,
@@ -130,7 +150,6 @@ export function parseFeedPayload(
         feedTitle: json.title ? String(json.title) : undefined,
         siteUrl: json.home_page_url ? String(json.home_page_url) : feedUrl,
         items,
-        itemHtmlByExternalId,
       }
     }
   }
@@ -180,7 +199,6 @@ export function parseFeedPayload(
         readText(entry.summary) ||
         fullContent ||
         readText(entry['media:group'] && (entry['media:group'] as Record<string, unknown>)['media:description'])
-      if (fullContent) itemHtmlByExternalId.set(externalId, fullContent)
 
       items.push({
         externalId,
@@ -198,7 +216,6 @@ export function parseFeedPayload(
       feedTitle: feedTitle || undefined,
       siteUrl: resolveUrlMaybe(String(altSite), feedUrl),
       items,
-      itemHtmlByExternalId,
     }
   }
 
@@ -245,7 +262,6 @@ export function parseFeedPayload(
         readText(item['dc:creator']) || readText(item.author) || null
       const encodedHtml = readText(item['content:encoded'])
       const desc = readText(item.description) || encodedHtml
-      if (encodedHtml) itemHtmlByExternalId.set(externalId, encodedHtml)
 
       items.push({
         externalId,
@@ -266,7 +282,6 @@ export function parseFeedPayload(
       feedTitle: feedTitle || undefined,
       siteUrl: resolveUrlMaybe(siteLink, feedUrl),
       items,
-      itemHtmlByExternalId,
     }
   }
 
@@ -274,143 +289,11 @@ export function parseFeedPayload(
 }
 
 const MAX_RSS_RECENT_MS = 60 * 24 * 3600 * 1000
-const MAX_RSS_FALLBACK_MS = 270 * 24 * 3600 * 1000
-
-const CURATED_RESEARCH_RSS_HOSTS = new Set([
-  'bair.berkeley.edu',
-  'deepmind.google',
-  'lilianweng.github.io',
-  'interconnects.ai',
-  'www.interconnects.ai',
-  'magazine.sebastianraschka.com',
-  'importai.substack.com',
-  'thegradient.pub',
-  'nlp.elvissaravia.com',
-  'turingpost.com',
-  'www.turingpost.com',
-  'mail.bycloud.ai',
-  'anthropic.com',
-  'www.anthropic.com',
-  'transformer-circuits.pub',
-  'distill.pub',
-  'blog.iclr.cc',
-  'blog.neurips.cc',
-  'metr.org',
-  'epoch.ai',
-  'openai.com',
-  'huggingface.co',
-  'raw.githubusercontent.com',
-])
-
-const INDUSTRY_POLICY_RSS_HOSTS = new Set([
-  'deepmind.google',
-  'openai.com',
-  'anthropic.com',
-  'www.anthropic.com',
-  'epoch.ai',
-  'importai.substack.com',
-])
-
-async function fetchForumGraphqlPosts(
-  host: 'www.alignmentforum.org' | 'www.lesswrong.com',
-  forumName: string
-): Promise<RawFetchedItem[] | null> {
-  try {
-    const afterDate = new Date(Date.now() - 180 * 24 * 3600 * 1000)
-      .toISOString()
-      .slice(0, 10)
-    const res = await fetch(`https://${host}/graphql`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'User-Agent': 'Wirecut/1.0 (+https://github.com/kividra/wirecut)',
-      },
-      body: JSON.stringify({
-        query: `{ posts(input: { terms: { view: "top", after: "${afterDate}", limit: 20 } }) { results { _id title pageUrl baseScore commentCount postedAt user { displayName } contents { plaintextDescription } } } }`,
-      }),
-      signal: AbortSignal.timeout(9000),
-    })
-    if (!res.ok) return null
-    const payload = (await res.json()) as {
-      data?: {
-        posts?: {
-          results?: Array<{
-            _id?: string
-            title?: string
-            pageUrl?: string
-            baseScore?: number
-            commentCount?: number
-            postedAt?: string
-            user?: { displayName?: string }
-            contents?: { plaintextDescription?: string }
-          }>
-        }
-      }
-    }
-    const posts = payload.data?.posts?.results ?? []
-    if (posts.length === 0) return null
-
-    const items: RawFetchedItem[] = []
-    for (const p of posts) {
-      const id = String(p._id ?? '').trim()
-      const title = stripHtmlToSnippet(p.title ?? '', 220)
-      const url = String(p.pageUrl ?? '').trim()
-      const karma = Number(p.baseScore ?? 0)
-      if (!id || !title || !url || karma < 25) continue
-
-      items.push({
-        externalId: `${forumName.toLowerCase().replace(/\s+/g, '-')}-${id}`,
-        url,
-        title,
-        author: p.user?.displayName ? String(p.user.displayName) : null,
-        snippet: stripHtmlToSnippet(p.contents?.plaintextDescription ?? '', 380),
-        publishedAt: safeIsoDate(p.postedAt),
-        commentsUrl: url,
-        scorePoints: karma,
-        commentCount: Number(p.commentCount ?? 0),
-        rawMeta: {
-          signalKind: 'specialist_endorsement',
-          forumName,
-          forumKarma: karma,
-        },
-      })
-    }
-    return items.length > 0 ? items : null
-  } catch {
-    return null
-  }
-}
+const MAX_RSS_FALLBACK_MS = 180 * 24 * 3600 * 1000
 
 export async function fetchRssSource(
   source: Source
 ): Promise<FetchSourceResponse> {
-  // Alignment Forum & LessWrong: prefer GraphQL to retrieve genuine specialist karma (baseScore)
-  let sourceHost = ''
-  try {
-    sourceHost = new URL(source.urlOrQuery).hostname.toLowerCase()
-  } catch {
-    // ignore malformed URL
-  }
-  if (
-    sourceHost === 'www.alignmentforum.org' ||
-    sourceHost === 'alignmentforum.org'
-  ) {
-    const gqlItems = await fetchForumGraphqlPosts(
-      'www.alignmentforum.org',
-      'Alignment Forum'
-    )
-    if (gqlItems) return { items: gqlItems }
-  } else if (
-    sourceHost === 'www.lesswrong.com' ||
-    sourceHost === 'lesswrong.com'
-  ) {
-    const gqlItems = await fetchForumGraphqlPosts(
-      'www.lesswrong.com',
-      'LessWrong'
-    )
-    if (gqlItems) return { items: gqlItems }
-  }
-
   const res = await cleanHttpFetch(source.urlOrQuery, {
     etag: source.etag,
     lastModified: source.lastModified,
@@ -435,7 +318,7 @@ export async function fetchRssSource(
 
   let filteredItems = recentItems
   if (filteredItems.length === 0) {
-    // Slow-cadence research blogs (e.g. Lil'Log): keep up to 4 posts within 9 months
+    // Low-cadence independent blogs: keep up to 4 posts within 6 months
     filteredItems = parsed.items
       .filter((it) => {
         const t = new Date(it.publishedAt).getTime()
@@ -446,81 +329,6 @@ export async function fetchRssSource(
           new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime()
       )
       .slice(0, 4)
-  }
-
-  if (CURATED_RESEARCH_RSS_HOSTS.has(sourceHost)) {
-    const isAnthropicMirror =
-      sourceHost === 'raw.githubusercontent.com' &&
-      /anthropic/i.test(`${source.name} ${source.urlOrQuery}`)
-    const isPolicySource =
-      INDUSTRY_POLICY_RSS_HOSTS.has(sourceHost) || isAnthropicMirror
-    const isHfBlog =
-      sourceHost === 'huggingface.co' && /\/blog/i.test(source.urlOrQuery)
-    const isConferenceBlog =
-      sourceHost === 'blog.iclr.cc' || sourceHost === 'blog.neurips.cc'
-
-    filteredItems = filteredItems.map((it) => {
-      let contentKind:
-        | 'opportunity'
-        | 'essay'
-        | 'release'
-        | 'industry_policy' = 'essay'
-      if (
-        isConferenceBlog &&
-        /\b(submission|call for|cfp|prize|award|workshop|fellowship|grant|track|policy)\b/i.test(
-          it.title
-        )
-      ) {
-        contentKind = 'opportunity'
-      } else if (isHfBlog) {
-        contentKind = 'release'
-      } else if (isPolicySource) {
-        contentKind = 'industry_policy'
-      }
-      return {
-        ...it,
-        rawMeta: {
-          ...it.rawMeta,
-          signalKind: 'specialist_endorsement',
-          editorialSource: source.name,
-          contentKind,
-        },
-      }
-    })
-  }
-
-  // Extract human-curated ArXiv paper citations & editorial breakdowns from research digests/newsletters
-  const curatorName =
-    getCuratorPublicationName(source.urlOrQuery) ??
-    getCuratorPublicationName(source.siteUrl)
-  if (curatorName && parsed.itemHtmlByExternalId && parsed.itemHtmlByExternalId.size > 0) {
-    const candidates: CitedPaperCandidate[] = []
-    const recentForExtraction = [...filteredItems]
-      .sort(
-        (a, b) =>
-          new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime()
-      )
-      .slice(0, 6)
-
-    for (const issue of recentForExtraction) {
-      const html = parsed.itemHtmlByExternalId.get(issue.externalId)
-      if (!html) continue
-      const extracted = extractCitedPapersFromIssueHtml({
-        html,
-        curatorName,
-        issueTitle: issue.title,
-        issueUrl: issue.url,
-        issuePublishedAt: issue.publishedAt,
-      })
-      candidates.push(...extracted)
-    }
-
-    if (candidates.length > 0) {
-      const paperItems = await resolveCuratedPaperItems(candidates)
-      if (paperItems.length > 0) {
-        filteredItems = [...filteredItems, ...paperItems]
-      }
-    }
   }
 
   return {

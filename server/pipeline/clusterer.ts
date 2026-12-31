@@ -175,22 +175,6 @@ export function ingestSourceItems(
         }
       }
 
-      const curatorExcerpt =
-        typeof raw.rawMeta?.curatorExcerpt === 'string' &&
-        raw.rawMeta.curatorExcerpt.trim().length >= 80
-          ? raw.rawMeta.curatorExcerpt.trim()
-          : null
-      const curatorName =
-        typeof raw.rawMeta?.curatorName === 'string' &&
-        raw.rawMeta.curatorName.trim()
-          ? raw.rawMeta.curatorName.trim()
-          : null
-      const curatorTakeaway = curatorExcerpt
-        ? curatorName && !curatorExcerpt.toLowerCase().startsWith(curatorName.toLowerCase())
-          ? `${curatorName}: ${curatorExcerpt}`
-          : curatorExcerpt
-        : null
-
       let clusterId: string
       if (!targetCluster) {
         clusterId = crypto.randomUUID()
@@ -198,8 +182,8 @@ export function ingestSourceItems(
           .prepare(
             `INSERT INTO clusters (
               id, canonical_url, representative_title, author, snippet,
-              summary_takeaway, primary_topic_id, staged, first_seen_at, published_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+              primary_topic_id, staged, first_seen_at, published_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
           )
           .run(
             clusterId,
@@ -207,7 +191,6 @@ export function ingestSourceItems(
             raw.title,
             raw.author ?? null,
             raw.snippet ?? '',
-            curatorTakeaway,
             source.topicId ?? null,
             stagedFlag,
             now,
@@ -222,7 +205,7 @@ export function ingestSourceItems(
           .run(
             clusterId,
             raw.title,
-            curatorTakeaway ?? raw.snippet ?? '',
+            raw.snippet ?? '',
             raw.author ?? ''
           )
 
@@ -233,7 +216,7 @@ export function ingestSourceItems(
         })
       } else {
         clusterId = targetCluster.id
-        // Enrich snippet if the earlier source (e.g. HN link post) had an empty snippet
+        // Enrich snippet if the earlier source (e.g. HN link post) had an empty or terse snippet
         if ((!targetCluster.snippet || targetCluster.snippet.length < 30) && raw.snippet) {
           appDb.db
             .prepare('UPDATE clusters SET snippet = ? WHERE id = ?')
@@ -249,22 +232,9 @@ export function ingestSourceItems(
             .run(
               clusterId,
               targetCluster.representative_title,
-              curatorTakeaway ?? raw.snippet,
+              raw.snippet,
               raw.author ?? ''
             )
-        }
-        // Upgrade cluster with curator editorial breakdown when a curated digest cites this paper
-        if (curatorTakeaway) {
-          appDb.db
-            .prepare(
-              `UPDATE clusters
-               SET summary_takeaway = CASE
-                 WHEN summary_takeaway IS NULL OR length(summary_takeaway) < length(?) THEN ?
-                 ELSE summary_takeaway
-               END
-               WHERE id = ?`
-            )
-            .run(curatorTakeaway, curatorTakeaway, clusterId)
         }
       }
 

@@ -18,70 +18,66 @@ export interface SignalDefinition {
 export const SIGNAL_DEFINITIONS: Record<SignalKind, SignalDefinition> = {
   peer_review: {
     kind: 'peer_review',
-    shortLabel: 'Peer Review',
+    shortLabel: 'Peer-Reviewed Venue',
     measures:
-      'Peer-reviewed conference or journal acceptance (e.g. ICLR, NeurIPS, ICML, COLT, JMLR Oral/Spotlight/Poster) or OpenReview review status.',
-    goodFor: 'AI & ML researchers seeking vetted scientific rigor and novelty.',
+      'Published or accepted journal/conference venue noted in the paper metadata across CS, physics, biology, economics, or math.',
+    goodFor: 'Readers looking for formally peer-reviewed work rather than unreviewed drafts.',
     biasWarning:
-      'Lags 3–6 months behind preprints due to review cycles and can reflect conference reviewing variance.',
+      'Lags months behind preprints due to review cycles and reflects venue reviewing variance.',
   },
   venue_call: {
     kind: 'venue_call',
-    shortLabel: 'Venue Call / Opportunity',
+    shortLabel: 'Call / Event',
     measures:
-      'Official conference/workshop Call for Papers, challenge track, prize, fellowship, or research program announcement from a recognized venue or lab.',
-    goodFor:
-      'Discovering timely submission deadlines, workshops, fellowships, grants, and research tracks.',
+      'Open call for proposals/papers, conference track, fellowship, grant, or challenge announcement.',
+    goodFor: 'Discovering timely deadlines, grants, fellowships, and open calls.',
     biasWarning:
-      'Deadlines, acceptance bars, and eligibility vary widely — always confirm exact dates and scope on the official site.',
+      'Deadlines and eligibility change — always verify details on the official announcement.',
   },
   specialist_endorsement: {
     kind: 'specialist_endorsement',
-    shortLabel: 'Specialist & Curator Signal',
+    shortLabel: 'Direct / Social Signal',
     measures:
-      'Editorial selection and breakdowns by human AI research curators (DAIR.AI, Turing Post, The AI Timeline, Interconnects, Ahead of AI), domain-expert forum karma (Alignment Forum, LessWrong), or lab research blogs (BAIR, METR, Lil’Log).',
-    goodFor:
-      'Researchers seeking human-vetted breakthroughs, first-principles explainers, and timely papers before conference cycles finish.',
+      'Direct engagement on independent publications or open social feeds (such as Bluesky shares and specialist forums).',
+    goodFor: 'Catching timely ideas and commentary directly from practitioners and authors.',
     biasWarning:
-      'Reflects each curator’s or community’s editorial taste and focus areas; can miss quiet niche theory or outsiders.',
+      'Reflects author reach and specific online circles; can miss quieter voices outside those networks.',
   },
   practitioner_adoption: {
     kind: 'practitioner_adoption',
-    shortLabel: 'Engineer Adoption',
+    shortLabel: 'Builder Adoption',
     measures:
-      'Hugging Face paper upvotes and GitHub repository stars from practitioners and open-weights builders.',
-    goodFor:
-      'AI engineers looking for immediately runnable models, datasets, benchmarks, and agent harnesses.',
+      'Open-source repository stars, releases, and practitioner adoption signals (such as GitHub traction).',
+    goodFor: 'Builders looking for immediately runnable libraries, tools, and releases.',
     biasWarning:
-      'Heavily favors runnable artifacts and demos; weak or blind on pure theory, proofs, negative results, and conceptual papers without weights.',
+      'Heavily favors runnable code and launches; blind to pure analysis, theory, and essays without a repo.',
   },
   generalist_discussion: {
     kind: 'generalist_discussion',
-    shortLabel: 'Generalist Discussion',
+    shortLabel: 'Community Discussion',
     measures:
-      'Broad tech-community attention and comment volume (Hacker News, Lobsters, Reddit).',
-    goodFor:
-      'Industry debates, accessible lab announcements, and cross-disciplinary engineering discussions.',
+      'Time-decayed velocity and comment activity across broad communities (Hacker News, Lobsters, Reddit).',
+    goodFor: 'Debates, practical postmortems, cross-disciplinary commentary, and breaking announcements.',
     biasWarning:
-      'Biased toward accessible narratives, controversy, and launches; weak on dense formal or specialized research.',
+      'Biased toward accessible narratives, controversy, and launches; weaker on dense niche material.',
   },
   multi_source: {
     kind: 'multi_source',
     shortLabel: 'Corroborated',
     measures:
-      'Independent appearance of the same paper or article across multiple distinct sources.',
-    goodFor: 'Confirming a story broke out of a single echo chamber.',
+      'Independent appearance of the same link or story across multiple distinct sources.',
+    goodFor: 'Confirming a story broke out of a single feed or community.',
     biasWarning:
-      'Correlates with publicity and cross-posting, not necessarily technical depth.',
+      'Correlates with publicity and cross-posting, not necessarily intellectual depth.',
   },
   unvetted_preprint: {
     kind: 'unvetted_preprint',
-    shortLabel: 'Unvetted Preprint',
+    shortLabel: 'Unreviewed Preprint',
     measures:
-      'Fresh ArXiv upload matched by title/topic with no peer-review acceptance, specialist endorsement, or community vetting yet.',
-    goodFor: 'Bleeding-edge tracking when you are willing to evaluate rigor yourself.',
+      'Fresh scientific preprint with no venue acceptance or community corroboration yet.',
+    goodFor: 'Early tracking when you want to evaluate quality yourself.',
     biasWarning:
-      'Unreviewed — quality ranges from breakthrough preprints to incremental or flawed drafts.',
+      'Unreviewed — quality ranges from major breakthroughs to rough or flawed drafts.',
   },
 }
 
@@ -96,22 +92,22 @@ export const RANKING_FEATURE_META: Record<RankingFeatureKey, RankingFeatureMeta>
     crossEncoderProb: {
       label: 'Cross-Encoder Precision',
       measures:
-        'Deep query-document relevance match against your topic’s expanded focus facets.',
+        'Deep query-document relevance match against your topic’s focus facets.',
       blindSpot:
-        'Measures topical match to your wording — not scientific rigor, novelty, or truth.',
+        'Measures topical match to your wording — not rigor, truth, or depth.',
     },
     semanticRelevance: {
       label: 'Bi-Encoder Facet Match',
       measures:
-        'Multi-facet embedding similarity (65% best focus facet + 35% parent topic).',
+        'Multi-facet local embedding similarity against your topic and keywords.',
       blindSpot:
-        'Captures semantic proximity, not whether the paper or article is actually worth reading.',
+        'Captures semantic proximity, not whether an article is well-argued or novel.',
     },
     positiveTaste: {
       label: 'Upvoted / Saved Taste',
       measures: 'Similarity to stories you explicitly upvoted or bookmarked.',
       blindSpot:
-        'Can narrow into a filter bubble if you only upvote one sub-style.',
+        'Can narrow into a filter bubble if you only upvote one narrow style.',
     },
     negativeTaste: {
       label: 'Downvoted Avoidance',
@@ -131,18 +127,25 @@ export const RANKING_FEATURE_META: Record<RankingFeatureKey, RankingFeatureMeta>
         'Established sources start with an advantage over newly discovered ones.',
     },
     freshness: {
-      label: 'Intent-Aware Freshness',
+      label: 'Continuous Freshness',
       measures:
-        'Recency decay tuned by intent (~28d half-life / 150d window for research; ~2.8d / 60d for news & engineering).',
+        'Time-decay curve keeping your continuous stream alive with breaking and recent items.',
       blindSpot:
-        'Measures timeliness, never quality — newer does not mean better.',
+        'Measures timeliness, never quality — newer does not automatically mean better.',
     },
     corroborationHeat: {
-      label: 'Lens-Weighted Signals',
+      label: 'Momentum & Signals',
       measures:
-        'Relevance-gated composite of Peer Review, Specialist Endorsement, Engineer Adoption (HF/GitHub), and Generalist Discussion (HN), weighted by each topic’s Reader Lens.',
+        'Relevance-gated, time-decayed velocity across community discussions, open-source traction, social shares, and multi-source corroboration, weighted by each topic’s lens.',
       blindSpot:
-        'Every external metric reflects its community’s bias — inspect per-card badges and pick the right Reader Lens per topic.',
+        'Every external metric reflects its community’s selection bias — inspect per-card provenance badges.',
+    },
+    novelty: {
+      label: 'Novelty & Distinctness',
+      measures:
+        'Local embedding information gain — demotes near-duplicate derivative rehashes of recent stories while lifting distinct angles.',
+      blindSpot:
+        'Being unusual or distinct does not guarantee factual accuracy or lasting value.',
     },
   }
 
@@ -159,37 +162,37 @@ export const READER_LENS_META: Record<ReaderLens, ReaderLensMeta> = {
     id: 'auto',
     label: 'Auto',
     summary:
-      'Automatically chooses Researcher lens for research/theory topics and AI Engineer lens for engineering/systems topics.',
-    prioritizes: 'Matches the topic’s detected intent.',
-    discounts: 'Avoids applying engineer adoption metrics blindly to research topics.',
-  },
-  researcher: {
-    id: 'researcher',
-    label: 'Researcher',
-    summary:
-      'Optimized for scientific depth, peer-reviewed rigor, and conceptual clarity.',
-    prioritizes:
-      'Peer-reviewed venues (ICLR/NeurIPS/ICML/COLT/JMLR via OpenReview & ArXiv comments), specialist forums (Alignment Forum/LessWrong karma), and lab research blogs.',
-    discounts:
-      'Hugging Face upvotes & GitHub stars (shown as badges, heavily discounted because they favor runnable artifacts over theory) and generalist hype.',
-  },
-  engineer: {
-    id: 'engineer',
-    label: 'AI Engineer',
-    summary:
-      'Optimized for adoptable models, benchmarks, harnesses, systems engineering, and practitioner discussion.',
-    prioritizes:
-      'Hugging Face upvotes, GitHub stars, runnable code/weights, and high-signal HN/Lobsters engineering discussions.',
-    discounts:
-      'Slow conference review cycles when practical open-weights releases move faster.',
+      'Automatically balances signal weights from the topic’s phrasing (primary depth vs. builder traction vs. balanced).',
+    prioritizes: 'Matches the topic’s natural intent.',
+    discounts: 'Avoids applying launch/star metrics blindly to analytical or research topics.',
   },
   balanced: {
     id: 'balanced',
     label: 'Balanced',
     summary:
-      'Blends peer-reviewed scholarship, specialist writing, practitioner traction, and broad discussion evenly.',
-    prioritizes: 'Cross-cutting work validated by both researchers and builders.',
-    discounts: 'Single-signal spikes without topical facet relevance.',
+      'Blends independent blogs, primary sources, community discussion, and open-source releases evenly.',
+    prioritizes: 'Cross-cutting stories validated across independent sources.',
+    discounts: 'Single-channel spikes without genuine topic relevance.',
+  },
+  researcher: {
+    id: 'researcher',
+    label: 'Deep / Primary',
+    summary:
+      'Optimized for primary sources, long-form analysis, and peer-reviewed technical or scientific depth.',
+    prioritizes:
+      'Primary publications, peer-reviewed venues, independent deep dives, and high-signal specialist threads.',
+    discounts:
+      'Repo star-chasing, product launches, and transient viral hype.',
+  },
+  engineer: {
+    id: 'engineer',
+    label: 'Builder / Practical',
+    summary:
+      'Optimized for shippable tools, open-source releases, engineering postmortems, and practitioner discussions.',
+    prioritizes:
+      'Open-source releases, GitHub traction, practical tutorials, and active HN/Lobsters builder threads.',
+    discounts:
+      'Slow formal publication cycles when hands-on tools and code move faster.',
   },
 }
 
@@ -206,31 +209,31 @@ export const LENS_SIGNAL_WEIGHTS: Record<
 > = {
   researcher: {
     peerReview: 1.0,
-    specialistEndorsement: 0.95,
-    generalistDiscussion: 0.4,
-    practitionerAdoption: 0.15,
+    specialistEndorsement: 0.9,
+    generalistDiscussion: 0.5,
+    practitionerAdoption: 0.2,
   },
   engineer: {
     peerReview: 0.45,
-    specialistEndorsement: 0.55,
+    specialistEndorsement: 0.6,
     generalistDiscussion: 0.85,
     practitionerAdoption: 1.0,
   },
   balanced: {
     peerReview: 0.75,
     specialistEndorsement: 0.75,
-    generalistDiscussion: 0.7,
-    practitionerAdoption: 0.65,
+    generalistDiscussion: 0.75,
+    practitionerAdoption: 0.7,
   },
 }
 
 export const ALL_CONTENT_KINDS: ReadonlyArray<ContentKind> = [
-  'paper',
-  'opportunity',
   'essay',
-  'release',
   'discussion',
+  'release',
+  'paper',
   'industry_policy',
+  'opportunity',
 ]
 
 export interface ContentKindMeta {
@@ -241,68 +244,57 @@ export interface ContentKindMeta {
 }
 
 export const CONTENT_KIND_META: Record<ContentKind, ContentKindMeta> = {
-  paper: {
-    id: 'paper',
-    label: 'Research Papers',
-    shortLabel: 'Paper',
-    description: 'Peer-reviewed conference/journal papers and research preprints.',
-  },
-  opportunity: {
-    id: 'opportunity',
-    label: 'Opportunities & CFPs',
-    shortLabel: 'Opportunity',
-    description:
-      'Calls for papers, workshops, fellowships, grants, residencies, challenges, and prizes.',
-  },
   essay: {
     id: 'essay',
-    label: 'Essays & Lab Blogs',
-    shortLabel: 'Essay',
+    label: 'Articles & Essays',
+    shortLabel: 'Article',
     description:
-      'Long-form research essays, lab blogs (BAIR, Lil’Log, METR), and researcher interviews.',
+      'Independent blogs, deep-dive analyses, tutorials, postmortems, and commentary.',
+  },
+  discussion: {
+    id: 'discussion',
+    label: 'Discussions',
+    shortLabel: 'Discussion',
+    description:
+      'Community threads, critiques, and active debates across HN, Lobsters, Reddit, and Bluesky.',
   },
   release: {
     id: 'release',
     label: 'Releases & Tools',
     shortLabel: 'Release',
     description:
-      'Open-source repositories, weights, datasets, adapters, and benchmark harnesses.',
+      'Open-source software, packages, libraries, benchmarks, and developer tools.',
   },
-  discussion: {
-    id: 'discussion',
-    label: 'Community Debates',
-    shortLabel: 'Debate',
+  paper: {
+    id: 'paper',
+    label: 'Papers & Preprints',
+    shortLabel: 'Paper',
     description:
-      'Critiques, meta-science debates, and high-signal forum threads (HN, Alignment Forum, LessWrong).',
+      'Scientific and technical papers or preprints across any discipline.',
   },
   industry_policy: {
     id: 'industry_policy',
-    label: 'Labs, Compute & Policy',
-    shortLabel: 'Policy & Labs',
+    label: 'News & Policy',
+    shortLabel: 'News & Policy',
     description:
-      'Frontier lab announcements, compute/scaling analyses (Epoch AI), safety cases, and policy shifts.',
+      'Official announcements, regulation, economics, and industry or market shifts.',
+  },
+  opportunity: {
+    id: 'opportunity',
+    label: 'Calls & Events',
+    shortLabel: 'Call / Event',
+    description:
+      'Conferences, workshops, grants, fellowships, open calls, and competitions.',
   },
 }
 
 const VALID_CONTENT_KIND_SET = new Set<string>(ALL_CONTENT_KINDS)
 
 export function defaultContentMixForLens(
-  lens: ResolvedReaderLens
+  _lens: ResolvedReaderLens
 ): TopicContentMix {
-  if (lens === 'researcher') {
-    return {
-      primaryKind: 'paper',
-      primaryShare: 0.65,
-      enabledKinds: [...ALL_CONTENT_KINDS],
-    }
-  }
-  if (lens === 'engineer') {
-    return {
-      primaryKind: 'release',
-      primaryShare: 0.45,
-      enabledKinds: [...ALL_CONTENT_KINDS],
-    }
-  }
+  // Domain-agnostic default: let relevance, velocity, novelty, and personal taste rank naturally
+  // across all content types without forcing any hardcoded paper/release quota.
   return {
     primaryKind: null,
     primaryShare: 0.5,

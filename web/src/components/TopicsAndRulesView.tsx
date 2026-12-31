@@ -321,10 +321,10 @@ export function TopicsAndRulesView({
         <div className="edition-eyebrow">Curation Profile</div>
         <h1 className="edition-title">Topics &amp; Anti-Noise Rules</h1>
         <p className="edition-overview">
-          Describe what you want to read in plain English and choose a Signal
-          Lens. Wirecut keeps external metrics separate so engineer adoption
-          (Hugging Face upvotes, GitHub stars) is never conflated with
-          peer-reviewed scholarship.
+          Describe what you want to follow in plain English and pick how
+          Wirecut weights external signals. Every signal dimension (community
+          velocity, builder traction, primary sources, novelty) stays separate
+          with transparent bias tooltips.
         </p>
       </header>
 
@@ -376,7 +376,7 @@ export function TopicsAndRulesView({
               <input
                 id="new-topic-name"
                 className="text-input"
-                placeholder="e.g., AI & LLM Research"
+                placeholder="e.g., Distributed Systems, Security, AI, Macro"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
                 required
@@ -404,11 +404,12 @@ export function TopicsAndRulesView({
               >
                 <span>Signal Lens</span>
                 <HelpTip label="About Signal Lenses">
-                  Researcher prioritizes peer-reviewed venues (OpenReview,
-                  ArXiv accepted venues) and specialist forums while discounting
-                  HF upvotes &amp; GitHub stars (which favor runnable artifacts).
-                  AI Engineer prioritizes HF upvotes, GitHub stars, and
-                  engineering discussions.
+                  Balanced blends independent articles, community velocity,
+                  builder adoption, and primary sources evenly. Deep / Primary
+                  prioritizes primary sources, deep analysis, and formal venues
+                  while discounting star-chasing. Builder / Practical
+                  prioritizes open-source releases, GitHub traction, and active
+                  engineering threads.
                 </HelpTip>
               </label>
               <select

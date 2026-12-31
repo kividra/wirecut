@@ -249,7 +249,7 @@ export class SyncEngine {
         }
       }
 
-      await backfillMissingSnippets(this.appDb, 8).catch(() => 0)
+      await backfillMissingSnippets(this.appDb, 16).catch(() => 0)
 
       this.appDb.updateProfile({ lastSyncAt: new Date().toISOString() })
       // Fire-and-forget Cross-Encoder top-K scoring in background so Sync Feed stays fast

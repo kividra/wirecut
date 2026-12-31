@@ -138,10 +138,6 @@ export async function runAutonomousDiscovery(
   const addedSources: Source[] = []
   let probedDomains = 0
 
-  const compiledByTopic = new Map(
-    topics.map((t) => [t.id, compileTopicIntent(t)])
-  )
-
   // =========================================================================
   // CHANNEL 1: Semantic Catalog Matching (Embeddings over CLEAN_SOURCE_CATALOG)
   // =========================================================================
@@ -181,13 +177,6 @@ export async function runAutonomousDiscovery(
         let bestTopic: Topic | null = null
         let bestSim = 0
         for (const t of topics) {
-          const compiled = compiledByTopic.get(t.id)!
-          const isNarrowResearch =
-            compiled.intent === 'research' && compiled.hasNarrowFocus
-          // Specificity guard: never discover broad firehose or non-research sources for narrow research topics
-          if (isNarrowResearch && (entry.broad || !entry.research)) {
-            continue
-          }
           const tVec = topicVectors.get(t.id)
           if (!tVec) continue
           const sim = cosineSimilarity(vec, tVec)
@@ -196,7 +185,7 @@ export async function runAutonomousDiscovery(
             bestTopic = t
           }
         }
-        if (bestTopic && bestSim >= Math.max(0.36, bestTopic.adaptiveThreshold)) {
+        if (bestTopic && bestSim >= Math.max(0.38, bestTopic.adaptiveThreshold)) {
           rankedCatalog.push({
             entry,
             topic: bestTopic,
@@ -236,7 +225,7 @@ export async function runAutonomousDiscovery(
   }
 
   // =========================================================================
-  // CHANNEL 2: Compiled Facet Query Expansion (ArXiv & HN for user's focus facets)
+  // CHANNEL 2: Compiled Facet Query Expansion (HN & ArXiv for user's focus facets)
   // =========================================================================
   for (const topic of topics) {
     if (addedSources.length >= maxNew) break
@@ -291,15 +280,9 @@ export async function runAutonomousDiscovery(
   }
 
   // =========================================================================
-  // CHANNEL 3: Link-Graph Blog Discovery (from top matching stories)
+  // CHANNEL 3: Open-Web Link-Graph Discovery (upvoted/saved outbound links + top stories)
   // =========================================================================
   if (addedSources.length < maxNew) {
-    const topClusters = appDb.queryClusters({
-      includeStaged: true,
-      hideDownvoted: true,
-      limit: 35,
-    })
-
     const candidateOrigins: Array<{
       origin: string
       host: string
@@ -309,26 +292,73 @@ export async function runAutonomousDiscovery(
     const recentlyProbed = appDb.getRecentlyProbedDomains(7)
     const seenHosts = new Set<string>([...existingHosts, ...recentlyProbed])
 
-    for (const c of topClusters) {
-      if (c.semanticScore < 0.38) continue
+    const addCandidateUrl = (
+      rawUrl: string,
+      topicId: string | null,
+      viaSource: string
+    ) => {
+      if (candidateOrigins.length >= maxDomainsToProbe) return
       try {
-        const u = new URL(c.canonicalUrl)
-        const host = u.hostname.replace(/^www\./, '')
+        const u = new URL(rawUrl)
+        if (u.protocol !== 'https:' && u.protocol !== 'http:') return
+        const host = u.hostname.replace(/^www\./, '').toLowerCase()
         if (!host || seenHosts.has(host) || SKIP_LINKGRAPH_HOSTS.has(host)) {
-          continue
+          return
         }
-        if (/\.(pdf|png|jpg|jpeg|gif|mp4)$/i.test(u.pathname)) continue
+        if (/\.(pdf|png|jpg|jpeg|gif|mp4|zip|tar|gz)$/i.test(u.pathname)) return
         seenHosts.add(host)
-        candidateOrigins.push({
-          origin: u.origin,
-          host,
-          topicId: c.primaryTopicId,
-          viaSource: c.sources[0]?.sourceName || 'feed',
-        })
+        candidateOrigins.push({ origin: u.origin, host, topicId, viaSource })
       } catch {
-        // ignore invalid URL
+        // ignore malformed URL
       }
+    }
+
+    // 3a. Follow outbound links inside explicitly upvoted/saved cached articles first
+    const endorsedHtmlRows = appDb.db
+      .prepare(
+        `SELECT c.primary_topic_id, c.representative_title, ac.clean_html
+         FROM clusters c
+         JOIN articles_cache ac ON ac.cluster_id = c.id
+         WHERE (c.feedback = 1 OR c.saved_at IS NOT NULL)
+           AND ac.extraction_fallback = 0
+         ORDER BY coalesce(c.feedback_at, c.saved_at, c.published_at) DESC
+         LIMIT 12`
+      )
+      .all() as Array<{
+      primary_topic_id: string | null
+      representative_title: string
+      clean_html: string
+    }>
+
+    const hrefRe = /href=["'](https?:\/\/[^"']+)["']/gi
+    for (const row of endorsedHtmlRows) {
       if (candidateOrigins.length >= maxDomainsToProbe) break
+      let match: RegExpExecArray | null
+      while ((match = hrefRe.exec(row.clean_html)) !== null) {
+        addCandidateUrl(
+          match[1],
+          row.primary_topic_id,
+          `outbound link from "${row.representative_title.slice(0, 40)}"`
+        )
+        if (candidateOrigins.length >= maxDomainsToProbe) break
+      }
+    }
+
+    // 3b. Then probe direct domains of top semantically matching clusters
+    const topClusters = appDb.queryClusters({
+      includeStaged: true,
+      hideDownvoted: true,
+      limit: 35,
+    })
+
+    for (const c of topClusters) {
+      if (candidateOrigins.length >= maxDomainsToProbe) break
+      if (c.semanticScore < 0.38) continue
+      addCandidateUrl(
+        c.canonicalUrl,
+        c.primaryTopicId,
+        c.sources[0]?.sourceName || 'feed'
+      )
     }
 
     await Promise.all(
