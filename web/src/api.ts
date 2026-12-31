@@ -17,6 +17,8 @@ import type {
   StagedSummary,
   StoryCluster,
   Topic,
+  TopicCoachRequest,
+  TopicCoachResponse,
   TopicContentMix,
   UserProfile,
 } from '@shared/types.ts'
@@ -292,6 +294,7 @@ export const api = {
     id?: string
     name: string
     description: string
+    keywords?: string[]
     weight?: number
     color?: string | null
     lens?: ReaderLens
@@ -306,6 +309,12 @@ export const api = {
     }>('/api/topics', {
       method: 'POST',
       body: JSON.stringify(topic),
+    }),
+
+  coachTopics: (req: TopicCoachRequest) =>
+    jsonRequest<TopicCoachResponse>('/api/topics/coach', {
+      method: 'POST',
+      body: JSON.stringify(req),
     }),
 
   updateTopicColor: (id: string, color: string | null) =>

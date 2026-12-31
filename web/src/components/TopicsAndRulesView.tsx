@@ -1,4 +1,4 @@
-import { Check, Globe, Palette, Plus, ShieldAlert, SlidersHorizontal, Trash2 } from 'lucide-react'
+import { Check, Globe, Palette, Plus, ShieldAlert, SlidersHorizontal, Sparkles, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import {
   ALL_CONTENT_KINDS,
@@ -40,6 +40,7 @@ interface TopicsAndRulesViewProps {
     id?: string
     name: string
     description: string
+    keywords?: string[]
     weight?: number
     color?: string | null
     lens?: ReaderLens
@@ -53,6 +54,7 @@ interface TopicsAndRulesViewProps {
     mutedTerms: string[]
   ) => Promise<void>
   onScoutTopic?: (topicId: string) => void
+  onOpenTopicCoach?: () => void
 }
 
 function TopicColorPicker({
@@ -125,6 +127,7 @@ export function TopicsAndRulesView({
   onDeleteTopic,
   onSaveAntiInterests,
   onScoutTopic,
+  onOpenTopicCoach,
 }: TopicsAndRulesViewProps) {
   const [name, setName] = useState('')
   const [description, setDescription] = useState('')
@@ -360,9 +363,32 @@ export function TopicsAndRulesView({
       )}
 
       <section className="panel-card">
-        <h2 style={{ margin: '0 0 12px', fontSize: '1.05rem' }}>
-          Add a New Interest Topic
-        </h2>
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: 10,
+            marginBottom: 12,
+          }}
+        >
+          <h2 style={{ margin: 0, fontSize: '1.05rem' }}>
+            Add a New Interest Topic
+          </h2>
+          {onOpenTopicCoach && (
+            <button
+              id="open-topic-coach-btn"
+              type="button"
+              className="btn btn-sm"
+              onClick={onOpenTopicCoach}
+              title="Collaborate with an AI Topic Architect to craft strong topic descriptions, anchor keywords, and anti-noise rules"
+            >
+              <Sparkles size={13} />
+              <span>Build Topic Profile with AI</span>
+            </button>
+          )}
+        </div>
         <form onSubmit={handleAddTopic} className="form-grid">
           <div
             style={{

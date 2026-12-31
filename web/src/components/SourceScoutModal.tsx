@@ -56,6 +56,7 @@ interface SourceScoutModalProps {
   profile: UserProfile
   topics: Topic[]
   initialTopicId?: string | null
+  initialSteeringNote?: string
   onClose: () => void
   onOpenSettings: () => void
   onProfileUpdated?: (profile: UserProfile) => void
@@ -69,6 +70,7 @@ export function SourceScoutModal({
   profile,
   topics,
   initialTopicId = null,
+  initialSteeringNote = '',
   onClose,
   onOpenSettings,
   onProfileUpdated,
@@ -82,7 +84,7 @@ export function SourceScoutModal({
   const [modelOverride, setModelOverride] = useState<string | null>(null)
   const [savingDefaultModel, setSavingDefaultModel] = useState(false)
   const [includeTasteHistory, setIncludeTasteHistory] = useState(true)
-  const [steeringNote, setSteeringNote] = useState('')
+  const [steeringNote, setSteeringNote] = useState(initialSteeringNote)
   const [running, setRunning] = useState(false)
   const [applying, setApplying] = useState(false)
   const [error, setError] = useState<string | null>(null)

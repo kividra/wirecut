@@ -2904,4 +2904,140 @@ describe('Wirecut Core Pipeline & API', () => {
       appDb.db.close()
     }
   })
+
+  it('guides users interactively via runTopicCoach and /api/topics/coach with per-request model override', async () => {
+    const { runTopicCoach } = await import('../server/pipeline/topicCoach.ts')
+    const appDb = new AppDatabase(':memory:')
+    const { app, syncEngine } = createServerApp(appDb)
+    try {
+      // Unconfigured LLM returns clean 400 error on POST /api/topics/coach
+      appDb.updateProfile({
+        llmConfig: { provider: 'none', model: '', apiKey: '' },
+      })
+      const uncfgRes = await app.request('/api/topics/coach', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          messages: [{ role: 'user', content: 'I want to follow robotics' }],
+        }),
+      })
+      expect(uncfgRes.status).toBe(400)
+
+      // Configure LLM and exercise multi-turn clarifying -> draft refinement with model override
+      appDb.updateProfile({
+        llmConfig: {
+          provider: 'gemini',
+          model: 'gemini-flash-latest',
+          apiKey: 'test-key-1234567890',
+          webSearchEnabled: true,
+        },
+      })
+
+      const capturedCalls: Array<{ model: string; webSearch: boolean }> = []
+
+      // Turn 1: vague request -> clarifying questions, draft=null
+      const turn1 = await runTopicCoach(
+        appDb,
+        {
+          messages: [{ role: 'user', content: 'I want to follow robotics' }],
+          model: 'gemini-helium',
+        },
+        {
+          callLlm: async (cfg) => {
+            capturedCalls.push({
+              model: cfg.model,
+              webSearch: Boolean(cfg.webSearchEnabled),
+            })
+            return {
+              text: JSON.stringify({
+                reply: 'Robotics is broad — let us narrow the exact angle.',
+                questions: [
+                  'Are you focused on control theory / manipulation papers or hardware / ROS engineering?',
+                  'What kind of robotics hype do you want filtered out?',
+                ],
+                readyToSave: false,
+                draft: null,
+              }),
+              usedWebSearch: false,
+              model: cfg.model,
+              citations: [],
+            }
+          },
+        }
+      )
+
+      expect(capturedCalls[0]).toEqual({
+        model: 'gemini-helium',
+        webSearch: false,
+      })
+      expect(turn1.questions.length).toBe(2)
+      expect(turn1.draft).toBeNull()
+      expect(turn1.readyToSave).toBe(false)
+
+      // Turn 2: concrete answer -> structured draft topic + anti-interests + scout steering hint
+      const turn2 = await runTopicCoach(
+        appDb,
+        {
+          messages: [
+            { role: 'user', content: 'I want to follow robotics' },
+            { role: 'assistant', content: turn1.reply },
+            {
+              role: 'user',
+              content:
+                'Sim-to-real transfer, model predictive control, and manipulation papers; skip humanoid promo reels.',
+            },
+          ],
+          model: 'gemini-helium',
+        },
+        {
+          callLlm: async (cfg) => ({
+            text: JSON.stringify({
+              reply: 'Here is a focused research topic profile ready for Source Scout.',
+              questions: [],
+              readyToSave: true,
+              draft: {
+                topics: [
+                  {
+                    name: 'Robotics Control & Manipulation',
+                    description:
+                      'Model predictive control, sim-to-real policy transfer, dexterous manipulation, and whole-body state estimation in physical robots.',
+                    keywords: [
+                      'model predictive control',
+                      'sim-to-real transfer',
+                      'dexterous manipulation',
+                    ],
+                    lens: 'researcher',
+                    weight: 1.1,
+                    rationale:
+                      'Pairs concrete control/manipulation terminology with researcher lens.',
+                  },
+                ],
+                suggestedAntiInterests: [
+                  'humanoid promo reels without papers',
+                  'sci-fi robot hype',
+                ],
+                scoutSteeringHint:
+                  'Prioritize robotics lab blogs, control-theory practitioners, and skeptical sim-to-real critiques.',
+              },
+            }),
+            usedWebSearch: false,
+            model: cfg.model,
+            citations: [],
+          }),
+        }
+      )
+
+      expect(turn2.readyToSave).toBe(true)
+      expect(turn2.draft?.topics).toHaveLength(1)
+      expect(turn2.draft?.topics[0].lens).toBe('researcher')
+      expect(turn2.draft?.topics[0].keywords).toContain('sim-to-real transfer')
+      expect(turn2.draft?.suggestedAntiInterests).toContain(
+        'humanoid promo reels without papers'
+      )
+      expect(turn2.draft?.scoutSteeringHint).toContain('robotics lab blogs')
+    } finally {
+      syncEngine.stop()
+      appDb.db.close()
+    }
+  })
 })

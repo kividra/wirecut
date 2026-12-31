@@ -42,6 +42,7 @@ import {
 } from './pipeline/ranker.ts'
 import { runWebSearchScout } from './pipeline/sourceScout.ts'
 import { buildMultiInterestTasteProfile } from './pipeline/tasteModel.ts'
+import { runTopicCoach } from './pipeline/topicCoach.ts'
 import { compileTopicIntent } from './pipeline/topicCompiler.ts'
 import { extractCleanArticleAndDiscussions } from './reader/extractor.ts'
 import { buildOpmlXml, parseOpmlFeeds } from './routes/opml.ts'
@@ -620,6 +621,37 @@ export function createServerApp(
       topics: appDb.listTopics(),
       sources: appDb.listSources(),
     })
+  })
+
+  // Interactive AI Topic Profile Architect
+  app.post('/api/topics/coach', async (c) => {
+    const schema = z.object({
+      messages: z
+        .array(
+          z.object({
+            role: z.enum(['user', 'assistant']),
+            content: z.string().trim().min(1).max(2000),
+          })
+        )
+        .min(1)
+        .max(20),
+      model: z.string().trim().max(160).optional(),
+    })
+    const input = schema.parse(await c.req.json())
+    try {
+      const result = await runTopicCoach(appDb, input)
+      return c.json(result)
+    } catch (err) {
+      return c.json(
+        {
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Topic coach failed. Check your LLM API key and try again.',
+        },
+        400
+      )
+    }
   })
 
   // Sources & Auto-Discovery

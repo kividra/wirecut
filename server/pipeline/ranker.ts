@@ -126,17 +126,21 @@ function buildCrossEncoderQuery(
   compiled?: CompiledTopicIntent
 ): string {
   const c = compiled ?? compileTopicIntent(t)
-  if (c.facets.length > 0) {
-    const facetLine = c.facets
-      .map((f) => f.canonical)
-      .join(', ')
-      .slice(0, 180)
-    return `${t.name}: ${facetLine}`
+  const desc = t.description.trim()
+  const descLower = desc.toLowerCase()
+  const extraFacets = c.facets
+    .map((f) => f.canonical)
+    .filter((term) => term && !descLower.includes(term.toLowerCase()))
+
+  const parts: string[] = []
+  if (desc && descLower !== t.name.trim().toLowerCase()) {
+    parts.push(desc)
   }
-  const desc = t.description.trim().slice(0, 180)
-  return desc && desc.toLowerCase() !== t.name.trim().toLowerCase()
-    ? `${t.name}: ${desc}`
-    : t.name
+  if (extraFacets.length > 0) {
+    parts.push(extraFacets.join(', '))
+  }
+  const detail = parts.join(' — ').slice(0, 220)
+  return detail ? `${t.name}: ${detail}` : t.name
 }
 
 /**

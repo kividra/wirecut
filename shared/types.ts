@@ -390,3 +390,38 @@ export interface ScoutApplyRequest {
   sources: ScoutApplyItem[]
   muteSourceIds?: string[]
 }
+
+export interface TopicCoachMessage {
+  role: 'user' | 'assistant'
+  content: string
+}
+
+export interface TopicCoachDraftTopic {
+  name: string
+  description: string
+  keywords: string[]
+  lens: ReaderLens
+  weight: number
+  rationale?: string
+}
+
+export interface TopicCoachDraft {
+  topics: TopicCoachDraftTopic[]
+  suggestedAntiInterests: string[]
+  scoutSteeringHint?: string
+}
+
+export interface TopicCoachRequest {
+  messages: TopicCoachMessage[]
+  /** Optional per-request model ID override (uses profile.llmConfig.model when omitted) */
+  model?: string
+}
+
+export interface TopicCoachResponse {
+  reply: string
+  questions: string[]
+  draft: TopicCoachDraft | null
+  readyToSave: boolean
+  provider: LlmProviderType
+  model: string
+}

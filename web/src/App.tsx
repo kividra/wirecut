@@ -45,6 +45,7 @@ import {
   ToastBar,
   type ToastItem,
 } from './components/ToastAndShortcuts.tsx'
+import { TopicCoachModal } from './components/TopicCoachModal.tsx'
 import { TopicsAndRulesView } from './components/TopicsAndRulesView.tsx'
 import { getTopicPalette } from './topicColors.ts'
 import { formatRelativeTime } from './utils.ts'
@@ -107,9 +108,11 @@ export default function App() {
   const [syncing, setSyncing] = useState(false)
   const [showSettings, setShowSettings] = useState(false)
   const [showShortcuts, setShowShortcuts] = useState(false)
+  const [showTopicCoach, setShowTopicCoach] = useState(false)
   const [scoutModal, setScoutModal] = useState<{
     open: boolean
     topicId: string | null
+    steeringNote?: string
   }>({ open: false, topicId: null })
   const [embeddingStatus, setEmbeddingStatus] =
     useState<EmbeddingRuntimeStatus>({ state: 'idle', model: null })
@@ -1728,6 +1731,7 @@ export default function App() {
               onScoutTopic={(topicId) =>
                 setScoutModal({ open: true, topicId })
               }
+              onOpenTopicCoach={() => setShowTopicCoach(true)}
             />
           </div>
         )}
@@ -1925,11 +1929,80 @@ export default function App() {
         />
       )}
 
+      {showTopicCoach && (
+        <TopicCoachModal
+          profile={profile}
+          onClose={() => setShowTopicCoach(false)}
+          onOpenSettings={() => setShowSettings(true)}
+          onApplyProfile={async ({
+            topics: draftedTopics,
+            mergeAntiInterests,
+            scoutAfter,
+            scoutSteeringHint,
+          }) => {
+            const savedTopics: Topic[] = []
+            let latestTopics = topics
+            let latestSources = sources
+            for (const item of draftedTopics) {
+              const res = await api.saveTopic({
+                name: item.name,
+                description: item.description,
+                keywords: item.keywords,
+                lens: item.lens,
+                weight: item.weight,
+                enabled: true,
+              })
+              savedTopics.push(res.topic)
+              latestTopics = res.topics
+              latestSources = res.sources
+              if (res.stagedSummary) setStagedSummary(res.stagedSummary)
+            }
+            setTopics(latestTopics)
+            setSources(latestSources)
+
+            if (mergeAntiInterests.length > 0) {
+              const existingParts = profile.antiInterestsText
+                .split(/[\n,;]+/)
+                .map((s) => s.trim())
+                .filter(Boolean)
+              const existingLower = new Set(
+                existingParts.map((s) => s.toLowerCase())
+              )
+              const extras = mergeAntiInterests.filter(
+                (s) => !existingLower.has(s.toLowerCase())
+              )
+              if (extras.length > 0) {
+                const nextAnti = [...existingParts, ...extras].join(', ')
+                const profRes = await api.updateProfile({
+                  antiInterestsText: nextAnti,
+                })
+                setProfile(profRes.profile)
+              }
+            }
+
+            invalidateStreamCache()
+            pushToast(
+              `Saved ${savedTopics.length} topic${savedTopics.length === 1 ? '' : 's'} from AI Topic Helper`
+            )
+
+            if (scoutAfter) {
+              setScoutModal({
+                open: true,
+                topicId: savedTopics.length === 1 ? savedTopics[0].id : null,
+                steeringNote: scoutSteeringHint,
+              })
+            }
+            return savedTopics
+          }}
+        />
+      )}
+
       {scoutModal.open && (
         <SourceScoutModal
           profile={profile}
           topics={topics}
           initialTopicId={scoutModal.topicId}
+          initialSteeringNote={scoutModal.steeringNote}
           onClose={() => setScoutModal({ open: false, topicId: null })}
           onOpenSettings={() => setShowSettings(true)}
           onProfileUpdated={(nextProfile) => {
