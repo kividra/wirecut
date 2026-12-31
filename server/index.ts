@@ -37,6 +37,7 @@ import {
   runCrossEncoderBackgroundPass,
   scheduleRecomputeClusterScores,
 } from './pipeline/ranker.ts'
+import { runWebSearchScout } from './pipeline/sourceScout.ts'
 import { buildMultiInterestTasteProfile } from './pipeline/tasteModel.ts'
 import { compileTopicIntent } from './pipeline/topicCompiler.ts'
 import { extractCleanArticleAndDiscussions } from './reader/extractor.ts'
@@ -277,17 +278,19 @@ export function createServerApp(
           provider: z
             .enum([
               'none',
-              'cheaperinference',
+              'openrouter',
+              'perplexity',
               'gemini',
               'openai',
               'anthropic',
-              'openrouter',
+              'cheaperinference',
               'ollama',
             ])
             .optional(),
           apiKey: z.string().max(512).optional(),
           model: z.string().max(160).optional(),
           baseUrl: z.string().max(512).optional(),
+          webSearchEnabled: z.boolean().optional(),
         })
         .optional(),
       embeddingConfig: z
@@ -747,6 +750,140 @@ export function createServerApp(
       probedDomains: disc.probedDomains,
       sources: appDb.listSources(),
       stagedSummary: appDb.getStagedSummary(),
+    })
+  })
+
+  // Deep Web-Search LLM Source Scout + Local Verification Audit
+  app.post('/api/sources/scout', async (c) => {
+    const schema = z.object({
+      topicId: z.string().nullable().optional(),
+      depth: z.enum(['fast', 'deep']).optional(),
+      includeTasteHistory: z.boolean().optional(),
+      steeringNote: z.string().max(400).optional(),
+    })
+    const input = schema.parse(await c.req.json().catch(() => ({})))
+    try {
+      const result = await runWebSearchScout(appDb, input)
+      return c.json(result)
+    } catch (err) {
+      return c.json(
+        {
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Source scouting failed. Check your LLM API key and try again.',
+        },
+        400
+      )
+    }
+  })
+
+  app.post('/api/sources/scout/apply', async (c) => {
+    const schema = z.object({
+      sources: z
+        .array(
+          z.object({
+            connectorType: z.enum([
+              'rss',
+              'hackernews',
+              'lobsters',
+              'reddit',
+              'github',
+              'bluesky',
+              'arxiv',
+            ]),
+            name: z.string().min(1).max(160),
+            urlOrQuery: z.string().min(1).max(600),
+            siteUrl: z.string().max(600).default(''),
+            topicId: z.string().nullable(),
+            status: z.enum(['active', 'trial', 'pinned']).default('active'),
+            scoutMeta: z.object({
+              epistemicRole: z.enum([
+                'primary_practitioner',
+                'research_frontier',
+                'skeptic_contrarian',
+                'artifact_stream',
+              ]),
+              rationale: z.string().max(600),
+              blindspotCovered: z.string().max(300),
+              knownBias: z.string().max(300),
+              verifiedPostsPerMonth: z.number().nullable().optional(),
+              verifiedAvgWords: z.number().nullable().optional(),
+              scoutedForTopics: z.array(z.string().max(140)).max(20).optional(),
+              scoutedAt: z.string().max(64),
+            }),
+          })
+        )
+        .max(30),
+      muteSourceIds: z.array(z.string()).max(30).optional(),
+    })
+
+    const input = schema.parse(await c.req.json())
+
+    // Validate all RSS feed URLs against SSRF guard before mutating DB
+    for (const item of input.sources) {
+      if (item.connectorType === 'rss') {
+        try {
+          await assertSafeOutboundUrl(item.urlOrQuery)
+        } catch (err) {
+          return c.json(
+            {
+              error: `Blocked unsafe feed URL for "${item.name}": ${
+                err instanceof Error ? err.message : 'invalid URL'
+              }`,
+            },
+            400
+          )
+        }
+      }
+    }
+
+    const added: Array<{ id: string; name: string }> = []
+    for (const item of input.sources) {
+      const saved = appDb.upsertSource({
+        connectorType: item.connectorType,
+        name: item.name,
+        urlOrQuery: item.urlOrQuery,
+        siteUrl: item.siteUrl || item.urlOrQuery,
+        topicId: item.topicId,
+        status: item.status,
+        trustScore:
+          item.status === 'pinned'
+            ? 0.9
+            : item.status === 'active'
+            ? 0.76
+            : 0.62,
+        discoveryReason: `AI Web Scout (${item.scoutMeta.epistemicRole.replace('_', ' ')}): ${item.scoutMeta.blindspotCovered}`,
+        scoutMeta: item.scoutMeta,
+        staged: false,
+      })
+      added.push({ id: saved.id, name: saved.name })
+    }
+
+    let mutedCount = 0
+    for (const muteId of input.muteSourceIds ?? []) {
+      const updated = appDb.updateSourceStatus(muteId, 'muted')
+      if (updated) mutedCount += 1
+    }
+
+    if (added.length > 0 && !appDb.syncInProgress) {
+      void syncEngine
+        .runSync({
+          sourceIds: added.map((a) => a.id),
+          staged: false,
+        })
+        .catch((err) => {
+          console.warn('[Wirecut] Scout apply background sync failed:', err)
+        })
+    } else if (mutedCount > 0) {
+      void scheduleRecomputeClusterScores(appDb).catch(() => null)
+    }
+
+    return c.json({
+      addedCount: added.length,
+      mutedCount,
+      syncing: added.length > 0,
+      sources: appDb.listSources(),
     })
   })
 

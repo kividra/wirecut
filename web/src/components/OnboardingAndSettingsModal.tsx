@@ -9,6 +9,7 @@ import type {
   EmbeddingProviderType,
   EmbeddingTextStrategy,
   ExplorationMode,
+  LlmProviderType,
   RankingFeatureKey,
   RankingModelState,
   SignalKind,
@@ -404,6 +405,16 @@ export function SettingsModal({
     profile.embeddingConfig?.textStrategy === 'rich' ? 'rich' : 'concise'
   )
 
+  const [llmProvider, setLlmProvider] = useState<LlmProviderType>(
+    profile.llmConfig?.provider || 'none'
+  )
+  const [llmModel, setLlmModel] = useState(profile.llmConfig?.model || '')
+  const [llmApiKey, setLlmApiKey] = useState(profile.llmConfig?.apiKey || '')
+  const [llmBaseUrl, setLlmBaseUrl] = useState(profile.llmConfig?.baseUrl || '')
+  const [llmWebSearch, setLlmWebSearch] = useState(
+    profile.llmConfig?.webSearchEnabled !== false
+  )
+
   const [syncMinutes, setSyncMinutes] = useState(
     profile.briefingSchedule?.syncIntervalMinutes || 30
   )
@@ -465,6 +476,41 @@ export function SettingsModal({
     if (next === 'ollama') {
       setEmbModel('nomic-embed-text')
       if (!embBaseUrl) setEmbBaseUrl('http://127.0.0.1:11434')
+    }
+  }
+
+  const handleLlmProviderSelect = (next: LlmProviderType) => {
+    setLlmProvider(next)
+    if (next === 'openrouter') {
+      setLlmModel('google/gemini-2.5-flash:online')
+      setLlmBaseUrl('https://openrouter.ai/api/v1')
+      setLlmWebSearch(true)
+    } else if (next === 'perplexity') {
+      setLlmModel('sonar-pro')
+      setLlmBaseUrl('https://api.perplexity.ai')
+      setLlmWebSearch(true)
+    } else if (next === 'gemini') {
+      setLlmModel('gemini-2.5-flash')
+      setLlmBaseUrl('')
+      setLlmWebSearch(true)
+    } else if (next === 'openai') {
+      setLlmModel('gpt-4o-mini')
+      setLlmBaseUrl('')
+      setLlmWebSearch(true)
+    } else if (next === 'anthropic') {
+      setLlmModel('claude-3-5-haiku-latest')
+      setLlmBaseUrl('')
+      setLlmWebSearch(true)
+    } else if (next === 'ollama') {
+      setLlmModel('llama3.2')
+      setLlmBaseUrl('http://127.0.0.1:11434')
+      setLlmWebSearch(false)
+    } else if (next === 'cheaperinference') {
+      setLlmModel('gemini-2.5-flash')
+      setLlmBaseUrl('https://api.cheaperinference.com/v1')
+      setLlmWebSearch(false)
+    } else {
+      setLlmModel('')
     }
   }
 
@@ -530,6 +576,13 @@ export function SettingsModal({
     setSaveError(null)
     try {
       await onSave({
+        llmConfig: {
+          provider: llmProvider,
+          model: llmModel.trim(),
+          apiKey: llmApiKey.trim(),
+          baseUrl: llmBaseUrl.trim() || undefined,
+          webSearchEnabled: llmWebSearch,
+        },
         embeddingConfig: {
           provider: embProvider,
           model: embModel.trim(),
@@ -848,6 +901,153 @@ export function SettingsModal({
               </div>
             </div>
           )}
+
+          <div className="panel-card" style={{ padding: '14px 16px', marginBottom: 4 }}>
+            <span className="field-label label-with-help" style={{ marginBottom: 10 }}>
+              <span>Web-Search Source Scout (Optional LLM API)</span>
+              <HelpTip label="About Web-Search Source Scout">
+                Used only on-demand when you click &ldquo;Scout Profound Sources&rdquo; (pennies per run, $0 during daily reading). Wirecut verifies every suggested feed live locally for liveness, cadence, word depth, and semantic fit.
+              </HelpTip>
+            </span>
+            <div className="form-grid">
+              <div>
+                <label htmlFor="llm-provider-select" className="field-label">
+                  Provider
+                </label>
+                <select
+                  id="llm-provider-select"
+                  className="select-input"
+                  value={llmProvider}
+                  onChange={(e) =>
+                    handleLlmProviderSelect(e.target.value as LlmProviderType)
+                  }
+                >
+                  <option value="none">Disabled (100% Local Wirecut)</option>
+                  <option value="openrouter">
+                    OpenRouter (:online Live Web Search — Recommended)
+                  </option>
+                  <option value="gemini">
+                    Google Gemini API (Native Google Search Grounding)
+                  </option>
+                  <option value="perplexity">
+                    Perplexity API (Sonar Live Web Search)
+                  </option>
+                  <option value="openai">
+                    OpenAI API (Responses Web Search)
+                  </option>
+                  <option value="anthropic">
+                    Anthropic Claude API (Web Search Tool)
+                  </option>
+                  <option value="ollama">
+                    Local Ollama (No Web Search — Model Knowledge + Live Probe)
+                  </option>
+                  <option value="cheaperinference">
+                    Custom OpenAI-Compatible Endpoint
+                  </option>
+                </select>
+              </div>
+
+              {llmProvider !== 'none' && (
+                <div>
+                  <label htmlFor="llm-model-input" className="field-label">
+                    Model
+                  </label>
+                  <input
+                    id="llm-model-input"
+                    className="text-input"
+                    placeholder={
+                      llmProvider === 'openrouter'
+                        ? 'google/gemini-2.5-flash:online or perplexity/sonar-pro'
+                        : llmProvider === 'perplexity'
+                        ? 'sonar-pro or sonar-deep-research'
+                        : llmProvider === 'gemini'
+                        ? 'gemini-2.5-flash'
+                        : llmProvider === 'openai'
+                        ? 'gpt-4o-mini'
+                        : llmProvider === 'anthropic'
+                        ? 'claude-3-5-haiku-latest'
+                        : 'llama3.2'
+                    }
+                    value={llmModel}
+                    onChange={(e) => setLlmModel(e.target.value)}
+                  />
+                </div>
+              )}
+
+              {llmProvider !== 'none' && llmProvider !== 'ollama' && (
+                <div>
+                  <label htmlFor="llm-apikey-input" className="field-label">
+                    API Key (stored locally in your SQLite DB)
+                  </label>
+                  <input
+                    id="llm-apikey-input"
+                    type="password"
+                    className="text-input"
+                    placeholder={
+                      llmProvider === 'openrouter'
+                        ? 'sk-or-...'
+                        : llmProvider === 'perplexity'
+                        ? 'pplx-...'
+                        : llmProvider === 'gemini'
+                        ? 'AIza...'
+                        : 'sk-...'
+                    }
+                    value={llmApiKey}
+                    onChange={(e) => setLlmApiKey(e.target.value)}
+                  />
+                </div>
+              )}
+
+              {(llmProvider === 'openrouter' ||
+                llmProvider === 'ollama' ||
+                llmProvider === 'cheaperinference') && (
+                <div>
+                  <label htmlFor="llm-baseurl-input" className="field-label">
+                    Base URL (optional)
+                  </label>
+                  <input
+                    id="llm-baseurl-input"
+                    className="text-input"
+                    placeholder={
+                      llmProvider === 'ollama'
+                        ? 'http://127.0.0.1:11434'
+                        : 'https://openrouter.ai/api/v1'
+                    }
+                    value={llmBaseUrl}
+                    onChange={(e) => setLlmBaseUrl(e.target.value)}
+                  />
+                </div>
+              )}
+            </div>
+
+            {(llmProvider === 'openrouter' ||
+              llmProvider === 'perplexity' ||
+              llmProvider === 'gemini' ||
+              llmProvider === 'openai' ||
+              llmProvider === 'anthropic') && (
+              <label
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 8,
+                  marginTop: 10,
+                  fontSize: '0.8rem',
+                  color: 'var(--ink-secondary)',
+                  cursor: 'pointer',
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={llmWebSearch}
+                  onChange={(e) => setLlmWebSearch(e.target.checked)}
+                />
+                <span>
+                  Enable live web search grounding when scouting profound
+                  sources
+                </span>
+              </label>
+            )}
+          </div>
 
           <div className="panel-card" style={{ padding: '14px 16px', marginBottom: 4 }}>
             <span className="field-label label-with-help" style={{ marginBottom: 10 }}>

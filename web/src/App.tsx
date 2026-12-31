@@ -37,6 +37,7 @@ import {
   SettingsModal,
 } from './components/OnboardingAndSettingsModal.tsx'
 import { ReaderDrawer } from './components/ReaderDrawer.tsx'
+import { SourceScoutModal } from './components/SourceScoutModal.tsx'
 import { SourcesManagerView } from './components/SourcesManagerView.tsx'
 import { StoryCard } from './components/StoryCard.tsx'
 import {
@@ -106,6 +107,10 @@ export default function App() {
   const [syncing, setSyncing] = useState(false)
   const [showSettings, setShowSettings] = useState(false)
   const [showShortcuts, setShowShortcuts] = useState(false)
+  const [scoutModal, setScoutModal] = useState<{
+    open: boolean
+    topicId: string | null
+  }>({ open: false, topicId: null })
   const [embeddingStatus, setEmbeddingStatus] =
     useState<EmbeddingRuntimeStatus>({ state: 'idle', model: null })
   const [toasts, setToasts] = useState<ToastItem[]>([])
@@ -1720,6 +1725,9 @@ export default function App() {
                 setProfile(res.profile)
                 invalidateStreamCache()
               }}
+              onScoutTopic={(topicId) =>
+                setScoutModal({ open: true, topicId })
+              }
             />
           </div>
         )}
@@ -1729,6 +1737,7 @@ export default function App() {
             <SourcesManagerView
               sources={sources}
               topics={topics}
+              onOpenScout={() => setScoutModal({ open: true, topicId: null })}
               onSourcesChanged={(nextSources) => {
                 setSources(nextSources)
                 if (
@@ -1912,6 +1921,29 @@ export default function App() {
             if (activeView === 'stream' || activeView === 'saved') {
               await loadStream()
             }
+          }}
+        />
+      )}
+
+      {scoutModal.open && (
+        <SourceScoutModal
+          profile={profile}
+          topics={topics}
+          initialTopicId={scoutModal.topicId}
+          onClose={() => setScoutModal({ open: false, topicId: null })}
+          onOpenSettings={() => setShowSettings(true)}
+          onSourcesApplied={(nextSources, { addedCount, mutedCount }) => {
+            setSources(nextSources)
+            invalidateStreamCache()
+            const parts = [
+              `Added ${addedCount} verified source${addedCount === 1 ? '' : 's'} (syncing now)`,
+            ]
+            if (mutedCount > 0) {
+              parts.push(
+                `muted ${mutedCount} broad firehose${mutedCount === 1 ? '' : 's'}`
+              )
+            }
+            pushToast(parts.join(' · '))
           }}
         />
       )}

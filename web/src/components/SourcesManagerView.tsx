@@ -1,6 +1,7 @@
 import {
   Compass,
   Download,
+  Globe,
   Pin,
   Plus,
   RotateCcw,
@@ -14,22 +15,32 @@ import type {
   ConnectorType,
   DiscoveredFeedCandidate,
   Source,
+  SourceEpistemicRole,
   SourceStatus,
   Topic,
 } from '@shared/types.ts'
 import { api } from '../api.ts'
 import { formatRelativeTime } from '../utils.ts'
 
+const SCOUT_ROLE_LABELS: Record<SourceEpistemicRole, string> = {
+  primary_practitioner: 'Primary Practitioner',
+  research_frontier: 'Research Frontier',
+  skeptic_contrarian: 'Skeptic / Contrarian',
+  artifact_stream: 'Artifact Stream',
+}
+
 interface SourcesManagerViewProps {
   sources: Source[]
   topics: Topic[]
   onSourcesChanged: (sources: Source[]) => void
+  onOpenScout?: () => void
 }
 
 export function SourcesManagerView({
   sources,
   topics,
   onSourcesChanged,
+  onOpenScout,
 }: SourcesManagerViewProps) {
   const [statusFilter, setStatusFilter] = useState<'all' | SourceStatus>('all')
   const [discoverUrl, setDiscoverUrl] = useState('')
@@ -336,16 +347,30 @@ export function SourcesManagerView({
                 queries, and probes top link-graph blogs.
               </p>
             </div>
-            <button
-              id="run-auto-discover-btn"
-              type="button"
-              className="btn btn-primary btn-sm"
-              disabled={autoDiscovering}
-              onClick={() => void handleAutoDiscoverNow()}
-            >
-              <Sparkles size={13} />
-              <span>{autoDiscovering ? 'Discovering…' : 'Discover Now'}</span>
-            </button>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              {onOpenScout && (
+                <button
+                  id="open-web-scout-btn"
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  onClick={onOpenScout}
+                  title="Use a web-search LLM to find profound primary blogs, labs, critics, Bluesky accounts, and GitHub repos across your topics"
+                >
+                  <Globe size={13} />
+                  <span>Scout Profound Sources</span>
+                </button>
+              )}
+              <button
+                id="run-auto-discover-btn"
+                type="button"
+                className={`btn btn-sm ${onOpenScout ? '' : 'btn-primary'}`}
+                disabled={autoDiscovering}
+                onClick={() => void handleAutoDiscoverNow()}
+              >
+                <Sparkles size={13} />
+                <span>{autoDiscovering ? 'Discovering…' : 'Local Discover'}</span>
+              </button>
+            </div>
           </div>
           {autoDiscoverMsg && (
             <p
@@ -597,7 +622,36 @@ export function SourcesManagerView({
                   </span>
                   <strong>{s.name}</strong>
                   <span className="kbd-hint">{s.connectorType}</span>
+                  {s.scoutMeta && (
+                    <span
+                      className="kbd-hint"
+                      title={`${s.scoutMeta.rationale}\nBias: ${s.scoutMeta.knownBias}`}
+                      style={{
+                        borderColor: 'var(--accent-primary)',
+                        color: 'var(--accent-primary)',
+                      }}
+                    >
+                      {SCOUT_ROLE_LABELS[s.scoutMeta.epistemicRole]}
+                    </span>
+                  )}
                 </div>
+                {s.scoutMeta && (
+                  <div
+                    style={{
+                      fontSize: '0.77rem',
+                      color: 'var(--ink-secondary)',
+                      marginBottom: 4,
+                    }}
+                  >
+                    {s.scoutMeta.blindspotCovered}
+                    {s.scoutMeta.verifiedPostsPerMonth
+                      ? ` · ~${s.scoutMeta.verifiedPostsPerMonth}/mo`
+                      : ''}
+                    {s.scoutMeta.verifiedAvgWords
+                      ? ` · ~${s.scoutMeta.verifiedAvgWords}w`
+                      : ''}
+                  </div>
+                )}
                 <div
                   style={{
                     fontFamily: 'var(--font-mono)',

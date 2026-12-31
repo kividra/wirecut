@@ -2295,4 +2295,408 @@ describe('Wirecut Core Pipeline & API', () => {
       appDb.db.close()
     }
   }, 15000)
+
+  it('builds live web-search payloads across OpenRouter, Gemini, Perplexity, OpenAI, and Anthropic and resolves Bluesky/ArXiv feeds', async () => {
+    const { buildWebSearchRequest } = await import('../server/llm/adapter.ts')
+    const { discoverFeedsFromUrl } = await import('../server/connectors/rss.ts')
+
+    const orReq = buildWebSearchRequest(
+      {
+        provider: 'openrouter',
+        apiKey: 'sk-or-test-key',
+        model: 'google/gemini-2.5-flash',
+        webSearchEnabled: true,
+      },
+      'sys',
+      'usr'
+    )
+    expect(orReq.usedWebSearch).toBe(true)
+    expect(orReq.model).toBe('google/gemini-2.5-flash:online')
+
+    const gemReq = buildWebSearchRequest(
+      {
+        provider: 'gemini',
+        apiKey: 'AIza-test-key',
+        model: 'gemini-2.5-flash',
+        webSearchEnabled: true,
+      },
+      'sys',
+      'usr'
+    )
+    expect(gemReq.usedWebSearch).toBe(true)
+    expect(gemReq.parser).toBe('gemini_native')
+    expect(gemReq.endpoint).toContain(':generateContent')
+    expect(gemReq.headers['x-goog-api-key']).toBe('AIza-test-key')
+    expect(gemReq.body.tools).toEqual([{ google_search: {} }])
+
+    const pplxReq = buildWebSearchRequest(
+      {
+        provider: 'perplexity',
+        apiKey: 'pplx-test-key',
+        model: 'sonar-pro',
+        webSearchEnabled: true,
+      },
+      'sys',
+      'usr'
+    )
+    expect(pplxReq.usedWebSearch).toBe(true)
+    expect(pplxReq.endpoint).toBe('https://api.perplexity.ai/chat/completions')
+
+    const oaiReq = buildWebSearchRequest(
+      {
+        provider: 'openai',
+        apiKey: 'sk-test-key',
+        model: 'gpt-4o-mini',
+        webSearchEnabled: true,
+      },
+      'sys',
+      'usr'
+    )
+    expect(oaiReq.parser).toBe('openai_responses')
+    expect(oaiReq.endpoint).toBe('https://api.openai.com/v1/responses')
+
+    const antReq = buildWebSearchRequest(
+      {
+        provider: 'anthropic',
+        apiKey: 'sk-ant-test-key',
+        model: 'claude-3-5-haiku-latest',
+        webSearchEnabled: true,
+      },
+      'sys',
+      'usr'
+    )
+    expect(antReq.parser).toBe('anthropic')
+    expect(antReq.usedWebSearch).toBe(true)
+    expect(Array.isArray(antReq.body.tools)).toBe(true)
+
+    const ollamaReq = buildWebSearchRequest(
+      { provider: 'ollama', apiKey: '', model: 'llama3.2' },
+      'sys',
+      'usr'
+    )
+    expect(ollamaReq.usedWebSearch).toBe(false)
+
+    // Protocol auto-discovery for Bluesky profiles & ArXiv categories
+    const bsky = await discoverFeedsFromUrl(
+      'https://bsky.app/profile/danluu.bsky.social'
+    )
+    expect(bsky).toHaveLength(1)
+    expect(bsky[0].connectorType).toBe('bluesky')
+    expect(bsky[0].urlOrQuery).toBe('actors:danluu.bsky.social')
+
+    const arxiv = await discoverFeedsFromUrl(
+      'https://arxiv.org/list/cs.DB/recent'
+    )
+    expect(arxiv).toHaveLength(1)
+    expect(arxiv[0].connectorType).toBe('arxiv')
+    expect(arxiv[0].urlOrQuery).toBe('cs.DB')
+  })
+
+  it('runs Deep 2-Pass Source Scout using explicit taste history, blocks pop-tech mills, and identifies broad firehoses', async () => {
+    const { buildScoutContext, runWebSearchScout, verifyAndAuditScoutCandidate } =
+      await import('../server/pipeline/sourceScout.ts')
+    const appDb = new AppDatabase(':memory:')
+    try {
+      for (const t of appDb.listTopics()) appDb.deleteTopic(t.id)
+      const topic = appDb.upsertTopic({
+        name: 'Distributed Storage & Databases',
+        description: 'SQLite, Postgres, LSM trees, io_uring, Raft',
+        keywords: ['SQLite', 'Postgres', 'LSM', 'io_uring', 'Raft'],
+        lens: 'engineer',
+        enabled: true,
+      })
+
+      const hnFirehose = appDb.upsertSource({
+        connectorType: 'hackernews',
+        name: 'HN Search: storage',
+        urlOrQuery: 'search:storage',
+        siteUrl: 'https://hn.algolia.com/?q=storage',
+        topicId: topic.id,
+        status: 'active',
+      })
+      const existingBlog = appDb.upsertSource({
+        connectorType: 'rss',
+        name: 'Existing Blog',
+        urlOrQuery: 'https://existing.example.org/feed.xml',
+        siteUrl: 'https://existing.example.org',
+        topicId: topic.id,
+        status: 'active',
+      })
+
+      // Record explicit positive & negative feedback to test altitude calibration
+      ingestSourceItems(appDb, existingBlog, [
+        {
+          externalId: 'pos-1',
+          url: 'https://existing.example.org/io-uring-internals',
+          title: 'Deep Dive into Linux io_uring Direct I/O Queues',
+          snippet: 'Kernel ring buffers and NVMe storage engine latency.',
+          publishedAt: new Date().toISOString(),
+        },
+        {
+          externalId: 'neg-1',
+          url: 'https://existing.example.org/top-10-ai-hype',
+          title: '10 Ways AI Will Replace Every Database Admin Tomorrow',
+          snippet: 'Generic marketing predictions.',
+          publishedAt: new Date().toISOString(),
+        },
+      ])
+      const clusters = appDb.queryClusters({ includeGated: true })
+      const posCluster = clusters.find((c) =>
+        c.representativeTitle.includes('io_uring')
+      )!
+      const negCluster = clusters.find((c) =>
+        c.representativeTitle.includes('10 Ways')
+      )!
+      appDb.recordClusterInteraction(posCluster.id, { feedback: 1 })
+      appDb.recordClusterInteraction(negCluster.id, { feedback: -1 })
+
+      // Context respects includeTasteHistory flag
+      const ctxWithTaste = buildScoutContext(appDb, {
+        topicId: topic.id,
+        includeTasteHistory: true,
+      })
+      expect(ctxWithTaste.usedTasteHistory).toBe(true)
+      expect(ctxWithTaste.positiveFeedback[0]?.title).toContain('io_uring')
+      expect(ctxWithTaste.negativeFeedback[0]?.title).toContain('10 Ways')
+
+      const ctxNoTaste = buildScoutContext(appDb, {
+        topicId: topic.id,
+        includeTasteHistory: false,
+      })
+      expect(ctxNoTaste.usedTasteHistory).toBe(false)
+      expect(ctxNoTaste.positiveFeedback).toHaveLength(0)
+
+      // Configure search-capable provider in profile
+      appDb.updateProfile({
+        llmConfig: {
+          provider: 'openrouter',
+          apiKey: 'sk-or-test-123456',
+          model: 'google/gemini-2.5-flash:online',
+          webSearchEnabled: true,
+        },
+      })
+
+      let llmCalls = 0
+      const mockCallLlm = async () => {
+        llmCalls += 1
+        if (llmCalls === 1) {
+          return {
+            usedWebSearch: true,
+            model: 'google/gemini-2.5-flash:online',
+            citations: ['https://techcrunch.com', 'https://use-the-index-luke.com'],
+            text: JSON.stringify({
+              blindspotSummary:
+                'Missing independent database internals practitioners and skeptical benchmarkers.',
+              anchorMinds: ['Markus Winand (use-the-index-luke.com)'],
+              candidates: [
+                {
+                  name: 'TechCrunch Databases',
+                  authorOrOrg: 'TechCrunch',
+                  siteUrl: 'https://techcrunch.com/databases',
+                  epistemicRole: 'primary_practitioner',
+                  rationale: 'Covers startup announcements.',
+                  blindspotCovered: 'News',
+                  knownBias: 'PR-heavy',
+                  scope: 'topic',
+                  targetTopicName: topic.name,
+                },
+                {
+                  name: 'Use The Index, Luke',
+                  authorOrOrg: 'Markus Winand',
+                  siteUrl: 'https://use-the-index-luke.com',
+                  feedUrl: 'https://use-the-index-luke.com/blog/feed',
+                  connectorHint: 'rss',
+                  epistemicRole: 'primary_practitioner',
+                  rationale: 'Primary SQL indexing & B-Tree internals reference.',
+                  blindspotCovered: 'Deep SQL query planner internals',
+                  knownBias: 'Focused on relational SQL engines.',
+                  scope: 'topic',
+                  targetTopicName: topic.name,
+                },
+              ],
+            }),
+          }
+        }
+        return {
+          usedWebSearch: true,
+          model: 'google/gemini-2.5-flash:online',
+          citations: [],
+          text: JSON.stringify({
+            candidates: [
+              {
+                name: 'Phil Eaton Notes',
+                authorOrOrg: 'Phil Eaton',
+                siteUrl: 'https://notes.eatonphil.com',
+                feedUrl: 'https://notes.eatonphil.com/rss.xml',
+                connectorHint: 'rss',
+                epistemicRole: 'skeptic_contrarian',
+                rationale: 'First-hand storage engine implementations & peer interviews.',
+                blindspotCovered: 'Hands-on storage engine internals & skepticism',
+                knownBias: 'Systems-heavy engineering focus.',
+                scope: 'global',
+                targetTopicName: topic.name,
+              },
+            ],
+          }),
+        }
+      }
+
+      const scoutRes = await runWebSearchScout(
+        appDb,
+        { topicId: topic.id, depth: 'deep', includeTasteHistory: true },
+        {
+          callLlm: mockCallLlm,
+          verifyCandidate: async (db, raw, ctx, existingKeys, existingHosts, topicVecs, antiVec) => {
+            // Let blocked news mills run through real verifier to confirm hard blocklist
+            if (raw.siteUrl.includes('techcrunch.com')) {
+              return verifyAndAuditScoutCandidate(
+                db,
+                raw,
+                ctx,
+                existingKeys,
+                existingHosts,
+                topicVecs,
+                antiVec
+              )
+            }
+            return {
+              id: `ver-${raw.name}`,
+              name: raw.name,
+              authorOrOrg: raw.authorOrOrg || raw.name,
+              connectorType: 'rss',
+              urlOrQuery: raw.feedUrl || raw.siteUrl,
+              siteUrl: raw.siteUrl,
+              epistemicRole: raw.epistemicRole,
+              rationale: raw.rationale,
+              blindspotCovered: raw.blindspotCovered,
+              knownBias: raw.knownBias,
+              recommendedScope: raw.scope,
+              recommendedTopicId: raw.scope === 'global' ? null : topic.id,
+              recommendedTopicName: raw.scope === 'global' ? null : topic.name,
+              status: 'verified',
+              verifiedPostsPerMonth: 2.4,
+              daysSinceLatestPost: 5,
+              verifiedAvgWords: 2100,
+              sampleTitles: ['Sample Deep Storage Post'],
+              semanticAlignment: 0.74,
+              antiInterestWarning: null,
+            }
+          },
+        }
+      )
+
+      expect(llmCalls).toBe(2)
+      expect(scoutRes.usedWebSearch).toBe(true)
+      expect(scoutRes.verified).toHaveLength(2)
+      expect(scoutRes.discarded).toHaveLength(1)
+      expect(scoutRes.discarded[0].status).toBe('rejected_low_quality')
+      expect(scoutRes.discarded[0].rejectionReason).toContain('techcrunch.com')
+      expect(
+        scoutRes.broadFirehoses.some((f) => f.sourceId === hnFirehose.id)
+      ).toBe(true)
+    } finally {
+      appDb.db.close()
+    }
+  })
+
+  it('applies scouted sources via POST /api/sources/scout/apply with scoutMeta, soft topic scoping, and optional firehose muting', async () => {
+    const appDb = new AppDatabase(':memory:')
+    const { app, syncEngine } = createServerApp(appDb)
+    try {
+      for (const t of appDb.listTopics()) appDb.deleteTopic(t.id)
+      const topic = appDb.upsertTopic({
+        name: 'Distributed Databases',
+        description: 'Storage engines and consensus',
+        keywords: ['Storage', 'Consensus'],
+        enabled: true,
+      })
+      const firehose = appDb.upsertSource({
+        connectorType: 'hackernews',
+        name: 'HN Search: Consensus',
+        urlOrQuery: 'search:Consensus',
+        siteUrl: 'https://hn.algolia.com/?q=Consensus',
+        topicId: topic.id,
+        status: 'active',
+      })
+
+      const applyRes = await app.request('/api/sources/scout/apply', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sources: [
+            {
+              connectorType: 'bluesky',
+              name: 'Specialist Researcher',
+              urlOrQuery: 'actors:specialist.bsky.social',
+              siteUrl: 'https://bsky.app/profile/specialist.bsky.social',
+              topicId: topic.id,
+              status: 'active',
+              scoutMeta: {
+                epistemicRole: 'research_frontier',
+                rationale: 'Publishes primary distributed consensus proofs.',
+                blindspotCovered: 'Formal verification angle',
+                knownBias: 'Theory-leaning',
+                verifiedPostsPerMonth: 4,
+                scoutedForTopics: [topic.name],
+                scoutedAt: new Date().toISOString(),
+              },
+            },
+            {
+              connectorType: 'bluesky',
+              name: 'Polymath Engineer',
+              urlOrQuery: 'actors:polymath.bsky.social',
+              siteUrl: 'https://bsky.app/profile/polymath.bsky.social',
+              topicId: null,
+              status: 'active',
+              scoutMeta: {
+                epistemicRole: 'skeptic_contrarian',
+                rationale: 'Writes cross-domain systems & hardware critiques.',
+                blindspotCovered: 'Cross-domain skepticism',
+                knownBias: 'Critical of cloud lock-in',
+                verifiedPostsPerMonth: 2,
+                scoutedForTopics: [topic.name],
+                scoutedAt: new Date().toISOString(),
+              },
+            },
+          ],
+          muteSourceIds: [firehose.id],
+        }),
+      })
+
+      expect(applyRes.status).toBe(200)
+      const json = (await applyRes.json()) as {
+        addedCount: number
+        mutedCount: number
+        sources: StoryCluster[]
+      }
+      expect(json.addedCount).toBe(2)
+      expect(json.mutedCount).toBe(1)
+
+      const savedSpecialist = appDb
+        .listSources()
+        .find((s) => s.name === 'Specialist Researcher')!
+      const savedPolymath = appDb
+        .listSources()
+        .find((s) => s.name === 'Polymath Engineer')!
+      const mutedFirehose = appDb.getSourceById(firehose.id)!
+
+      expect(savedSpecialist.scoutMeta?.epistemicRole).toBe('research_frontier')
+      expect(savedSpecialist.topicId).toBe(topic.id)
+      expect(savedPolymath.topicId).toBeNull()
+      expect(mutedFirehose.status).toBe('muted')
+
+      // Soft topic scoping check: deleting the topic removes unengaged topic-scoped specialist
+      // while preserving the cross-topic (topicId: null) polymath source!
+      appDb.deleteTopic(topic.id)
+      expect(
+        appDb.listSources().some((s) => s.name === 'Specialist Researcher')
+      ).toBe(false)
+      expect(
+        appDb.listSources().some((s) => s.name === 'Polymath Engineer')
+      ).toBe(true)
+    } finally {
+      syncEngine.stop()
+      appDb.db.close()
+    }
+  })
 })

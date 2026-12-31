@@ -14,6 +14,7 @@ import type {
   ResolvedReaderLens,
   SignalBadge,
   Source,
+  SourceScoutMeta,
   SourceStats,
   SourceStatus,
   StagedSummary,
@@ -277,6 +278,7 @@ export class AppDatabase {
     this.ensureColumn('topics', 'lens', "TEXT NOT NULL DEFAULT 'auto'")
     this.ensureColumn('topics', 'content_mix_json', 'TEXT')
     this.ensureColumn('sources', 'discovery_reason', 'TEXT')
+    this.ensureColumn('sources', 'scout_meta_json', 'TEXT')
     this.ensureColumn('sources', 'staged', 'INTEGER NOT NULL DEFAULT 0')
     this.ensureColumn('clusters', 'semantic_score', 'REAL NOT NULL DEFAULT 0')
     this.ensureColumn('clusters', 'is_gated', 'INTEGER NOT NULL DEFAULT 0')
@@ -1440,6 +1442,7 @@ export class AppDatabase {
     status?: SourceStatus
     trustScore?: number
     discoveryReason?: string | null
+    scoutMeta?: SourceScoutMeta | null
     staged?: boolean
   }): Source {
     const existing = this.db
@@ -1450,6 +1453,13 @@ export class AppDatabase {
       | Record<string, unknown>
       | undefined
 
+    const scoutMetaJson =
+      input.scoutMeta !== undefined
+        ? input.scoutMeta
+          ? JSON.stringify(input.scoutMeta)
+          : null
+        : undefined
+
     if (existing) {
       const id = String(existing.id)
       const nextStaged =
@@ -1458,22 +1468,36 @@ export class AppDatabase {
             ? 1
             : 0
           : Number(existing.staged ?? 0)
+      const nextTopicId =
+        input.topicId !== undefined
+          ? input.topicId
+          : existing.topic_id
+          ? String(existing.topic_id)
+          : null
+      const nextScoutMetaJson =
+        scoutMetaJson !== undefined
+          ? scoutMetaJson
+          : existing.scout_meta_json
+          ? String(existing.scout_meta_json)
+          : null
       this.db
         .prepare(
           `UPDATE sources SET
-            name = ?, site_url = ?, topic_id = COALESCE(?, topic_id),
+            name = ?, site_url = ?, topic_id = ?,
             status = COALESCE(?, status), trust_score = COALESCE(?, trust_score),
             discovery_reason = COALESCE(?, discovery_reason),
+            scout_meta_json = ?,
             staged = ?
            WHERE id = ?`
         )
         .run(
           input.name,
           input.siteUrl,
-          input.topicId ?? null,
+          nextTopicId,
           input.status ?? null,
           input.trustScore ?? null,
           input.discoveryReason ?? null,
+          nextScoutMetaJson,
           nextStaged,
           id
         )
@@ -1498,8 +1522,8 @@ export class AppDatabase {
       .prepare(
         `INSERT INTO sources (
           id, connector_type, name, url_or_query, site_url, topic_id,
-          status, trust_score, discovery_reason, staged, stats_json, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          status, trust_score, discovery_reason, scout_meta_json, staged, stats_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         id,
@@ -1511,6 +1535,7 @@ export class AppDatabase {
         status,
         trustScore,
         input.discoveryReason ?? null,
+        scoutMetaJson ?? null,
         input.staged ? 1 : 0,
         JSON.stringify(initialStats),
         new Date().toISOString()
@@ -2506,7 +2531,83 @@ export class AppDatabase {
       .run(host.toLowerCase(), outcome, new Date().toISOString())
   }
 
+  public getScoutFeedbackContext(topicIds?: string[]): {
+    positive: Array<{ title: string; domain: string; topicName: string | null }>
+    negative: Array<{ title: string; domain: string }>
+  } {
+    const extractDomain = (url: string): string => {
+      try {
+        return new URL(url).hostname.replace(/^www\./, '').toLowerCase()
+      } catch {
+        return ''
+      }
+    }
+
+    const posRows = this.db
+      .prepare(
+        `SELECT c.representative_title, c.canonical_url, c.primary_topic_id, t.name AS topic_name
+         FROM clusters c
+         LEFT JOIN topics t ON t.id = c.primary_topic_id
+         WHERE c.feedback = 1 OR c.saved_at IS NOT NULL
+         ORDER BY COALESCE(c.feedback_at, c.saved_at, c.published_at) DESC
+         LIMIT 40`
+      )
+      .all() as Array<{
+      representative_title: string
+      canonical_url: string
+      primary_topic_id: string | null
+      topic_name: string | null
+    }>
+
+    const targetSet =
+      topicIds && topicIds.length > 0 ? new Set(topicIds) : null
+    const prioritizedPos = targetSet
+      ? [
+          ...posRows.filter(
+            (r) => r.primary_topic_id && targetSet.has(r.primary_topic_id)
+          ),
+          ...posRows.filter(
+            (r) => !r.primary_topic_id || !targetSet.has(r.primary_topic_id)
+          ),
+        ]
+      : posRows
+
+    const positive = prioritizedPos.slice(0, 15).map((r) => ({
+      title: String(r.representative_title).slice(0, 140),
+      domain: extractDomain(String(r.canonical_url ?? '')),
+      topicName: r.topic_name ? String(r.topic_name) : null,
+    }))
+
+    const negRows = this.db
+      .prepare(
+        `SELECT representative_title, canonical_url
+         FROM clusters
+         WHERE feedback = -1
+         ORDER BY COALESCE(feedback_at, published_at) DESC
+         LIMIT 10`
+      )
+      .all() as Array<{
+      representative_title: string
+      canonical_url: string
+    }>
+
+    const negative = negRows.map((r) => ({
+      title: String(r.representative_title).slice(0, 140),
+      domain: extractDomain(String(r.canonical_url ?? '')),
+    }))
+
+    return { positive, negative }
+  }
+
   private mapSourceRow(r: Record<string, unknown>): Source {
+    let scoutMeta: SourceScoutMeta | null = null
+    if (r.scout_meta_json) {
+      try {
+        scoutMeta = JSON.parse(String(r.scout_meta_json)) as SourceScoutMeta
+      } catch {
+        scoutMeta = null
+      }
+    }
     return {
       id: String(r.id),
       connectorType: String(r.connector_type) as ConnectorType,
@@ -2517,6 +2618,7 @@ export class AppDatabase {
       status: String(r.status) as SourceStatus,
       trustScore: Number(r.trust_score),
       discoveryReason: r.discovery_reason ? String(r.discovery_reason) : null,
+      scoutMeta,
       staged: Boolean(r.staged),
       etag: r.etag ? String(r.etag) : null,
       lastModified: r.last_modified ? String(r.last_modified) : null,

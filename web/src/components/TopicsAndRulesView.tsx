@@ -1,4 +1,4 @@
-import { Check, Palette, Plus, ShieldAlert, SlidersHorizontal, Trash2 } from 'lucide-react'
+import { Check, Globe, Palette, Plus, ShieldAlert, SlidersHorizontal, Trash2 } from 'lucide-react'
 import { useState } from 'react'
 import {
   ALL_CONTENT_KINDS,
@@ -52,6 +52,7 @@ interface TopicsAndRulesViewProps {
     antiInterestsText: string,
     mutedTerms: string[]
   ) => Promise<void>
+  onScoutTopic?: (topicId: string) => void
 }
 
 function TopicColorPicker({
@@ -123,6 +124,7 @@ export function TopicsAndRulesView({
   onUpdateTopicColor,
   onDeleteTopic,
   onSaveAntiInterests,
+  onScoutTopic,
 }: TopicsAndRulesViewProps) {
   const [name, setName] = useState('')
   const [description, setDescription] = useState('')
@@ -570,6 +572,17 @@ export function TopicsAndRulesView({
                       </option>
                     ))}
                   </select>
+                  {onScoutTopic && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => onScoutTopic(t.id)}
+                      title="Use live web search (LLM API) to scout profound primary blogs, labs, critics, and feeds for this topic"
+                    >
+                      <Globe size={14} />
+                      <span>Scout</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     className={`btn btn-ghost btn-sm ${mixOpen ? 'active' : ''}`}

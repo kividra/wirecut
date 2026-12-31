@@ -7,6 +7,9 @@ import type {
   FeedbackValue,
   RankingModelState,
   ReaderLens,
+  ScoutApplyRequest,
+  ScoutRequest,
+  ScoutRunResponse,
   Source,
   SourceStatus,
   StagedSummary,
@@ -124,6 +127,23 @@ export const api = {
       sources: Source[]
       stagedSummary: StagedSummary
     }>('/api/sources/discover-auto', { method: 'POST' }),
+
+  scoutSources: (req: ScoutRequest) =>
+    jsonRequest<ScoutRunResponse>('/api/sources/scout', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    }),
+
+  applyScoutedSources: (req: ScoutApplyRequest) =>
+    jsonRequest<{
+      addedCount: number
+      mutedCount: number
+      syncing: boolean
+      sources: Source[]
+    }>('/api/sources/scout/apply', {
+      method: 'POST',
+      body: JSON.stringify(req),
+    }),
 
   fetchStream: (params: {
     topicId?: string

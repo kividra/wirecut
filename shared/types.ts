@@ -13,11 +13,12 @@ export type FeedbackValue = -1 | 0 | 1
 
 export type LlmProviderType =
   | 'none'
-  | 'cheaperinference'
+  | 'openrouter'
+  | 'perplexity'
   | 'gemini'
   | 'openai'
   | 'anthropic'
-  | 'openrouter'
+  | 'cheaperinference'
   | 'ollama'
 
 export type EmbeddingProviderType =
@@ -35,6 +36,7 @@ export interface LlmConfig {
   apiKey: string
   model: string
   baseUrl?: string
+  webSearchEnabled?: boolean
 }
 
 export interface EmbeddingConfig {
@@ -144,6 +146,23 @@ export interface SourceStats {
   lastError?: string
 }
 
+export type SourceEpistemicRole =
+  | 'primary_practitioner'
+  | 'research_frontier'
+  | 'skeptic_contrarian'
+  | 'artifact_stream'
+
+export interface SourceScoutMeta {
+  epistemicRole: SourceEpistemicRole
+  rationale: string
+  blindspotCovered: string
+  knownBias: string
+  verifiedPostsPerMonth?: number | null
+  verifiedAvgWords?: number | null
+  scoutedForTopics?: string[]
+  scoutedAt: string
+}
+
 export interface Source {
   id: string
   connectorType: ConnectorType
@@ -154,6 +173,7 @@ export interface Source {
   status: SourceStatus
   trustScore: number
   discoveryReason: string | null
+  scoutMeta?: SourceScoutMeta | null
   staged: boolean
   etag: string | null
   lastModified: string | null
@@ -271,4 +291,86 @@ export interface RankingModelState {
   crossEncoderModel: string
   interestClusterCount?: number
   updatedAt: string | null
+}
+
+export type ScoutDepth = 'fast' | 'deep'
+
+export interface ScoutRequest {
+  /** Target a specific topic ID, or omit/null to scout across all enabled topics */
+  topicId?: string | null
+  depth?: ScoutDepth
+  includeTasteHistory?: boolean
+  steeringNote?: string
+}
+
+export type ScoutCandidateStatus =
+  | 'verified'
+  | 'unreachable'
+  | 'duplicate'
+  | 'rejected_low_quality'
+
+export interface ScoutCandidateResult {
+  id: string
+  name: string
+  authorOrOrg: string
+  connectorType: ConnectorType
+  urlOrQuery: string
+  siteUrl: string
+  epistemicRole: SourceEpistemicRole
+  rationale: string
+  blindspotCovered: string
+  knownBias: string
+  recommendedScope: 'topic' | 'global'
+  recommendedTopicId: string | null
+  recommendedTopicName: string | null
+  status: ScoutCandidateStatus
+  rejectionReason?: string | null
+  verifiedPostsPerMonth?: number | null
+  daysSinceLatestPost?: number | null
+  verifiedAvgWords?: number | null
+  sampleTitles: string[]
+  semanticAlignment?: number | null
+  antiInterestWarning?: string | null
+}
+
+export interface ScoutBroadFirehoseHint {
+  sourceId: string
+  name: string
+  connectorType: ConnectorType
+  urlOrQuery: string
+}
+
+export interface ScoutRunResponse {
+  provider: LlmProviderType
+  model: string
+  usedWebSearch: boolean
+  depth: ScoutDepth
+  contextSummary: {
+    topicNames: string[]
+    existingSourceCount: number
+    mutedSourceCount: number
+    positiveSampleCount: number
+    negativeSampleCount: number
+    usedTasteHistory: boolean
+  }
+  blindspotSummary: string
+  verified: ScoutCandidateResult[]
+  discarded: ScoutCandidateResult[]
+  broadFirehoses: ScoutBroadFirehoseHint[]
+  durationMs: number
+}
+
+export interface ScoutApplyItem {
+  connectorType: ConnectorType
+  name: string
+  urlOrQuery: string
+  siteUrl: string
+  topicId: string | null
+  status: 'active' | 'trial' | 'pinned'
+  scoutMeta: SourceScoutMeta
+}
+
+export interface ScoutApplyRequest {
+  sources: ScoutApplyItem[]
+  muteSourceIds?: string[]
 }

@@ -1,0 +1,993 @@
+import crypto from 'node:crypto'
+import { Readability } from '@mozilla/readability'
+import { parseHTML } from 'linkedom'
+import { z } from 'zod'
+import type {
+  ConnectorType,
+  ScoutBroadFirehoseHint,
+  ScoutCandidateResult,
+  ScoutDepth,
+  ScoutRequest,
+  ScoutRunResponse,
+  Source,
+  SourceEpistemicRole,
+  Topic,
+} from '../../shared/types.ts'
+import { fetchFromConnector } from '../connectors/community.ts'
+import { discoverFeedsFromUrl } from '../connectors/rss.ts'
+import { cleanHttpFetch } from '../connectors/types.ts'
+import type { AppDatabase } from '../db/database.ts'
+import {
+  cosineSimilarity,
+  embedTexts,
+  getEmbeddingModelId,
+  hashContent,
+  resolveEffectiveEmbeddingConfig,
+} from '../embeddings/provider.ts'
+import {
+  callLlmWithWebSearch,
+  isLlmConfigured,
+  type WebSearchCallResult,
+} from '../llm/adapter.ts'
+import { assertSafeOutboundUrl } from '../security.ts'
+import { buildTopicEmbeddingText } from './ranker.ts'
+import { compileTopicIntent } from './topicCompiler.ts'
+
+/**
+ * Mass news mills, generic content farms, and SEO aggregators explicitly excluded
+ * from profound source scouting in both prompt instructions and local verification.
+ */
+export const BLOCKED_SCOUT_HOSTS = new Set([
+  'techcrunch.com',
+  'theverge.com',
+  'wired.com',
+  'venturebeat.com',
+  'mashable.com',
+  'engadget.com',
+  'gizmodo.com',
+  'cnet.com',
+  'zdnet.com',
+  'forbes.com',
+  'businessinsider.com',
+  'towardsdatascience.com',
+  'hackernoon.com',
+  'dev.to',
+  'analyticsvidhya.com',
+  'geeksforgeeks.org',
+  'kdnuggets.com',
+  'medium.com',
+  'news.google.com',
+  'flipboard.com',
+  'slashdot.org',
+  'digg.com',
+  'axios.com',
+  'cnbc.com',
+])
+
+const MAX_RSS_POSTS_PER_MONTH = 45
+const MAX_RSS_SILENT_DAYS = 240
+
+const EpistemicRoleSchema = z.enum([
+  'primary_practitioner',
+  'research_frontier',
+  'skeptic_contrarian',
+  'artifact_stream',
+])
+
+const RawScoutCandidateSchema = z.object({
+  name: z.string().min(2).max(120),
+  authorOrOrg: z.string().max(120).optional().default(''),
+  siteUrl: z.string().min(4).max(500),
+  feedUrl: z.string().max(500).optional().nullable(),
+  connectorHint: z
+    .enum([
+      'rss',
+      'bluesky',
+      'github',
+      'arxiv',
+      'lobsters',
+      'reddit',
+      'hackernews',
+    ])
+    .optional(),
+  epistemicRole: EpistemicRoleSchema.catch('primary_practitioner'),
+  rationale: z.string().min(5).max(500),
+  blindspotCovered: z.string().max(260).optional().default(''),
+  knownBias: z.string().max(260).optional().default(''),
+  scope: z.enum(['topic', 'global']).optional().default('topic'),
+  targetTopicName: z.string().max(140).optional().nullable(),
+  recentEvidenceTitles: z.array(z.string().max(200)).max(5).optional(),
+})
+
+const RawScoutPass1Schema = z.object({
+  blindspotSummary: z.string().max(800).optional().default(''),
+  anchorMinds: z.array(z.string().max(140)).max(15).optional().default([]),
+  candidates: z.array(RawScoutCandidateSchema).max(24).default([]),
+})
+
+export type RawScoutCandidate = z.infer<typeof RawScoutCandidateSchema>
+
+export interface BuiltScoutContext {
+  targetTopics: Topic[]
+  compiledSummary: Array<{
+    id: string
+    name: string
+    description: string
+    keywords: string[]
+    expandedFacets: string[]
+    lens: string
+  }>
+  existingActive: Array<{
+    name: string
+    connectorType: ConnectorType
+    hostOrQuery: string
+  }>
+  mutedOrDecayed: Array<{
+    name: string
+    hostOrQuery: string
+  }>
+  positiveFeedback: Array<{
+    title: string
+    domain: string
+    topicName: string | null
+  }>
+  negativeFeedback: Array<{
+    title: string
+    domain: string
+  }>
+  antiInterestsText: string
+  mutedTerms: string[]
+  steeringNote: string
+  usedTasteHistory: boolean
+}
+
+function safeHost(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/^www\./, '').toLowerCase()
+  } catch {
+    return ''
+  }
+}
+
+export function extractJsonObjectFromText(raw: string): unknown {
+  const cleaned = raw
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/```\s*$/i, '')
+    .trim()
+  try {
+    return JSON.parse(cleaned)
+  } catch {
+    // Locate outermost balanced JSON object when model includes prose around JSON
+    const start = cleaned.indexOf('{')
+    const end = cleaned.lastIndexOf('}')
+    if (start !== -1 && end > start) {
+      return JSON.parse(cleaned.slice(start, end + 1))
+    }
+    throw new Error('Scout LLM response did not contain valid JSON')
+  }
+}
+
+export function buildScoutContext(
+  appDb: AppDatabase,
+  req: ScoutRequest
+): BuiltScoutContext {
+  const profile = appDb.getProfile()
+  const allTopics = appDb.listTopics()
+  let targetTopics: Topic[] = []
+  if (req.topicId) {
+    const match = allTopics.find((t) => t.id === req.topicId)
+    if (match) targetTopics = [match]
+  }
+  if (targetTopics.length === 0) {
+    targetTopics = allTopics.filter((t) => t.enabled)
+  }
+
+  const compiledSummary = targetTopics.map((t) => {
+    const compiled = compileTopicIntent(t)
+    return {
+      id: t.id,
+      name: t.name,
+      description: t.description,
+      keywords: t.keywords,
+      expandedFacets: compiled.facets.map((f) => f.canonical),
+      lens: compiled.effectiveLens,
+    }
+  })
+
+  const allSources = appDb.listSources()
+  const existingActive = allSources
+    .filter((s) => s.status !== 'muted' && s.status !== 'decayed')
+    .map((s) => ({
+      name: s.name,
+      connectorType: s.connectorType,
+      hostOrQuery: safeHost(s.siteUrl) || safeHost(s.urlOrQuery) || s.urlOrQuery,
+    }))
+    .slice(0, 60)
+
+  const mutedOrDecayed = allSources
+    .filter((s) => s.status === 'muted' || s.status === 'decayed')
+    .map((s) => ({
+      name: s.name,
+      hostOrQuery: safeHost(s.siteUrl) || safeHost(s.urlOrQuery) || s.urlOrQuery,
+    }))
+    .slice(0, 30)
+
+  const includeTaste = req.includeTasteHistory !== false
+  const feedback = includeTaste
+    ? appDb.getScoutFeedbackContext(targetTopics.map((t) => t.id))
+    : { positive: [], negative: [] }
+
+  return {
+    targetTopics,
+    compiledSummary,
+    existingActive,
+    mutedOrDecayed,
+    positiveFeedback: feedback.positive,
+    negativeFeedback: feedback.negative,
+    antiInterestsText: profile.antiInterestsText.trim(),
+    mutedTerms: profile.mutedTerms,
+    steeringNote: (req.steeringNote ?? '').trim(),
+    usedTasteHistory:
+      includeTaste &&
+      (feedback.positive.length > 0 || feedback.negative.length > 0),
+  }
+}
+
+export function identifyBroadFirehoses(
+  appDb: AppDatabase,
+  targetTopicIds: string[]
+): ScoutBroadFirehoseHint[] {
+  const topicSet = new Set(targetTopicIds)
+  return appDb
+    .listSources()
+    .filter((s) => {
+      if (s.status === 'muted' || s.status === 'pinned') return false
+      const matchesScope =
+        topicSet.size === 0 || !s.topicId || topicSet.has(s.topicId)
+      if (!matchesScope) return false
+      if (
+        s.connectorType === 'hackernews' &&
+        (s.urlOrQuery === 'top' ||
+          s.urlOrQuery.startsWith('search:') ||
+          s.urlOrQuery.startsWith('hn-topic:') ||
+          s.urlOrQuery.startsWith('hn-research:'))
+      ) {
+        return true
+      }
+      if (
+        s.connectorType === 'arxiv' &&
+        !s.urlOrQuery.startsWith('arxiv-vetted:') &&
+        s.urlOrQuery.includes(',')
+      ) {
+        return true
+      }
+      if (s.connectorType === 'lobsters' && s.urlOrQuery === 'hottest') {
+        return true
+      }
+      return false
+    })
+    .map((s) => ({
+      sourceId: s.id,
+      name: s.name,
+      connectorType: s.connectorType,
+      urlOrQuery: s.urlOrQuery,
+    }))
+}
+
+function buildPass1Prompts(ctx: BuiltScoutContext): {
+  system: string
+  user: string
+} {
+  const system = `You are a rigorous, anti-hype Research & Primary-Source Scout for Wirecut, a personal continuous reading feed.
+Your goal is to use LIVE WEB SEARCH to find PROFOUND, PRIMARY, non-obvious open-web sources — NOT SEO listicles, NOT pop-tech journalism, and NOT generic news aggregators.
+
+STRICT QUALITY RULES:
+1. Prefer primary minds, active researchers, staff/principal engineers, independent Substacks/personal blogs, research labs, technical YouTube channels, open Bluesky practitioner accounts, foundational GitHub repo release streams, and specialist communities (Lobsters tags, niche subreddits, targeted ArXiv categories).
+2. NEVER recommend mass tech news mills or content farms: TechCrunch, The Verge, Wired, VentureBeat, Forbes, Business Insider, Mashable, Medium generic, Towards Data Science, Dev.to, HackerNoon, Analytics Vidhya, GeeksforGeeks, KDnuggets, Google News, or press-release wires.
+3. Cover ALL 4 epistemic roles across your shortlist so the reader has zero blindspots:
+   - "primary_practitioner": individual builders/practitioners writing first-hand technical essays, post-mortems, or lab notes
+   - "research_frontier": active research groups, faculty/researcher blogs, or targeted ArXiv category/author streams
+   - "skeptic_contrarian": rigorous critics, benchmark reproducers, failure analysts, or structural/economic thinkers pushing back on hype
+   - "artifact_stream": foundational GitHub repositories (releases), active Bluesky practitioner handles, technical lecture YouTube channels, or tight specialist forums
+4. NEVER duplicate domains or sources already in existingActive or mutedOrDecayed.
+5. Respect the reader's intellectual altitude (inferred from positiveFeedback) and strictly avoid topics/styles matching antiInterestsText or negativeFeedback.
+6. Every URL MUST be a real, currently active public website, RSS/Atom feed, Substack, Bluesky profile (https://bsky.app/profile/<handle>), GitHub repo (https://github.com/owner/repo), YouTube channel, Lobsters tag, subreddit, or ArXiv list URL verified via search. Never invent fake URLs.
+7. For every source, explicitly state its known selection bias / perspective tradeoff honestly.
+
+Return ONLY valid JSON matching this exact schema (no markdown fences, no commentary outside JSON):
+{
+  "blindspotSummary": "1-2 concise sentences identifying what angles or voices are currently missing from the reader's existing sources.",
+  "anchorMinds": ["Name 1 (org/domain)", "Name 2 (org/domain)"],
+  "candidates": [
+    {
+      "name": "Human-readable source name",
+      "authorOrOrg": "Author or lab/organization name",
+      "siteUrl": "https://...",
+      "feedUrl": "https://... (optional direct RSS/Atom URL if confirmed, else null)",
+      "connectorHint": "rss | bluesky | github | arxiv | lobsters | reddit",
+      "epistemicRole": "primary_practitioner | research_frontier | skeptic_contrarian | artifact_stream",
+      "rationale": "1-2 concrete sentences on WHY this source is profound (credentials, primary work, concrete depth).",
+      "blindspotCovered": "Short phrase naming the exact angle/blindspot this fills.",
+      "knownBias": "Honest 1-sentence caveat about this source's bias or cadence tradeoff.",
+      "scope": "topic | global (use global for polymath/cross-domain writers, topic for specialists)",
+      "targetTopicName": "Name of best matching topic from targetTopics",
+      "recentEvidenceTitles": ["Actual recent post title 1", "Actual recent post title 2"]
+    }
+  ]
+}`
+
+  const user = JSON.stringify(
+    {
+      task: 'Search the live web for 10-12 profound, primary, non-obvious sources across all 4 epistemic roles.',
+      targetTopics: ctx.compiledSummary,
+      existingActiveSources: ctx.existingActive,
+      mutedOrDecayedAvoid: ctx.mutedOrDecayed,
+      positiveFeedbackAltitude: ctx.positiveFeedback,
+      negativeFeedbackAvoid: ctx.negativeFeedback,
+      antiInterestsText: ctx.antiInterestsText,
+      mutedTerms: ctx.mutedTerms,
+      userSteeringNote: ctx.steeringNote || undefined,
+    },
+    null,
+    2
+  )
+
+  return { system, user }
+}
+
+function buildPass2Prompts(
+  ctx: BuiltScoutContext,
+  pass1: z.infer<typeof RawScoutPass1Schema>
+): { system: string; user: string } {
+  const system = `You are executing Pass 2 (Peer-Citation & Deep Tributary Expansion) of Wirecut's profound source scout.
+Pass 1 already found well-known anchor minds. Your job in Pass 2 is to search the live web for SECOND-DEGREE PROFOUND SOURCES that NEVER appear on "Top 10 Blogs" SEO lists:
+- Who do the Pass 1 anchor minds link in their blogrolls, cite in their deep essays, or debate with?
+- Which independent researchers, under-the-radar engineering blogs, skeptic voices, active Bluesky practitioner accounts (https://bsky.app/profile/<handle>), or foundational GitHub repositories cover the blindspots Pass 1 identified?
+- Avoid ALL duplicates from Pass 1, existingActiveSources, mutedOrDecayedAvoid, and ALL pop-tech news mills (TechCrunch, The Verge, Medium, Towards Data Science, Dev.to, etc.).
+
+Return ONLY valid JSON matching:
+{
+  "blindspotSummary": "Optional refinement of remaining blindspots covered by Pass 2.",
+  "anchorMinds": [],
+  "candidates": [
+    {
+      "name": "...",
+      "authorOrOrg": "...",
+      "siteUrl": "https://...",
+      "feedUrl": "https://... or null",
+      "connectorHint": "rss | bluesky | github | arxiv | lobsters | reddit",
+      "epistemicRole": "primary_practitioner | research_frontier | skeptic_contrarian | artifact_stream",
+      "rationale": "...",
+      "blindspotCovered": "...",
+      "knownBias": "...",
+      "scope": "topic | global",
+      "targetTopicName": "...",
+      "recentEvidenceTitles": ["..."]
+    }
+  ]
+}`
+
+  const user = JSON.stringify(
+    {
+      task: 'Find 6-8 deeper second-degree primary sources, peer-cited blogs, contrarians, Bluesky practitioners, or foundational repos not already in Pass 1.',
+      targetTopics: ctx.compiledSummary,
+      pass1BlindspotSummary: pass1.blindspotSummary,
+      pass1AnchorMinds: pass1.anchorMinds,
+      pass1AlreadyFound: pass1.candidates.map((c) => ({
+        name: c.name,
+        host: safeHost(c.siteUrl),
+        role: c.epistemicRole,
+      })),
+      existingActiveSources: ctx.existingActive,
+      mutedOrDecayedAvoid: ctx.mutedOrDecayed,
+      positiveFeedbackAltitude: ctx.positiveFeedback,
+      antiInterestsText: ctx.antiInterestsText,
+      userSteeringNote: ctx.steeringNote || undefined,
+    },
+    null,
+    2
+  )
+
+  return { system, user }
+}
+
+function computeCadenceMetrics(publishedDates: string[]): {
+  postsPerMonth: number | null
+  daysSinceLatest: number | null
+} {
+  const nowMs = Date.now()
+  const timestamps = publishedDates
+    .map((iso) => new Date(iso).getTime())
+    .filter((ms) => Number.isFinite(ms) && ms > 0 && ms <= nowMs + 86400 * 1000)
+    .sort((a, b) => b - a)
+
+  if (timestamps.length === 0) {
+    return { postsPerMonth: null, daysSinceLatest: null }
+  }
+
+  const latestMs = timestamps[0]
+  const daysSinceLatest = Math.max(
+    0,
+    Math.round((nowMs - latestMs) / (24 * 3600 * 1000))
+  )
+
+  if (timestamps.length < 2) {
+    return { postsPerMonth: null, daysSinceLatest }
+  }
+
+  const oldestMs = timestamps[timestamps.length - 1]
+  const spanDays = Math.max(1, (latestMs - oldestMs) / (24 * 3600 * 1000))
+  const postsPerMonth = Number(
+    (((timestamps.length - 1) / spanDays) * 30).toFixed(1)
+  )
+  return { postsPerMonth, daysSinceLatest }
+}
+
+async function probeAverageArticleWords(urls: string[]): Promise<number | null> {
+  const sampleUrls = urls
+    .filter(
+      (u) =>
+        u.startsWith('http') &&
+        !/\.(pdf|png|jpg|jpeg|mp4|zip)($|\?)/i.test(u) &&
+        !u.includes('youtube.com/watch')
+    )
+    .slice(0, 2)
+
+  if (sampleUrls.length === 0) return null
+
+  const counts: number[] = []
+  await Promise.all(
+    sampleUrls.map(async (u) => {
+      try {
+        await assertSafeOutboundUrl(u)
+        const res = await cleanHttpFetch(u, {
+          accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5',
+          timeoutMs: 4500,
+        })
+        if (!res.ok) return
+        const ct = (res.headers.get('content-type') ?? '').toLowerCase()
+        if (!ct.includes('html')) return
+        const html = (await res.text()).slice(0, 200000)
+        const { document } = parseHTML(html)
+        const parsed = new Readability(document).parse()
+        const text = (parsed?.textContent ?? '').trim()
+        const words = text.split(/\s+/).filter(Boolean).length
+        if (words >= 40) counts.push(words)
+      } catch {
+        // non-fatal probe error
+      }
+    })
+  )
+
+  if (counts.length === 0) return null
+  return Math.round(counts.reduce((a, b) => a + b, 0) / counts.length)
+}
+
+export async function verifyAndAuditScoutCandidate(
+  appDb: AppDatabase,
+  raw: RawScoutCandidate,
+  ctx: BuiltScoutContext,
+  existingKeys: Set<string>,
+  existingHosts: Set<string>,
+  topicVectors: Map<string, Float32Array>,
+  antiVector: Float32Array | null
+): Promise<ScoutCandidateResult> {
+  const id = crypto.randomUUID()
+  const siteHost = safeHost(raw.siteUrl) || safeHost(raw.feedUrl ?? '')
+  const matchedTopic =
+    ctx.targetTopics.find(
+      (t) =>
+        raw.targetTopicName &&
+        t.name.toLowerCase() === raw.targetTopicName.toLowerCase()
+    ) ??
+    ctx.targetTopics[0] ??
+    null
+
+  const baseResult = (
+    overrides: Partial<ScoutCandidateResult>
+  ): ScoutCandidateResult => ({
+    id,
+    name: raw.name.trim(),
+    authorOrOrg: (raw.authorOrOrg || raw.name).trim(),
+    connectorType: raw.connectorHint ?? 'rss',
+    urlOrQuery: raw.feedUrl?.trim() || raw.siteUrl.trim(),
+    siteUrl: raw.siteUrl.trim(),
+    epistemicRole: raw.epistemicRole,
+    rationale: raw.rationale.trim(),
+    blindspotCovered:
+      raw.blindspotCovered?.trim() || formatRoleFallback(raw.epistemicRole),
+    knownBias:
+      raw.knownBias?.trim() ||
+      'Primary source reflects its author or organization perspective.',
+    recommendedScope: raw.scope === 'global' || ctx.targetTopics.length > 1 ? raw.scope : 'topic',
+    recommendedTopicId: raw.scope === 'global' ? null : (matchedTopic?.id ?? null),
+    recommendedTopicName:
+      raw.scope === 'global' ? null : (matchedTopic?.name ?? null),
+    status: 'unreachable',
+    rejectionReason: null,
+    verifiedPostsPerMonth: null,
+    daysSinceLatestPost: null,
+    verifiedAvgWords: null,
+    sampleTitles: [],
+    semanticAlignment: null,
+    antiInterestWarning: null,
+    ...overrides,
+  })
+
+  // 1. Hard news-mill / content-farm rejection
+  if (
+    siteHost &&
+    (BLOCKED_SCOUT_HOSTS.has(siteHost) ||
+      Array.from(BLOCKED_SCOUT_HOSTS).some((b) => siteHost.endsWith(`.${b}`)))
+  ) {
+    return baseResult({
+      status: 'rejected_low_quality',
+      rejectionReason: `Blocked pop-tech news mill or content farm (${siteHost})`,
+    })
+  }
+
+  // 2. Discover concrete working protocol / feed (SSRF-safe)
+  const probeTargets = Array.from(
+    new Set(
+      [raw.feedUrl?.trim(), raw.siteUrl.trim()].filter(
+        (u): u is string => Boolean(u && u.length > 3)
+      )
+    )
+  )
+
+  let resolved: {
+    connectorType: ConnectorType
+    name: string
+    urlOrQuery: string
+    siteUrl: string
+  } | null = null
+
+  for (const target of probeTargets) {
+    try {
+      const discovered = await discoverFeedsFromUrl(target)
+      if (discovered.length > 0) {
+        const best = discovered[0]
+        resolved = {
+          connectorType: best.connectorType,
+          name: raw.name.trim() || best.name,
+          urlOrQuery: best.urlOrQuery,
+          siteUrl: best.siteUrl || raw.siteUrl.trim(),
+        }
+        break
+      }
+    } catch {
+      // Try next URL candidate
+    }
+  }
+
+  if (!resolved) {
+    return baseResult({
+      status: 'unreachable',
+      rejectionReason:
+        'Could not verify a live RSS/Atom/Bluesky/GitHub/ArXiv/Reddit/Lobsters feed at this URL.',
+    })
+  }
+
+  // 3. Duplicate check against user's existing sources
+  const key = `${resolved.connectorType}::${resolved.urlOrQuery.toLowerCase()}`
+  const resolvedHost = safeHost(resolved.siteUrl) || safeHost(resolved.urlOrQuery)
+  const isRssDuplicateHost =
+    resolved.connectorType === 'rss' &&
+    resolvedHost &&
+    !resolvedHost.endsWith('github.com') &&
+    !resolvedHost.endsWith('youtube.com') &&
+    !resolvedHost.endsWith('substack.com') &&
+    existingHosts.has(resolvedHost)
+
+  if (existingKeys.has(key) || isRssDuplicateHost) {
+    return baseResult({
+      connectorType: resolved.connectorType,
+      urlOrQuery: resolved.urlOrQuery,
+      siteUrl: resolved.siteUrl,
+      status: 'duplicate',
+      rejectionReason: 'Already in your Wirecut sources.',
+    })
+  }
+
+  // 4. Live fetch recent items to audit health, cadence, word depth, and semantic fit
+  const tempSource: Source = {
+    id: `scout-probe-${id}`,
+    connectorType: resolved.connectorType,
+    name: resolved.name,
+    urlOrQuery: resolved.urlOrQuery,
+    siteUrl: resolved.siteUrl,
+    topicId: matchedTopic?.id ?? null,
+    status: 'trial',
+    trustScore: 0.72,
+    discoveryReason: null,
+    staged: false,
+    etag: null,
+    lastModified: null,
+    lastFetchedAt: null,
+    errorStreak: 0,
+    stats: {
+      itemsFetched: 0,
+      upvotes: 0,
+      downvotes: 0,
+      saves: 0,
+      opens: 0,
+      emptySyncs: 0,
+    },
+    createdAt: new Date().toISOString(),
+  }
+
+  let sampleItems: Awaited<ReturnType<typeof fetchFromConnector>>['items'] = []
+  try {
+    const fetched = await fetchFromConnector(tempSource)
+    sampleItems = fetched.items.slice(0, 12)
+  } catch (err) {
+    return baseResult({
+      connectorType: resolved.connectorType,
+      urlOrQuery: resolved.urlOrQuery,
+      siteUrl: resolved.siteUrl,
+      status: 'unreachable',
+      rejectionReason: `Feed fetch failed: ${
+        err instanceof Error ? err.message : 'network error'
+      }`,
+    })
+  }
+
+  if (sampleItems.length === 0) {
+    return baseResult({
+      connectorType: resolved.connectorType,
+      urlOrQuery: resolved.urlOrQuery,
+      siteUrl: resolved.siteUrl,
+      status: 'rejected_low_quality',
+      rejectionReason: 'Feed parsed cleanly but returned 0 recent items.',
+    })
+  }
+
+  const { postsPerMonth, daysSinceLatest } = computeCadenceMetrics(
+    sampleItems.map((it) => it.publishedAt)
+  )
+
+  if (
+    resolved.connectorType === 'rss' &&
+    daysSinceLatest !== null &&
+    daysSinceLatest > MAX_RSS_SILENT_DAYS
+  ) {
+    return baseResult({
+      connectorType: resolved.connectorType,
+      urlOrQuery: resolved.urlOrQuery,
+      siteUrl: resolved.siteUrl,
+      status: 'rejected_low_quality',
+      verifiedPostsPerMonth: postsPerMonth,
+      daysSinceLatestPost: daysSinceLatest,
+      sampleTitles: sampleItems.slice(0, 3).map((it) => it.title),
+      rejectionReason: `Appears abandoned (last published ${daysSinceLatest} days ago).`,
+    })
+  }
+
+  if (
+    resolved.connectorType === 'rss' &&
+    postsPerMonth !== null &&
+    postsPerMonth > MAX_RSS_POSTS_PER_MONTH
+  ) {
+    return baseResult({
+      connectorType: resolved.connectorType,
+      urlOrQuery: resolved.urlOrQuery,
+      siteUrl: resolved.siteUrl,
+      status: 'rejected_low_quality',
+      verifiedPostsPerMonth: postsPerMonth,
+      daysSinceLatestPost: daysSinceLatest,
+      sampleTitles: sampleItems.slice(0, 3).map((it) => it.title),
+      rejectionReason: `High-volume firehose (~${postsPerMonth} posts/month exceeds calm source cap).`,
+    })
+  }
+
+  // Body word-depth check on 1-2 recent RSS posts
+  const verifiedAvgWords =
+    resolved.connectorType === 'rss'
+      ? await probeAverageArticleWords(sampleItems.map((it) => it.url))
+      : null
+
+  // Local ONNX semantic fit + anti-interest collision check against actual recent posts
+  let semanticAlignment: number | null = null
+  let antiInterestWarning: string | null = null
+  let bestMatchedTopic = matchedTopic
+
+  if (topicVectors.size > 0) {
+    try {
+      const profile = appDb.getProfile()
+      const texts = sampleItems
+        .slice(0, 5)
+        .map((it) => `${it.title}. ${(it.snippet || '').slice(0, 220)}`)
+      const { vectors } = await embedTexts(
+        texts,
+        profile.embeddingConfig,
+        profile.llmConfig
+      )
+
+      const perTopicBest = new Map<string, number[]>()
+      let maxAntiSim = 0
+      for (const vec of vectors) {
+        for (const t of ctx.targetTopics) {
+          const tVec = topicVectors.get(t.id)
+          if (!tVec) continue
+          const sim = cosineSimilarity(vec, tVec)
+          const arr = perTopicBest.get(t.id) ?? []
+          arr.push(sim)
+          perTopicBest.set(t.id, arr)
+        }
+        if (antiVector) {
+          const aSim = cosineSimilarity(vec, antiVector)
+          if (aSim > maxAntiSim) maxAntiSim = aSim
+        }
+      }
+
+      let topTopicScore = 0
+      for (const t of ctx.targetTopics) {
+        const scores = (perTopicBest.get(t.id) ?? []).sort((a, b) => b - a)
+        const top2 = scores.slice(0, 2)
+        if (top2.length === 0) continue
+        const avg = top2.reduce((s, v) => s + v, 0) / top2.length
+        if (avg > topTopicScore) {
+          topTopicScore = avg
+          bestMatchedTopic = t
+        }
+      }
+
+      semanticAlignment = Number(topTopicScore.toFixed(3))
+      if (antiVector && maxAntiSim > topTopicScore + 0.06 && maxAntiSim >= 0.45) {
+        antiInterestWarning =
+          'Recent posts overlap with your anti-interests — review sample titles before adding.'
+      }
+    } catch {
+      // Non-fatal if embeddings unavailable
+    }
+  }
+
+  return baseResult({
+    connectorType: resolved.connectorType,
+    name: resolved.name,
+    urlOrQuery: resolved.urlOrQuery,
+    siteUrl: resolved.siteUrl,
+    recommendedTopicId:
+      raw.scope === 'global' ? null : (bestMatchedTopic?.id ?? null),
+    recommendedTopicName:
+      raw.scope === 'global' ? null : (bestMatchedTopic?.name ?? null),
+    status: 'verified',
+    verifiedPostsPerMonth: postsPerMonth,
+    daysSinceLatestPost: daysSinceLatest,
+    verifiedAvgWords,
+    sampleTitles: sampleItems.slice(0, 3).map((it) => it.title),
+    semanticAlignment,
+    antiInterestWarning,
+  })
+}
+
+function formatRoleFallback(role: SourceEpistemicRole): string {
+  switch (role) {
+    case 'primary_practitioner':
+      return 'First-hand practitioner perspective'
+    case 'research_frontier':
+      return 'Primary research frontier coverage'
+    case 'skeptic_contrarian':
+      return 'Critical / contrarian counterpoint'
+    case 'artifact_stream':
+      return 'Primary releases & practitioner stream'
+  }
+}
+
+export interface ScoutDeps {
+  callLlm?: typeof callLlmWithWebSearch
+  verifyCandidate?: typeof verifyAndAuditScoutCandidate
+}
+
+export async function runWebSearchScout(
+  appDb: AppDatabase,
+  req: ScoutRequest,
+  deps?: ScoutDeps
+): Promise<ScoutRunResponse> {
+  const startMs = Date.now()
+  const profile = appDb.getProfile()
+  if (!isLlmConfigured(profile.llmConfig)) {
+    throw new Error(
+      'Configure a Web-Search LLM API key in Settings (e.g. OpenRouter :online, Gemini Search Grounding, or Perplexity Sonar) before scouting sources.'
+    )
+  }
+
+  const ctx = buildScoutContext(appDb, req)
+  if (ctx.targetTopics.length === 0) {
+    throw new Error('Enable or select at least one topic before scouting sources.')
+  }
+
+  const depth: ScoutDepth = req.depth === 'fast' ? 'fast' : 'deep'
+  const callLlm = deps?.callLlm ?? callLlmWithWebSearch
+  const verifyFn = deps?.verifyCandidate ?? verifyAndAuditScoutCandidate
+
+  // Pass 1: Multi-angle web search across all 4 epistemic roles
+  const pass1Prompts = buildPass1Prompts(ctx)
+  const res1: WebSearchCallResult = await callLlm(
+    profile.llmConfig,
+    pass1Prompts.system,
+    pass1Prompts.user,
+    { timeoutMs: 65000, maxTokens: 4000 }
+  )
+  const parsed1 = RawScoutPass1Schema.parse(extractJsonObjectFromText(res1.text))
+
+  let combinedCandidates: RawScoutCandidate[] = [...parsed1.candidates]
+  let blindspotSummary = parsed1.blindspotSummary
+  let usedWebSearch = res1.usedWebSearch
+
+  // Pass 2 (Deep mode): Peer-citation & blogroll expansion for second-degree profound sources
+  if (depth === 'deep' && parsed1.candidates.length > 0) {
+    try {
+      const pass2Prompts = buildPass2Prompts(ctx, parsed1)
+      const res2 = await callLlm(
+        profile.llmConfig,
+        pass2Prompts.system,
+        pass2Prompts.user,
+        { timeoutMs: 65000, maxTokens: 3500 }
+      )
+      usedWebSearch = usedWebSearch || res2.usedWebSearch
+      const parsed2 = RawScoutPass1Schema.parse(
+        extractJsonObjectFromText(res2.text)
+      )
+      if (parsed2.blindspotSummary && !blindspotSummary) {
+        blindspotSummary = parsed2.blindspotSummary
+      }
+      combinedCandidates = [...combinedCandidates, ...parsed2.candidates]
+    } catch (err) {
+      console.warn(
+        '[Wirecut] Deep scout Pass 2 failed; proceeding with Pass 1 results:',
+        err instanceof Error ? err.message : err
+      )
+    }
+  }
+
+  // Deduplicate raw LLM candidates by siteUrl / feedUrl before live probing
+  const seenRaw = new Set<string>()
+  const uniqueRaw: RawScoutCandidate[] = []
+  for (const c of combinedCandidates) {
+    const norm = (c.feedUrl || c.siteUrl).trim().toLowerCase().replace(/\/+$/, '')
+    if (!norm || seenRaw.has(norm)) continue
+    seenRaw.add(norm)
+    uniqueRaw.push(c)
+    if (uniqueRaw.length >= 18) break
+  }
+
+  // Prepare local ONNX topic & anti-interest vectors for semantic alignment auditing
+  const effCfg = resolveEffectiveEmbeddingConfig(
+    profile.embeddingConfig,
+    profile.llmConfig
+  )
+  const modelId = getEmbeddingModelId(effCfg)
+  const cachedTopics = appDb.getEmbeddingsMap('topic', modelId)
+  const topicVectors = new Map<string, Float32Array>()
+  const missingTopics: Array<{ t: Topic; text: string; hash: string }> = []
+  for (const t of ctx.targetTopics) {
+    const text = buildTopicEmbeddingText(t)
+    const hash = hashContent(text)
+    const hit = cachedTopics.get(t.id)
+    if (hit && hit.contentHash === hash) {
+      topicVectors.set(t.id, hit.vector)
+    } else {
+      missingTopics.push({ t, text, hash })
+    }
+  }
+
+  let antiVector: Float32Array | null = null
+  try {
+    if (missingTopics.length > 0) {
+      const emb = await embedTexts(
+        missingTopics.map((m) => m.text),
+        profile.embeddingConfig,
+        profile.llmConfig,
+        'query'
+      )
+      appDb.saveEmbeddingsBatch(
+        missingTopics.map((m, idx) => ({
+          entityType: 'topic',
+          entityId: m.t.id,
+          modelId: emb.modelId,
+          contentHash: m.hash,
+          vector: emb.vectors[idx],
+        }))
+      )
+      missingTopics.forEach((m, idx) => topicVectors.set(m.t.id, emb.vectors[idx]))
+    }
+    if (ctx.antiInterestsText.length >= 4) {
+      const antiRes = await embedTexts(
+        [ctx.antiInterestsText],
+        profile.embeddingConfig,
+        profile.llmConfig,
+        'query'
+      )
+      antiVector = antiRes.vectors[0] ?? null
+    }
+  } catch {
+    // Non-fatal; continue live verification without semantic score
+  }
+
+  const allSources = appDb.listSources()
+  const existingKeys = new Set(
+    allSources.map((s) => `${s.connectorType}::${s.urlOrQuery.toLowerCase()}`)
+  )
+  const existingHosts = new Set<string>()
+  for (const s of allSources) {
+    const h1 = safeHost(s.siteUrl)
+    const h2 = safeHost(s.urlOrQuery)
+    if (h1) existingHosts.add(h1)
+    if (h2) existingHosts.add(h2)
+  }
+
+  // Verify candidates in bounded concurrent batches of 4
+  const audited: ScoutCandidateResult[] = []
+  const BATCH_SIZE = 4
+  for (let i = 0; i < uniqueRaw.length; i += BATCH_SIZE) {
+    const slice = uniqueRaw.slice(i, i + BATCH_SIZE)
+    const batchResults = await Promise.all(
+      slice.map((cand) =>
+        verifyFn(
+          appDb,
+          cand,
+          ctx,
+          existingKeys,
+          existingHosts,
+          topicVectors,
+          antiVector
+        )
+      )
+    )
+    audited.push(...batchResults)
+  }
+
+  // Deduplicate verified candidates that resolved to the same underlying feed URL
+  const verifiedSeen = new Set<string>()
+  const verified: ScoutCandidateResult[] = []
+  const discarded: ScoutCandidateResult[] = []
+
+  for (const item of audited) {
+    if (item.status === 'verified') {
+      const k = `${item.connectorType}::${item.urlOrQuery.toLowerCase()}`
+      if (verifiedSeen.has(k)) continue
+      verifiedSeen.add(k)
+      verified.push(item)
+    } else {
+      discarded.push(item)
+    }
+  }
+
+  // Sort verified cleanly: no anti-interest warning first, then highest semantic fit + depth
+  verified.sort((a, b) => {
+    const warnDelta =
+      (a.antiInterestWarning ? 1 : 0) - (b.antiInterestWarning ? 1 : 0)
+    if (warnDelta !== 0) return warnDelta
+    const semDelta = (b.semanticAlignment ?? 0.4) - (a.semanticAlignment ?? 0.4)
+    if (Math.abs(semDelta) > 0.04) return semDelta
+    return (b.verifiedAvgWords ?? 0) - (a.verifiedAvgWords ?? 0)
+  })
+
+  return {
+    provider: profile.llmConfig.provider,
+    model: res1.model,
+    usedWebSearch,
+    depth,
+    contextSummary: {
+      topicNames: ctx.targetTopics.map((t) => t.name),
+      existingSourceCount: ctx.existingActive.length,
+      mutedSourceCount: ctx.mutedOrDecayed.length,
+      positiveSampleCount: ctx.positiveFeedback.length,
+      negativeSampleCount: ctx.negativeFeedback.length,
+      usedTasteHistory: ctx.usedTasteHistory,
+    },
+    blindspotSummary:
+      blindspotSummary ||
+      `Scouted multi-angle primary sources for ${ctx.targetTopics
+        .map((t) => t.name)
+        .join(', ')}.`,
+    verified,
+    discarded,
+    broadFirehoses: identifyBroadFirehoses(
+      appDb,
+      ctx.targetTopics.map((t) => t.id)
+    ),
+    durationMs: Date.now() - startMs,
+  }
+}

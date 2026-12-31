@@ -2,6 +2,7 @@ import { z } from 'zod'
 import type {
   BriefingEdition,
   LlmConfig,
+  LlmProviderType,
   StoryCluster,
   Topic,
 } from '../../shared/types.ts'
@@ -26,6 +27,387 @@ export function isLlmConfigured(cfg: LlmConfig): boolean {
 }
 
 export const CHEAPER_INFERENCE_BASE_URL = 'https://api.cheaperinference.com/v1'
+export const PERPLEXITY_BASE_URL = 'https://api.perplexity.ai'
+
+export const DEFAULT_SEARCH_MODELS: Record<LlmProviderType, string> = {
+  none: '',
+  openrouter: 'google/gemini-2.5-flash:online',
+  perplexity: 'sonar-pro',
+  gemini: 'gemini-2.5-flash',
+  openai: 'gpt-4o-mini',
+  anthropic: 'claude-3-5-haiku-latest',
+  cheaperinference: 'gemini-2.5-flash',
+  ollama: 'llama3.2',
+}
+
+export function providerSupportsWebSearch(provider: LlmProviderType): boolean {
+  return (
+    provider === 'openrouter' ||
+    provider === 'perplexity' ||
+    provider === 'gemini' ||
+    provider === 'openai' ||
+    provider === 'anthropic'
+  )
+}
+
+export interface WebSearchCallResult {
+  text: string
+  usedWebSearch: boolean
+  model: string
+  citations: string[]
+}
+
+export interface BuiltWebSearchRequest {
+  endpoint: string
+  headers: Record<string, string>
+  body: Record<string, unknown>
+  model: string
+  usedWebSearch: boolean
+  parser: 'openai_chat' | 'gemini_native' | 'openai_responses' | 'anthropic'
+}
+
+export function buildWebSearchRequest(
+  cfg: LlmConfig,
+  systemPrompt: string,
+  userPrompt: string,
+  opts?: { maxTokens?: number }
+): BuiltWebSearchRequest {
+  const maxTokens = opts?.maxTokens ?? 4000
+  const wantSearch =
+    cfg.webSearchEnabled !== false && providerSupportsWebSearch(cfg.provider)
+
+  if (cfg.provider === 'perplexity') {
+    const base = (cfg.baseUrl?.trim() || PERPLEXITY_BASE_URL).replace(/\/+$/, '')
+    const model = cfg.model?.trim() || DEFAULT_SEARCH_MODELS.perplexity
+    return {
+      endpoint: `${base}/chat/completions`,
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${cfg.apiKey}`,
+      },
+      body: {
+        model,
+        temperature: 0.2,
+        max_tokens: maxTokens,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt },
+        ],
+      },
+      model,
+      usedWebSearch: wantSearch,
+      parser: 'openai_chat',
+    }
+  }
+
+  if (cfg.provider === 'openrouter') {
+    const base = (
+      cfg.baseUrl?.trim() || 'https://openrouter.ai/api/v1'
+    ).replace(/\/+$/, '')
+    let model = cfg.model?.trim() || DEFAULT_SEARCH_MODELS.openrouter
+    if (
+      wantSearch &&
+      !model.endsWith(':online') &&
+      !model.startsWith('perplexity/')
+    ) {
+      model = `${model}:online`
+    }
+    return {
+      endpoint: `${base}/chat/completions`,
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${cfg.apiKey}`,
+      },
+      body: {
+        model,
+        temperature: 0.2,
+        max_tokens: maxTokens,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt },
+        ],
+      },
+      model,
+      usedWebSearch: wantSearch,
+      parser: 'openai_chat',
+    }
+  }
+
+  if (cfg.provider === 'gemini' && wantSearch) {
+    const model = (cfg.model?.trim() || DEFAULT_SEARCH_MODELS.gemini).replace(
+      /^models\//,
+      ''
+    )
+    const rawBase = (
+      cfg.baseUrl?.trim() || 'https://generativelanguage.googleapis.com/v1beta'
+    )
+      .replace(/\/openai\/?$/i, '')
+      .replace(/\/+$/, '')
+    return {
+      endpoint: `${rawBase}/models/${encodeURIComponent(model)}:generateContent`,
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': cfg.apiKey,
+      },
+      body: {
+        systemInstruction: {
+          parts: [{ text: systemPrompt }],
+        },
+        contents: [
+          {
+            role: 'user',
+            parts: [{ text: userPrompt }],
+          },
+        ],
+        tools: [{ google_search: {} }],
+        generationConfig: {
+          temperature: 0.2,
+          maxOutputTokens: maxTokens,
+        },
+      },
+      model,
+      usedWebSearch: true,
+      parser: 'gemini_native',
+    }
+  }
+
+  if (cfg.provider === 'openai' && wantSearch) {
+    const base = (cfg.baseUrl?.trim() || 'https://api.openai.com/v1').replace(
+      /\/+$/,
+      ''
+    )
+    const model = cfg.model?.trim() || DEFAULT_SEARCH_MODELS.openai
+    return {
+      endpoint: `${base}/responses`,
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${cfg.apiKey}`,
+      },
+      body: {
+        model,
+        instructions: systemPrompt,
+        input: userPrompt,
+        tools: [{ type: 'web_search_preview' }],
+        temperature: 0.2,
+        max_output_tokens: maxTokens,
+      },
+      model,
+      usedWebSearch: true,
+      parser: 'openai_responses',
+    }
+  }
+
+  if (cfg.provider === 'anthropic') {
+    const model = cfg.model?.trim() || DEFAULT_SEARCH_MODELS.anthropic
+    const body: Record<string, unknown> = {
+      model,
+      max_tokens: maxTokens,
+      temperature: 0.2,
+      system: `${systemPrompt}\nRespond ONLY with valid JSON.`,
+      messages: [{ role: 'user', content: userPrompt }],
+    }
+    if (wantSearch) {
+      body.tools = [
+        {
+          type: 'web_search_20250305',
+          name: 'web_search',
+          max_uses: 5,
+        },
+      ]
+    }
+    return {
+      endpoint: 'https://api.anthropic.com/v1/messages',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': cfg.apiKey,
+        'anthropic-version': '2023-06-01',
+      },
+      body,
+      model,
+      usedWebSearch: wantSearch,
+      parser: 'anthropic',
+    }
+  }
+
+  // Fallback OpenAI-compatible path (ollama, cheaperinference, or search explicitly disabled)
+  let base = (cfg.baseUrl?.trim() || CHEAPER_INFERENCE_BASE_URL).replace(
+    /\/+$/,
+    ''
+  )
+  let model = cfg.model?.trim() || 'gemini-2.5-flash'
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  }
+  if (cfg.provider === 'ollama') {
+    base = `${(cfg.baseUrl || 'http://127.0.0.1:11434').replace(/\/+$/, '')}/v1`
+    model = cfg.model?.trim() || 'llama3.2'
+  } else if (cfg.provider === 'gemini') {
+    base = (
+      cfg.baseUrl?.trim() ||
+      'https://generativelanguage.googleapis.com/v1beta/openai'
+    ).replace(/\/+$/, '')
+    model = cfg.model?.trim() || 'gemini-2.5-flash'
+    headers.Authorization = `Bearer ${cfg.apiKey}`
+  } else if (cfg.provider === 'openai') {
+    base = (cfg.baseUrl?.trim() || 'https://api.openai.com/v1').replace(
+      /\/+$/,
+      ''
+    )
+    model = cfg.model?.trim() || 'gpt-4o-mini'
+    headers.Authorization = `Bearer ${cfg.apiKey}`
+  } else {
+    headers.Authorization = `Bearer ${cfg.apiKey}`
+  }
+
+  return {
+    endpoint: `${base}/chat/completions`,
+    headers,
+    body: {
+      model,
+      temperature: 0.2,
+      max_tokens: maxTokens,
+      response_format: { type: 'json_object' },
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ],
+    },
+    model,
+    usedWebSearch: false,
+    parser: 'openai_chat',
+  }
+}
+
+export async function callLlmWithWebSearch(
+  cfg: LlmConfig,
+  systemPrompt: string,
+  userPrompt: string,
+  opts?: { timeoutMs?: number; maxTokens?: number }
+): Promise<WebSearchCallResult> {
+  const req = buildWebSearchRequest(cfg, systemPrompt, userPrompt, opts)
+  const timeout = AbortSignal.timeout(opts?.timeoutMs ?? 60000)
+  const res = await fetch(req.endpoint, {
+    method: 'POST',
+    headers: req.headers,
+    body: JSON.stringify(req.body),
+    signal: timeout,
+  })
+  if (!res.ok) {
+    const errSnippet = (await res.text().catch(() => '')).slice(0, 220)
+    throw new Error(
+      `${cfg.provider} HTTP ${res.status}${errSnippet ? `: ${errSnippet}` : ''}`
+    )
+  }
+
+  const data = (await res.json()) as Record<string, unknown>
+  const citations = new Set<string>()
+
+  if (req.parser === 'gemini_native') {
+    const candidates = Array.isArray(data.candidates)
+      ? (data.candidates as Array<Record<string, unknown>>)
+      : []
+    const first = candidates[0] ?? {}
+    const content = (first.content ?? {}) as {
+      parts?: Array<{ text?: string }>
+    }
+    const text = (content.parts ?? [])
+      .map((p) => p.text ?? '')
+      .join('\n')
+      .trim()
+    const gm = (first.groundingMetadata ?? {}) as {
+      groundingChunks?: Array<{ web?: { uri?: string } }>
+    }
+    for (const chunk of gm.groundingChunks ?? []) {
+      if (chunk.web?.uri) citations.add(chunk.web.uri)
+    }
+    return {
+      text: text || '{}',
+      usedWebSearch: req.usedWebSearch,
+      model: req.model,
+      citations: Array.from(citations),
+    }
+  }
+
+  if (req.parser === 'openai_responses') {
+    let text = typeof data.output_text === 'string' ? data.output_text : ''
+    const output = Array.isArray(data.output)
+      ? (data.output as Array<Record<string, unknown>>)
+      : []
+    for (const block of output) {
+      const content = Array.isArray(block.content)
+        ? (block.content as Array<Record<string, unknown>>)
+        : []
+      for (const part of content) {
+        if (!text && typeof part.text === 'string') {
+          text += part.text
+        }
+        const anns = Array.isArray(part.annotations)
+          ? (part.annotations as Array<{ url?: string }>)
+          : []
+        for (const a of anns) {
+          if (a.url) citations.add(a.url)
+        }
+      }
+    }
+    return {
+      text: text.trim() || '{}',
+      usedWebSearch: req.usedWebSearch,
+      model: req.model,
+      citations: Array.from(citations),
+    }
+  }
+
+  if (req.parser === 'anthropic') {
+    const blocks = Array.isArray(data.content)
+      ? (data.content as Array<Record<string, unknown>>)
+      : []
+    const textParts: string[] = []
+    for (const b of blocks) {
+      if (b.type === 'text' && typeof b.text === 'string') {
+        textParts.push(b.text)
+      }
+      const cits = Array.isArray(b.citations)
+        ? (b.citations as Array<{ url?: string }>)
+        : []
+      for (const c of cits) {
+        if (c.url) citations.add(c.url)
+      }
+    }
+    return {
+      text: textParts.join('\n').trim() || '{}',
+      usedWebSearch: req.usedWebSearch,
+      model: req.model,
+      citations: Array.from(citations),
+    }
+  }
+
+  // OpenAI-compatible chat completions (OpenRouter :online, Perplexity, Ollama, etc.)
+  const choices = Array.isArray(data.choices)
+    ? (data.choices as Array<{
+        message?: {
+          content?: string
+          annotations?: Array<{ url_citation?: { url?: string }; url?: string }>
+        }
+      }>)
+    : []
+  const msg = choices[0]?.message
+  if (Array.isArray(data.citations)) {
+    for (const u of data.citations) {
+      if (typeof u === 'string') citations.add(u)
+    }
+  }
+  for (const a of msg?.annotations ?? []) {
+    const u = a.url_citation?.url ?? a.url
+    if (u) citations.add(u)
+  }
+
+  return {
+    text: (msg?.content ?? '{}').trim(),
+    usedWebSearch: req.usedWebSearch,
+    model: req.model,
+    citations: Array.from(citations),
+  }
+}
 
 export async function callLlmJson(
   cfg: LlmConfig,
@@ -59,7 +441,7 @@ export async function callLlmJson(
     return data.content?.[0]?.text ?? '{}'
   }
 
-  // OpenAI, Gemini, OpenRouter, Ollama, or CheaperInference (OpenAI-compatible)
+  // OpenAI, Gemini, OpenRouter, Perplexity, Ollama, or CheaperInference (OpenAI-compatible)
   let endpoint = `${CHEAPER_INFERENCE_BASE_URL}/chat/completions`
   let model = cfg.model || 'gemini-2.5-flash'
   const headers: Record<string, string> = {
@@ -70,6 +452,11 @@ export async function callLlmJson(
     const base = (cfg.baseUrl?.trim() || 'https://openrouter.ai/api/v1').replace(/\/+$/, '')
     endpoint = `${base}/chat/completions`
     model = cfg.model || 'google/gemini-2.5-flash'
+    headers.Authorization = `Bearer ${cfg.apiKey}`
+  } else if (cfg.provider === 'perplexity') {
+    const base = (cfg.baseUrl?.trim() || PERPLEXITY_BASE_URL).replace(/\/+$/, '')
+    endpoint = `${base}/chat/completions`
+    model = cfg.model || 'sonar'
     headers.Authorization = `Bearer ${cfg.apiKey}`
   } else if (cfg.provider === 'openai') {
     const base = (cfg.baseUrl?.trim() || 'https://api.openai.com/v1').replace(/\/+$/, '')

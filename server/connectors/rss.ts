@@ -399,6 +399,40 @@ export async function discoverFeedsFromUrl(
     }
   }
 
+  if (parsedUrl.hostname === 'bsky.app') {
+    const profileMatch = parsedUrl.pathname.match(/^\/profile\/([a-zA-Z0-9._:-]+)/)
+    if (profileMatch) {
+      const handle = profileMatch[1].replace(/^@/, '')
+      return [
+        {
+          name: `Bluesky @${handle}`,
+          connectorType: 'bluesky',
+          urlOrQuery: `actors:${handle}`,
+          siteUrl: `https://bsky.app/profile/${handle}`,
+          description: `Bluesky practitioner feed for @${handle}`,
+        },
+      ]
+    }
+  }
+
+  if (parsedUrl.hostname === 'arxiv.org' || parsedUrl.hostname === 'rss.arxiv.org') {
+    const catMatch = parsedUrl.pathname.match(
+      /^\/(?:list|rss)\/([a-zA-Z0-9._-]+)/
+    )
+    if (catMatch) {
+      const cat = catMatch[1]
+      return [
+        {
+          name: `ArXiv (${cat})`,
+          connectorType: 'arxiv',
+          urlOrQuery: cat,
+          siteUrl: `https://arxiv.org/list/${cat}/recent`,
+          description: `ArXiv scientific preprint stream for ${cat}`,
+        },
+      ]
+    }
+  }
+
   if (parsedUrl.hostname === 'lobste.rs') {
     const tagMatch = parsedUrl.pathname.match(/^\/t\/([a-z0-9\-+.]+)/i)
     if (tagMatch) {
@@ -410,6 +444,31 @@ export async function discoverFeedsFromUrl(
           siteUrl: `https://lobste.rs/t/${tagMatch[1]}`,
         },
       ]
+    }
+  }
+
+  // Substack direct /feed probe fallback (Substack homepages sometimes rate-limit HTML while /feed is open XML)
+  if (parsedUrl.hostname.endsWith('.substack.com') && !parsedUrl.pathname.endsWith('/feed')) {
+    const feedUrl = `${parsedUrl.origin}/feed`
+    try {
+      const subRes = await cleanHttpFetch(feedUrl, { timeoutMs: 8000 })
+      if (subRes.ok) {
+        const subText = await subRes.text()
+        const parsed = parseFeedPayload(subText, feedUrl)
+        if (parsed.items.length > 0 || parsed.feedTitle) {
+          return [
+            {
+              name: parsed.feedTitle ?? parsedUrl.hostname,
+              connectorType: 'rss',
+              urlOrQuery: feedUrl,
+              siteUrl: parsed.siteUrl ?? parsedUrl.origin,
+              sampleCount: parsed.items.length,
+            },
+          ]
+        }
+      }
+    } catch {
+      // Fall through to normal HTML discovery
     }
   }
 
