@@ -832,8 +832,8 @@ export async function recomputeAllClusterScores(
         (bestCompiled.intent === 'research' || activeLens === 'researcher')
     )
     // Intent-aware freshness decay:
-    // - Research topics: ~28-day half-life (150d horizon) so fresh curator-vetted breakthroughs
-    //   naturally lead the feed without letting 3-month-old conference batches squat at #1-#5
+    // - Research topics: ~28-day half-life (150d horizon) so fresh peer-reviewed or corroborated
+    //   work naturally leads the feed without letting 3-month-old batches squat at #1-#5
     // - News/Engineering topics: ~2.8-day half-life (60d horizon)
     const rawFreshness = isResearchTopic
       ? Math.exp(-ageDays / 40) - (ageDays > 75 ? (ageDays - 75) * 0.01 : 0)

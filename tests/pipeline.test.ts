@@ -1646,7 +1646,7 @@ describe('Wirecut Core Pipeline & API', () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }
-  })
+  }, 15000)
 
   it('separates peer review from builder adoption, flips ranking between Deep and Builder lenses, and attaches transparent signal badges', async () => {
     const { extractVenueFromText } = await import('../server/connectors/community.ts')

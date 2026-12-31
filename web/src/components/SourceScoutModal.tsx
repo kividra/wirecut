@@ -276,7 +276,7 @@ export function SourceScoutModal({
                 <strong>Perplexity Sonar</strong>) only on-demand to discover
                 high-signal primary writers, labs, critics, and feeds — then
                 verifies every feed locally for liveness, cadence, and depth.
-                Daily reading stays 100% local and \$0.
+                Daily reading stays 100% local and $0.
               </p>
               <button
                 type="button"

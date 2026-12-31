@@ -573,7 +573,12 @@ export function createServerApp(
             runDiscovery: true,
           })
           .catch((err) => {
-            console.warn('[Wirecut] Topic background sync failed:', err)
+            if (
+              !(err instanceof Error) ||
+              !err.message.includes('database is not open')
+            ) {
+              console.warn('[Wirecut] Topic background sync failed:', err)
+            }
           })
       } else {
         void syncEngine.runBackgroundDiscoveryPass().catch((err) => {
@@ -873,7 +878,12 @@ export function createServerApp(
           staged: false,
         })
         .catch((err) => {
-          console.warn('[Wirecut] Scout apply background sync failed:', err)
+          if (
+            !(err instanceof Error) ||
+            !err.message.includes('database is not open')
+          ) {
+            console.warn('[Wirecut] Scout apply background sync failed:', err)
+          }
         })
     } else if (mutedCount > 0) {
       void scheduleRecomputeClusterScores(appDb).catch(() => null)
