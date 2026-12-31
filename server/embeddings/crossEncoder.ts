@@ -20,27 +20,39 @@ interface CrossEncoderBundle {
 let bundlePromise: Promise<CrossEncoderBundle> | null = null
 let loadedModelName: string | null = null
 
+async function loadCrossEncoderBundle(modelName: string): Promise<CrossEncoderBundle> {
+  const { AutoTokenizer, AutoModelForSequenceClassification, env } =
+    await import('@huggingface/transformers')
+  env.cacheDir =
+    process.env.HF_HOME || path.resolve(process.cwd(), 'data', 'models')
+  const [tokenizer, model] = await Promise.all([
+    AutoTokenizer.from_pretrained(modelName),
+    AutoModelForSequenceClassification.from_pretrained(modelName, {
+      dtype: 'q8',
+    }),
+  ])
+  return {
+    tokenizer: tokenizer as unknown as CrossEncoderBundle['tokenizer'],
+    model: model as unknown as CrossEncoderBundle['model'],
+  }
+}
+
 async function getCrossEncoder(modelName: string): Promise<CrossEncoderBundle> {
   if (bundlePromise && loadedModelName === modelName) {
     return bundlePromise
   }
+  const prevPromise = bundlePromise
+  const prevModel = loadedModelName
   loadedModelName = modelName
-  bundlePromise = (async () => {
-    const { AutoTokenizer, AutoModelForSequenceClassification, env } =
-      await import('@huggingface/transformers')
-    env.cacheDir = path.resolve(process.cwd(), 'data', 'models')
-    const [tokenizer, model] = await Promise.all([
-      AutoTokenizer.from_pretrained(modelName),
-      AutoModelForSequenceClassification.from_pretrained(modelName, {
-        dtype: 'q8',
-      }),
-    ])
-    return {
-      tokenizer: tokenizer as unknown as CrossEncoderBundle['tokenizer'],
-      model: model as unknown as CrossEncoderBundle['model'],
+  const nextPromise = loadCrossEncoderBundle(modelName).catch((err) => {
+    if (bundlePromise === nextPromise) {
+      bundlePromise = prevPromise
+      loadedModelName = prevModel
     }
-  })()
-  return bundlePromise
+    throw err
+  })
+  bundlePromise = nextPromise
+  return nextPromise
 }
 
 /**
@@ -52,12 +64,12 @@ export function calibrateCrossEncoderLogit(logit: number): number {
   return 1 / (1 + Math.exp(-z))
 }
 
-export async function scorePairsWithCrossEncoder(
-  pairs: Array<{ query: string; document: string }>,
-  modelName = DEFAULT_CROSS_ENCODER_MODEL
+async function runCrossEncoderScoring(
+  bundle: CrossEncoderBundle,
+  pairs: Array<{ query: string; document: string }>
 ): Promise<number[]> {
   if (pairs.length === 0) return []
-  const { tokenizer, model } = await getCrossEncoder(modelName)
+  const { tokenizer, model } = bundle
   const probs: number[] = []
   const batchSize = 8
 
@@ -83,6 +95,15 @@ export async function scorePairsWithCrossEncoder(
   }
 
   return probs
+}
+
+export async function scorePairsWithCrossEncoder(
+  pairs: Array<{ query: string; document: string }>,
+  modelName = DEFAULT_CROSS_ENCODER_MODEL
+): Promise<number[]> {
+  if (pairs.length === 0) return []
+  const bundle = await getCrossEncoder(modelName)
+  return runCrossEncoderScoring(bundle, pairs)
 }
 
 export async function verifyCrossEncoderModel(modelName: string): Promise<{
@@ -121,15 +142,17 @@ export async function verifyCrossEncoderModel(modelName: string): Promise<{
     )
   }
 
-  const probs = await scorePairsWithCrossEncoder(
-    [
-      {
-        query: 'Machine learning systems',
-        document: 'Distributed training and inference optimization for neural networks.',
-      },
-    ],
-    clean
-  )
+  const bundle =
+    bundlePromise && loadedModelName === clean
+      ? await bundlePromise
+      : await loadCrossEncoderBundle(clean)
+
+  const probs = await runCrossEncoderScoring(bundle, [
+    {
+      query: 'Machine learning systems',
+      document: 'Distributed training and inference optimization for neural networks.',
+    },
+  ])
   if (!Number.isFinite(probs[0])) {
     throw new Error(`Model "${clean}" did not return a valid reranker score.`)
   }

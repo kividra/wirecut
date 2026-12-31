@@ -17,7 +17,7 @@ const TRACKING_PARAMS = new Set([
   'mc_cid',
   'mc_eid',
   'ck_subscriber_id',
-  ' s',
+  's',
 ])
 
 export function canonicalizeUrl(rawUrl: string): string {

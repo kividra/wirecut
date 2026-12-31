@@ -247,7 +247,11 @@ export function parseCookieHeader(
     const key = part.slice(0, eqIdx).trim()
     const val = part.slice(eqIdx + 1).trim()
     if (key) {
-      result[key] = decodeURIComponent(val)
+      try {
+        result[key] = decodeURIComponent(val)
+      } catch {
+        result[key] = val
+      }
     }
   }
   return result

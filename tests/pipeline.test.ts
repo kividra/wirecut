@@ -46,7 +46,7 @@ import {
   verifySessionToken,
 } from '../server/security.ts'
 
-describe('SignalFeed Core Pipeline & API', () => {
+describe('Wirecut Core Pipeline & API', () => {
   it('canonicalizes tracking params, domains, and ArXiv PDF links', () => {
     expect(
       canonicalizeUrl(
@@ -1145,4 +1145,127 @@ describe('SignalFeed Core Pipeline & API', () => {
     expect(themeRes.status).toBe(200)
     expect(appDb.getProfile().uiPrefs.theme).toBe('light')
   })
+
+  it('guards against malformed cookies, invalid JSON, SSRF on POST /api/sources, out-of-range HTML entities, and RSS array links', async () => {
+    const { parseCookieHeader } = await import('../server/security.ts')
+    const { stripHtmlToSnippet } = await import('../server/connectors/types.ts')
+
+    // Malformed percent encoding in Cookie header must not throw URIError
+    const parsedCookies = parseCookieHeader('bad=%E0%A4%A; sf_session=abc')
+    expect(parsedCookies.bad).toBe('%E0%A4%A')
+    expect(parsedCookies.sf_session).toBe('abc')
+
+    // Out-of-range numeric HTML entities must not throw RangeError
+    expect(stripHtmlToSnippet('Hello &#99999999; &#x110000; &#65;')).toBe(
+      'Hello &#99999999; &#x110000; A'
+    )
+
+    // RSS 2.0 items with multiple <link> nodes (parsed as array) must still extract the link
+    const multiLinkRss = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+        <channel>
+          <title>Multi Link Blog</title>
+          <link>https://multi.example.org/</link>
+          <item>
+            <title>Handling Array Links in RSS</title>
+            <link>https://multi.example.org/posts/array-links</link>
+            <link href="https://multi.example.org/posts/array-links"/>
+            <description>Clean RSS description.</description>
+          </item>
+        </channel>
+      </rss>`
+    const rssParsed = parseFeedPayload(multiLinkRss, 'https://multi.example.org/rss.xml')
+    expect(rssParsed.items).toHaveLength(1)
+    expect(rssParsed.items[0].url).toBe('https://multi.example.org/posts/array-links')
+
+    // Canonicalization strips Twitter 's' tracking param
+    expect(canonicalizeUrl('https://example.org/post?s=20&utm_medium=social')).toBe(
+      'https://example.org/post'
+    )
+
+    const appDb = new AppDatabase(':memory:')
+    const { app } = createServerApp(appDb)
+
+    // Malformed JSON returns 400 instead of 500
+    const badJsonRes = await app.request('/api/profile', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{invalid-json',
+    })
+    expect(badJsonRes.status).toBe(400)
+
+    // POST /api/sources blocks private/internal SSRF URLs for RSS
+    const ssrfSourceRes = await app.request('/api/sources', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        connectorType: 'rss',
+        name: 'Internal Metadata',
+        urlOrQuery: 'http://169.254.169.254/latest/meta-data/',
+      }),
+    })
+    expect(ssrfSourceRes.status).toBe(400)
+
+    // GET /api/stream handles NaN/negative limit safely
+    const streamRes = await app.request('/api/stream?limit=abc&offset=-5')
+    expect(streamRes.status).toBe(200)
+  })
+
+  it('reverses feedback/save stats cleanly on toggle and cleans up orphaned clusters when deleting a source', () => {
+    const appDb = new AppDatabase(':memory:')
+    const src = appDb.upsertSource({
+      connectorType: 'rss',
+      name: 'Temp Blog',
+      urlOrQuery: 'https://temp-blog.example.org/rss.xml',
+      siteUrl: 'https://temp-blog.example.org',
+      status: 'active',
+      trustScore: 0.7,
+    })
+
+    ingestSourceItems(appDb, src, [
+      {
+        externalId: 'tmp-1',
+        url: 'https://temp-blog.example.org/post-1',
+        title: 'Reversible Feedback Signal Test',
+        snippet: 'Testing upvote/save toggle symmetry.',
+        publishedAt: new Date().toISOString(),
+      },
+    ])
+
+    const cluster = appDb.queryClusters({ includeGated: true })[0]
+    expect(cluster).toBeDefined()
+
+    // Toggle upvote on then off -> stats.upvotes and trustScore return to baseline
+    appDb.recordClusterInteraction(cluster.id, { feedback: 1 })
+    const afterUp = appDb.getSourceById(src.id)!
+    expect(afterUp.stats.upvotes).toBe(1)
+    expect(afterUp.trustScore).toBeCloseTo(0.78, 3)
+
+    appDb.recordClusterInteraction(cluster.id, { feedback: 0 })
+    const afterUndo = appDb.getSourceById(src.id)!
+    expect(afterUndo.stats.upvotes).toBe(0)
+    expect(afterUndo.trustScore).toBeCloseTo(0.7, 3)
+
+    // Toggle save on then off -> stats.saves returns to 0
+    appDb.recordClusterInteraction(cluster.id, { toggleSaved: true })
+    expect(appDb.getSourceById(src.id)!.stats.saves).toBe(1)
+    appDb.recordClusterInteraction(cluster.id, { toggleSaved: true })
+    expect(appDb.getSourceById(src.id)!.stats.saves).toBe(0)
+
+    // Punctuation-only search must not bypass is_gated = 0
+    appDb.db.prepare('UPDATE clusters SET is_gated = 1 WHERE id = ?').run(cluster.id)
+    expect(appDb.queryClusters({ searchQuery: '???' })).toHaveLength(0)
+
+    // Deleting the sole source removes orphaned cluster + FTS row cleanly
+    appDb.deleteSource(src.id)
+    const remainingCluster = appDb.db
+      .prepare('SELECT COUNT(*) as c FROM clusters WHERE id = ?')
+      .get(cluster.id) as { c: number }
+    const remainingFts = appDb.db
+      .prepare('SELECT COUNT(*) as c FROM clusters_fts WHERE cluster_id = ?')
+      .get(cluster.id) as { c: number }
+    expect(remainingCluster.c).toBe(0)
+    expect(remainingFts.c).toBe(0)
+  })
 })
+

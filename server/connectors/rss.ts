@@ -49,10 +49,16 @@ export function parseFeedPayload(
 
   // 1. Check JSON Feed 1.0 / 1.1
   if (trimmed.startsWith('{')) {
-    const json = JSON.parse(trimmed) as Record<string, unknown>
+    let json: Record<string, unknown> | null = null
+    try {
+      json = JSON.parse(trimmed) as Record<string, unknown>
+    } catch {
+      json = null
+    }
     if (
-      String(json.version ?? '').includes('jsonfeed.org') ||
-      Array.isArray(json.items)
+      json &&
+      (String(json.version ?? '').includes('jsonfeed.org') ||
+        Array.isArray(json.items))
     ) {
       const rawItems = asArray(json.items as Record<string, unknown>[])
       const items: RawFetchedItem[] = []
@@ -170,10 +176,21 @@ export function parseFeedPayload(
     const items: RawFetchedItem[] = []
 
     for (const item of rawItems.slice(0, 40)) {
-      const linkText =
-        readText(item.link) ||
-        readText(item.guid) ||
-        String((item.link as Record<string, unknown> | undefined)?.['@_href'] ?? '')
+      let linkText = ''
+      for (const linkNode of asArray(item.link)) {
+        const candidate =
+          readText(linkNode) ||
+          (typeof linkNode === 'object' && linkNode !== null
+            ? String((linkNode as Record<string, unknown>)['@_href'] ?? '')
+            : '')
+        if (candidate) {
+          linkText = candidate
+          break
+        }
+      }
+      if (!linkText) {
+        linkText = readText(item.guid)
+      }
       const url = resolveUrlMaybe(linkText, feedUrl)
       const title = stripHtmlToSnippet(readText(item.title), 220)
       if (!url || !title) continue

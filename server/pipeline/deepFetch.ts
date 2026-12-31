@@ -112,10 +112,13 @@ export async function digDeeperForStream(
     ...queries.slice(0, 2).map(async (q) => {
       try {
         const start = page * 15
-        const searchQ = `all:${q.terms
+        const terms = q.terms
           .split(/\s+/)
+          .filter(Boolean)
           .slice(0, 3)
-          .join('+AND+all:')}`
+          .map((t) => `all:${encodeURIComponent(t)}`)
+        if (terms.length === 0) return
+        const searchQ = terms.join('+AND+')
         const url = `https://export.arxiv.org/api/query?search_query=${searchQ}&sortBy=submittedDate&sortOrder=descending&start=${start}&max_results=15`
         const res = await cleanHttpFetch(url, {
           accept: 'application/atom+xml',

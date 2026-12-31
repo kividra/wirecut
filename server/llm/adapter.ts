@@ -59,7 +59,7 @@ export async function callLlmJson(
     return data.content?.[0]?.text ?? '{}'
   }
 
-  // CheaperInference (also routes legacy openai/gemini configs), OpenRouter, or Ollama
+  // OpenAI, Gemini, OpenRouter, Ollama, or CheaperInference (OpenAI-compatible)
   let endpoint = `${CHEAPER_INFERENCE_BASE_URL}/chat/completions`
   let model = cfg.model || 'gemini-2.5-flash'
   const headers: Record<string, string> = {
@@ -67,8 +67,21 @@ export async function callLlmJson(
   }
 
   if (cfg.provider === 'openrouter') {
-    endpoint = 'https://openrouter.ai/api/v1/chat/completions'
+    const base = (cfg.baseUrl?.trim() || 'https://openrouter.ai/api/v1').replace(/\/+$/, '')
+    endpoint = `${base}/chat/completions`
     model = cfg.model || 'google/gemini-2.5-flash'
+    headers.Authorization = `Bearer ${cfg.apiKey}`
+  } else if (cfg.provider === 'openai') {
+    const base = (cfg.baseUrl?.trim() || 'https://api.openai.com/v1').replace(/\/+$/, '')
+    endpoint = `${base}/chat/completions`
+    model = cfg.model || 'gpt-4o-mini'
+    headers.Authorization = `Bearer ${cfg.apiKey}`
+  } else if (cfg.provider === 'gemini') {
+    const base = (
+      cfg.baseUrl?.trim() || 'https://generativelanguage.googleapis.com/v1beta/openai'
+    ).replace(/\/+$/, '')
+    endpoint = `${base}/chat/completions`
+    model = cfg.model || 'gemini-2.5-flash'
     headers.Authorization = `Bearer ${cfg.apiKey}`
   } else if (cfg.provider === 'ollama') {
     const base = (cfg.baseUrl || 'http://127.0.0.1:11434').replace(/\/+$/, '')
@@ -330,7 +343,7 @@ Return JSON matching:
         })
       }
     } catch (err) {
-      console.warn('[SignalFeed] LLM synthesis unavailable, using deterministic Tier-1 briefing:', err)
+      console.warn('[Wirecut] LLM synthesis unavailable, using deterministic Tier-1 briefing:', err)
     }
   }
 

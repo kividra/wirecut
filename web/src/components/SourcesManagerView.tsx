@@ -5,6 +5,7 @@ import {
   Plus,
   RotateCcw,
   Sparkles,
+  Trash2,
   Upload,
   VolumeX,
 } from 'lucide-react'
@@ -17,7 +18,7 @@ import type {
   Topic,
 } from '@shared/types.ts'
 import { api } from '../api.ts'
-import { formatRelativeTime } from './StoryCard.tsx'
+import { formatRelativeTime } from '../utils.ts'
 
 interface SourcesManagerViewProps {
   sources: Source[]
@@ -37,6 +38,7 @@ export function SourcesManagerView({
   const [autoDiscoverMsg, setAutoDiscoverMsg] = useState<string | null>(null)
   const [discovered, setDiscovered] = useState<DiscoveredFeedCandidate[]>([])
   const [discoverError, setDiscoverError] = useState<string | null>(null)
+  const [actionError, setActionError] = useState<string | null>(null)
   const [importingOpml, setImportingOpml] = useState(false)
   const [opmlStatusMsg, setOpmlStatusMsg] = useState<string | null>(null)
   const opmlInputRef = useRef<HTMLInputElement | null>(null)
@@ -51,6 +53,7 @@ export function SourcesManagerView({
   const handleAutoDiscoverNow = async () => {
     setAutoDiscovering(true)
     setAutoDiscoverMsg(null)
+    setActionError(null)
     try {
       const res = await api.runAutoDiscovery()
       onSourcesChanged(res.sources)
@@ -60,6 +63,10 @@ export function SourcesManagerView({
               res.addedCount === 1 ? '' : 's'
             } (probed ${res.probedDomains} domains).`
           : `Probed ${res.probedDomains} domains — no higher-signal new feeds found right now.`
+      )
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : 'Auto-discovery failed'
       )
     } finally {
       setAutoDiscovering(false)
@@ -92,6 +99,7 @@ export function SourcesManagerView({
 
   const handleSubscribeCandidate = async (c: DiscoveredFeedCandidate) => {
     setAddingSource(true)
+    setActionError(null)
     try {
       const res = await api.addSource({
         connectorType: c.connectorType,
@@ -105,6 +113,10 @@ export function SourcesManagerView({
         prev.filter((item) => item.urlOrQuery !== c.urlOrQuery)
       )
       setDiscoverUrl('')
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : 'Could not add source'
+      )
     } finally {
       setAddingSource(false)
     }
@@ -114,6 +126,7 @@ export function SourcesManagerView({
     e.preventDefault()
     if (!manualName.trim() || !manualQuery.trim()) return
     setAddingSource(true)
+    setActionError(null)
     try {
       const res = await api.addSource({
         connectorType: manualConnector,
@@ -125,14 +138,37 @@ export function SourcesManagerView({
       onSourcesChanged(res.sources)
       setManualName('')
       setManualQuery('')
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : 'Could not add source'
+      )
     } finally {
       setAddingSource(false)
     }
   }
 
   const handleStatusChange = async (id: string, status: SourceStatus) => {
-    const res = await api.setSourceStatus(id, status)
-    onSourcesChanged(res.sources)
+    setActionError(null)
+    try {
+      const res = await api.setSourceStatus(id, status)
+      onSourcesChanged(res.sources)
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : 'Could not update source'
+      )
+    }
+  }
+
+  const handleDeleteSource = async (id: string) => {
+    setActionError(null)
+    try {
+      const res = await api.deleteSource(id)
+      onSourcesChanged(res.sources)
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : 'Could not delete source'
+      )
+    }
   }
 
   const counts = {
@@ -250,6 +286,17 @@ export function SourcesManagerView({
             }}
           >
             {opmlStatusMsg}
+          </div>
+        )}
+        {actionError && (
+          <div
+            style={{
+              marginTop: 8,
+              fontSize: '0.82rem',
+              color: 'var(--signal-danger)',
+            }}
+          >
+            {actionError}
           </div>
         )}
       </header>
@@ -626,6 +673,17 @@ export function SourcesManagerView({
                       onClick={() => handleStatusChange(s.id, 'muted')}
                     >
                       <VolumeX size={14} />
+                    </button>
+                  )}
+                  {(s.status === 'muted' || s.status === 'decayed') && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      title="Delete source"
+                      aria-label={`Delete ${s.name}`}
+                      onClick={() => void handleDeleteSource(s.id)}
+                    >
+                      <Trash2 size={14} />
                     </button>
                   )}
                 </div>

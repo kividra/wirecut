@@ -1,0 +1,61 @@
+appId: com.wirecut.desktop
+productName: Wirecut
+copyright: Copyright © 2026 Wirecut Contributors
+
+directories:
+  output: release
+  buildResources: build
+
+asar: true
+asarUnpack:
+  - "node_modules/onnxruntime-node/**/*"
+
+files:
+  - "dist-electron/**/*"
+  - "web/dist/**/*"
+  - "build/icon.png"
+  - "package.json"
+  - "node_modules/**/*"
+  # Exclude non-Windows native ONNX Runtime & Sharp binaries to keep installer lean
+  - "!node_modules/onnxruntime-node/bin/napi-v6/linux/**/*"
+  - "!node_modules/onnxruntime-node/bin/napi-v6/darwin/**/*"
+  - "!node_modules/onnxruntime-node/bin/napi-v6/win32/arm64/**/*"
+  - "!node_modules/@img/sharp-linux-x64/**/*"
+  - "!node_modules/@img/sharp-libvips-linux-x64/**/*"
+  # onnxruntime-web is unused in Node/Electron (transformers.node.mjs uses onnxruntime-node)
+  - "!node_modules/onnxruntime-web/**/*"
+  # Exclude source maps and TypeScript declaration files from production bundle
+  - "!node_modules/**/*.map"
+  - "!node_modules/**/*.d.ts"
+  - "!node_modules/**/*.d.cts"
+  - "!node_modules/**/*.d.mts"
+  # Exclude CLI-only TypeScript runner (main process is pre-bundled to ESM JS)
+  - "!node_modules/tsx/**/*"
+  - "!node_modules/esbuild/**/*"
+  - "!node_modules/@esbuild/**/*"
+  - "!node_modules/get-tsconfig/**/*"
+  - "!node_modules/resolve-pkg-maps/**/*"
+  # Exclude nested workspace node_modules if any
+  - "!web/node_modules/**/*"
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  icon: build/icon.ico
+  artifactName: "Wirecut-Setup-${version}-${arch}.${ext}"
+  signAndEditExecutable: true
+
+nsis:
+  script: build/installer.nsi
+  installerLanguages:
+    - en_US
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Wirecut
+  uninstallDisplayName: Wirecut
+  deleteAppDataOnUninstall: false

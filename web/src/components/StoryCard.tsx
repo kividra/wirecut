@@ -8,6 +8,7 @@ import {
 import { memo, useState } from 'react'
 import type { FeedbackValue, StoryCluster } from '@shared/types.ts'
 import { getFaviconUrl, getTopicPalette } from '../topicColors.ts'
+import { formatRelativeTime, getHostname } from '../utils.ts'
 
 interface StoryCardProps {
   cluster: StoryCluster
@@ -23,28 +24,6 @@ interface StoryCardProps {
       feedback?: FeedbackValue
     }
   ) => void
-}
-
-export function formatRelativeTime(iso: string): string {
-  const diffSec = Math.max(
-    0,
-    Math.floor((Date.now() - new Date(iso).getTime()) / 1000)
-  )
-  if (diffSec < 60) return 'now'
-  const min = Math.floor(diffSec / 60)
-  if (min < 60) return `${min}m`
-  const hr = Math.floor(min / 60)
-  if (hr < 24) return `${hr}h`
-  const days = Math.floor(hr / 24)
-  return `${days}d`
-}
-
-export function getHostname(url: string): string {
-  try {
-    return new URL(url).hostname.replace(/^www\./, '')
-  } catch {
-    return url
-  }
 }
 
 export const StoryCard = memo(function StoryCard({
@@ -133,7 +112,7 @@ export const StoryCard = memo(function StoryCard({
             type="button"
             className="icon-action action-comment"
             onClick={() => onOpenReader(cluster)}
-            title="Read article & comments (o)"
+            title="Read article & comments (Q)"
           >
             <MessageSquare size={15} strokeWidth={1.75} />
             {cluster.commentCount > 0 && <span>{cluster.commentCount}</span>}

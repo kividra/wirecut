@@ -136,7 +136,7 @@ async function extractArticleBody(cluster: StoryCluster): Promise<{
     return {
       title: cluster.representativeTitle,
       byline: cluster.author,
-      siteName: new URL(targetUrl).hostname,
+      siteName: safeHostname(targetUrl),
       cleanHtml: fallbackHtml,
       excerpt: cluster.snippet || null,
       wordCount: words,
@@ -168,7 +168,7 @@ async function extractArticleBody(cluster: StoryCluster): Promise<{
       return {
         title: cluster.representativeTitle,
         byline: cluster.author,
-        siteName: parsed?.siteName ?? new URL(targetUrl).hostname,
+        siteName: parsed?.siteName ?? safeHostname(targetUrl),
         cleanHtml: fallbackHtml,
         excerpt: cluster.snippet || null,
         wordCount: Math.max(wordCount, 20),
@@ -179,7 +179,7 @@ async function extractArticleBody(cluster: StoryCluster): Promise<{
     return {
       title: parsed.title || cluster.representativeTitle,
       byline: parsed.byline || cluster.author,
-      siteName: parsed.siteName || new URL(targetUrl).hostname,
+      siteName: parsed.siteName || safeHostname(targetUrl),
       cleanHtml: sanitizeCleanHtml(parsed.content),
       excerpt: parsed.excerpt ? stripHtmlToSnippet(parsed.excerpt, 280) : null,
       wordCount,

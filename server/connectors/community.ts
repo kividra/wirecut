@@ -1,6 +1,6 @@
 import { XMLParser } from 'fast-xml-parser'
 import type { Source } from '../../shared/types.ts'
-import { parseFeedPayload } from './rss.ts'
+import { fetchRssSource, parseFeedPayload } from './rss.ts'
 import {
   cleanHttpFetch,
   type FetchSourceResponse,
@@ -167,8 +167,8 @@ export async function fetchRedditSource(
         title,
         author: post.author ? `u/${String(post.author)}` : null,
         snippet: stripHtmlToSnippet(post.selftext ?? '', 340),
-        publishedAt: post.created_utc
-          ? new Date(Number(post.created_utc) * 1000).toISOString()
+        publishedAt: Number.isFinite(Number(post.created_utc)) && Number(post.created_utc) > 0
+          ? safeIsoDate(new Date(Number(post.created_utc) * 1000).toISOString())
           : new Date().toISOString(),
         commentsUrl: permalink,
         scorePoints: Number(post.score ?? 0),
@@ -266,7 +266,7 @@ export async function fetchBlueskySource(
     : ['simonwillison.net', 'jvns.ca', 'mitchellh.com']
 
   const allPosts: Array<Record<string, unknown>> = []
-  await Promise.all(
+  const actorResults = await Promise.allSettled(
     actors.slice(0, 5).map(async (actor) => {
       const endpoint = `https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed?actor=${encodeURIComponent(
         actor
@@ -281,6 +281,12 @@ export async function fetchBlueskySource(
       }
     })
   )
+  if (
+    actorResults.length > 0 &&
+    actorResults.every((r) => r.status === 'rejected')
+  ) {
+    throw actorResults[0].reason
+  }
 
   const items: RawFetchedItem[] = []
   for (const post of allPosts) {
@@ -344,7 +350,7 @@ export async function fetchArxivSource(
 
   if (catMatches.length > 0) {
     const combined: RawFetchedItem[] = []
-    await Promise.all(
+    const catResults = await Promise.allSettled(
       catMatches.slice(0, 2).map(async (cat) => {
         const rssUrl = `https://rss.arxiv.org/rss/${cat}`
         const res = await cleanHttpFetch(rssUrl, { timeoutMs: 10000 })
@@ -361,6 +367,12 @@ export async function fetchArxivSource(
         }
       })
     )
+    if (
+      catResults.length > 0 &&
+      catResults.every((r) => r.status === 'rejected')
+    ) {
+      throw catResults[0].reason
+    }
     return { items: combined }
   }
 
@@ -421,7 +433,7 @@ export async function fetchFromConnector(
 ): Promise<FetchSourceResponse> {
   switch (source.connectorType) {
     case 'rss':
-      return fetchRssSourceBridge(source)
+      return fetchRssSource(source)
     case 'hackernews':
       return fetchHackerNewsSource(source)
     case 'lobsters':
@@ -435,11 +447,4 @@ export async function fetchFromConnector(
     case 'arxiv':
       return fetchArxivSource(source)
   }
-}
-
-async function fetchRssSourceBridge(
-  source: Source
-): Promise<FetchSourceResponse> {
-  const { fetchRssSource } = await import('./rss.ts')
-  return fetchRssSource(source)
 }

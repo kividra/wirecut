@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { serve } from '@hono/node-server'
-import { serveStatic } from '@hono/node-server/serve-static'
 import { Hono } from 'hono'
 import { cors } from 'hono/cors'
 import { z } from 'zod'
@@ -9,6 +9,7 @@ import type {
   ConnectorType,
   FeedbackValue,
   SourceStatus,
+  UserProfile,
 } from '../shared/types.ts'
 import { discoverFeedsFromUrl } from './connectors/rss.ts'
 import { CLEAN_SOURCE_CATALOG, STARTER_TOPICS } from './db/catalog.ts'
@@ -53,7 +54,14 @@ import {
   verifySessionToken,
 } from './security.ts'
 
-export function createServerApp(customDb?: AppDatabase) {
+export interface ServerAppOptions {
+  staticDir?: string
+}
+
+export function createServerApp(
+  customDb?: AppDatabase,
+  options: ServerAppOptions = {}
+) {
   const appDb = customDb ?? new AppDatabase()
   const syncEngine = new SyncEngine(appDb)
   const loginLimiter = new LoginRateLimiter()
@@ -81,7 +89,7 @@ export function createServerApp(customDb?: AppDatabase) {
     app.use('/api/*', cors())
   }
 
-  // Global error handler: map Zod validation errors to clean 400 JSON; hide internal stack traces
+  // Global error handler: map Zod & JSON parse errors to clean 400 JSON; hide internal stack traces
   app.onError((err, c) => {
     if (err instanceof z.ZodError) {
       const firstIssue = err.issues[0]
@@ -98,6 +106,9 @@ export function createServerApp(customDb?: AppDatabase) {
         },
         400
       )
+    }
+    if (err instanceof SyntaxError) {
+      return c.json({ error: 'Invalid JSON request body' }, 400)
     }
     console.error('[Wirecut] Unhandled route error:', err)
     return c.json({ error: 'Internal server error' }, 500)
@@ -116,7 +127,7 @@ export function createServerApp(customDb?: AppDatabase) {
     }
   })
 
-  // Optional password-lock auth (active only when SIGNALFEED_PASSWORD is set)
+  // Optional password-lock auth (active only when WIRECUT_PASSWORD is set)
   app.get('/api/auth/status', (c) => {
     const enabled = isAuthEnabled()
     const cookies = parseCookieHeader(c.req.header('cookie'))
@@ -247,9 +258,71 @@ export function createServerApp(customDb?: AppDatabase) {
 
   // Profile & Onboarding update
   app.put('/api/profile', async (c) => {
-    const body = (await c.req.json()) as Record<string, unknown>
+    const profilePatchSchema = z.object({
+      onboardingCompleted: z.boolean().optional(),
+      antiInterestsText: z.string().max(4000).optional(),
+      mutedTerms: z.array(z.string().max(120)).max(200).optional(),
+      briefingSchedule: z
+        .object({
+          syncIntervalMinutes: z.number().min(5).max(1440).optional(),
+          briefingTimes: z.array(z.string().max(16)).max(12).optional(),
+          maxBriefingItems: z.number().min(3).max(50).optional(),
+        })
+        .optional(),
+      llmConfig: z
+        .object({
+          provider: z
+            .enum([
+              'none',
+              'cheaperinference',
+              'gemini',
+              'openai',
+              'anthropic',
+              'openrouter',
+              'ollama',
+            ])
+            .optional(),
+          apiKey: z.string().max(512).optional(),
+          model: z.string().max(160).optional(),
+          baseUrl: z.string().max(512).optional(),
+        })
+        .optional(),
+      embeddingConfig: z
+        .object({
+          provider: z
+            .enum([
+              'local',
+              'openrouter',
+              'cheaperinference',
+              'gemini',
+              'openai',
+              'ollama',
+            ])
+            .optional(),
+          model: z.string().max(160).optional(),
+          apiKey: z.string().max(512).optional(),
+          baseUrl: z.string().max(512).optional(),
+          textStrategy: z.enum(['concise', 'rich']).optional(),
+          savedModels: z.array(z.string().max(160)).max(30).optional(),
+          crossEncoderModel: z.string().max(160).optional(),
+          savedCrossEncoderModels: z.array(z.string().max(160)).max(30).optional(),
+        })
+        .optional(),
+      uiPrefs: z
+        .object({
+          density: z.enum(['comfortable', 'compact']).optional(),
+          theme: z.enum(['light', 'dark']).optional(),
+          diversityMode: z.enum(['off', 'balanced', 'high']).optional(),
+          explorationMode: z.enum(['off', 'low', 'balanced', 'high']).optional(),
+        })
+        .optional(),
+    })
+
+    const body = profilePatchSchema.parse(await c.req.json())
     const prev = appDb.getProfile()
-    const updated = appDb.updateProfile(body)
+    const updated = appDb.updateProfile(
+      body as Partial<Omit<UserProfile, 'syncInProgress'>>
+    )
 
     const rankingAffectingChange =
       body.antiInterestsText !== undefined ||
@@ -628,6 +701,23 @@ export function createServerApp(customDb?: AppDatabase) {
         .optional(),
     })
     const input = schema.parse(await c.req.json())
+
+    if (input.connectorType === 'rss') {
+      try {
+        await assertSafeOutboundUrl(input.urlOrQuery)
+      } catch (err) {
+        return c.json(
+          {
+            error:
+              err instanceof Error
+                ? err.message
+                : 'Invalid or blocked RSS feed URL.',
+          },
+          400
+        )
+      }
+    }
+
     const source = appDb.upsertSource({
       ...input,
       siteUrl: input.siteUrl || input.urlOrQuery,
@@ -656,6 +746,7 @@ export function createServerApp(customDb?: AppDatabase) {
       c.req.param('id'),
       status as SourceStatus
     )
+    if (!updated) return c.json({ error: 'Source not found' }, 404)
     await recomputeAllClusterScores(appDb)
     return c.json({ source: updated, sources: appDb.listSources() })
   })
@@ -677,11 +768,21 @@ export function createServerApp(customDb?: AppDatabase) {
     const unreadOnly = c.req.query('unreadOnly') === 'true'
     const showGated = c.req.query('showGated') === 'true'
     const searchQuery = c.req.query('q') || undefined
-    const minScore = c.req.query('minScore')
-      ? Number(c.req.query('minScore'))
-      : undefined
-    const limit = c.req.query('limit') ? Number(c.req.query('limit')) : 30
-    const offset = c.req.query('offset') ? Number(c.req.query('offset')) : 0
+    const rawMinScore = c.req.query('minScore')
+    const parsedMinScore =
+      rawMinScore !== undefined && rawMinScore !== '' ? Number(rawMinScore) : undefined
+    const minScore =
+      parsedMinScore !== undefined && Number.isFinite(parsedMinScore)
+        ? parsedMinScore
+        : undefined
+    const rawLimit = Number(c.req.query('limit'))
+    const limit = Number.isFinite(rawLimit)
+      ? Math.max(1, Math.min(200, Math.floor(rawLimit)))
+      : 30
+    const rawOffset = Number(c.req.query('offset'))
+    const offset = Number.isFinite(rawOffset)
+      ? Math.max(0, Math.floor(rawOffset))
+      : 0
 
     const profile = appDb.getProfile()
     const diversityMode = profile.uiPrefs.diversityMode ?? 'balanced'
@@ -767,15 +868,26 @@ export function createServerApp(customDb?: AppDatabase) {
 
   // Endless Stream loader: flushes staged items, paginates DB, and digs deeper into HN/ArXiv archives on the fly
   app.post('/api/stream/load-more', async (c) => {
-    const body = (await c.req.json().catch(() => ({}))) as {
-      topicId?: string
-      connectorType?: ConnectorType
-      sourceId?: string
-      unreadOnly?: boolean
-      showGated?: boolean
-      q?: string
-      excludeIds?: string[]
-    }
+    const loadMoreSchema = z.object({
+      topicId: z.string().optional(),
+      connectorType: z
+        .enum([
+          'rss',
+          'hackernews',
+          'lobsters',
+          'reddit',
+          'github',
+          'bluesky',
+          'arxiv',
+        ])
+        .optional(),
+      sourceId: z.string().optional(),
+      unreadOnly: z.boolean().optional(),
+      showGated: z.boolean().optional(),
+      q: z.string().optional(),
+      excludeIds: z.array(z.string()).max(2000).optional(),
+    })
+    const body = loadMoreSchema.parse(await c.req.json().catch(() => ({})))
 
     const excludeList = body.excludeIds ?? []
     const excludeSet = new Set<string>(excludeList)
@@ -1023,57 +1135,171 @@ export function createServerApp(customDb?: AppDatabase) {
     })
   })
 
-  // Serve built SPA in production mode
-  const distDir = path.resolve(process.cwd(), 'web', 'dist')
-  if (fs.existsSync(distDir)) {
-    app.use('/*', serveStatic({ root: './web/dist' }))
-    app.get('*', (c) => {
-      const indexHtml = fs.readFileSync(path.join(distDir, 'index.html'), 'utf-8')
-      return c.html(indexHtml)
+  // Serve built SPA in production mode (works regardless of process.cwd() on Linux/Windows/Electron)
+  const distDir = path.resolve(
+    options.staticDir ??
+      (fs.existsSync(path.resolve(process.cwd(), 'web', 'dist'))
+        ? path.resolve(process.cwd(), 'web', 'dist')
+        : path.resolve(import.meta.dirname, '..', 'web', 'dist'))
+  )
+  const indexHtmlPath = path.join(distDir, 'index.html')
+  if (fs.existsSync(indexHtmlPath)) {
+    const MIME_TYPES: Record<string, string> = {
+      '.html': 'text/html; charset=utf-8',
+      '.js': 'text/javascript; charset=utf-8',
+      '.mjs': 'text/javascript; charset=utf-8',
+      '.css': 'text/css; charset=utf-8',
+      '.json': 'application/json; charset=utf-8',
+      '.svg': 'image/svg+xml',
+      '.png': 'image/png',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.webp': 'image/webp',
+      '.ico': 'image/x-icon',
+      '.woff': 'font/woff',
+      '.woff2': 'font/woff2',
+      '.txt': 'text/plain; charset=utf-8',
+    }
+    const cachedIndexHtml = fs.readFileSync(indexHtmlPath, 'utf-8')
+
+    app.get('*', (c, next) => {
+      const reqPath = c.req.path
+      if (reqPath.startsWith('/api/') || reqPath === '/healthz' || reqPath === '/feed.xml') {
+        return next()
+      }
+      let decodedPath: string
+      try {
+        decodedPath = decodeURIComponent(reqPath)
+      } catch {
+        return c.text('Bad Request', 400)
+      }
+      const normalized = decodedPath.replace(/^\/+/, '')
+      if (normalized && !normalized.includes('\0')) {
+        const candidate = path.resolve(distDir, normalized)
+        if (
+          (candidate === distDir || candidate.startsWith(`${distDir}${path.sep}`)) &&
+          fs.existsSync(candidate) &&
+          fs.statSync(candidate).isFile()
+        ) {
+          const ext = path.extname(candidate).toLowerCase()
+          const contentType = MIME_TYPES[ext] ?? 'application/octet-stream'
+          const buf = fs.readFileSync(candidate)
+          return c.body(buf, 200, {
+            'Content-Type': contentType,
+            ...(normalized.startsWith('assets/')
+              ? { 'Cache-Control': 'public, max-age=31536000, immutable' }
+              : {}),
+          })
+        }
+      }
+      return c.html(cachedIndexHtml)
     })
   }
 
   return { app, appDb, syncEngine }
 }
 
-// Start HTTP server if executed directly
-const isMain =
-  import.meta.url === `file://${process.argv[1]}` ||
-  process.argv[1]?.endsWith('server/index.ts')
+export interface RunningWirecutServer {
+  port: number
+  hostname: string
+  url: string
+  appDb: AppDatabase
+  syncEngine: SyncEngine
+  close: () => Promise<void>
+}
 
-if (isMain) {
-  const port = Number(process.env.PORT || 3456)
-  const { app, appDb, syncEngine } = createServerApp()
-  syncEngine.startBackgroundLoop()
-
-  const server = serve({ fetch: app.fetch, port }, (info) => {
-    console.log(`[Wirecut] Server listening on http://127.0.0.1:${info.port}`)
+export async function startWirecutServer(opts: {
+  port?: number
+  hostname?: string
+  dbPath?: string
+  staticDir?: string
+  startBackgroundLoop?: boolean
+} = {}): Promise<RunningWirecutServer> {
+  const port = opts.port ?? Number(process.env.PORT || 3456)
+  const hostname = opts.hostname ?? process.env.HOST ?? '127.0.0.1'
+  const appDb = new AppDatabase(opts.dbPath)
+  const { app, syncEngine } = createServerApp(appDb, {
+    staticDir: opts.staticDir,
   })
+  if (opts.startBackgroundLoop !== false) {
+    syncEngine.startBackgroundLoop()
+  }
 
-  let shuttingDown = false
-  const shutdown = (signal: string) => {
-    if (shuttingDown) return
-    shuttingDown = true
-    console.log(`[Wirecut] Received ${signal}, shutting down cleanly…`)
-    syncEngine.stop()
-    server.close(() => {
-      try {
-        appDb.db.close()
-      } catch {
-        // already closed
-      }
-      process.exit(0)
+  return new Promise<RunningWirecutServer>((resolve, reject) => {
+    const server = serve({ fetch: app.fetch, port, hostname }, (info) => {
+      const boundPort = info.port
+      const url = `http://${hostname}:${boundPort}`
+      console.log(`[Wirecut] Server listening on ${url}`)
+      let closed = false
+      resolve({
+        port: boundPort,
+        hostname,
+        url,
+        appDb,
+        syncEngine,
+        close: () =>
+          new Promise<void>((resClose) => {
+            if (closed) {
+              resClose()
+              return
+            }
+            closed = true
+            syncEngine.stop()
+            const forceTimer = setTimeout(() => {
+              try {
+                appDb.db.close()
+              } catch {
+                // ignore
+              }
+              resClose()
+            }, 4000)
+            forceTimer.unref()
+            server.close(() => {
+              clearTimeout(forceTimer)
+              try {
+                appDb.db.close()
+              } catch {
+                // already closed
+              }
+              resClose()
+            })
+          }),
+      })
     })
-    setTimeout(() => {
+    server.once('error', (err) => {
+      syncEngine.stop()
       try {
         appDb.db.close()
       } catch {
         // ignore
       }
-      process.exit(0)
-    }, 5000).unref()
-  }
+      reject(err)
+    })
+  })
+}
 
-  process.on('SIGTERM', () => shutdown('SIGTERM'))
-  process.on('SIGINT', () => shutdown('SIGINT'))
+// Start HTTP server if executed directly via Node.js CLI (not inside Electron)
+const isMain =
+  !process.versions.electron &&
+  Boolean(process.argv[1]) &&
+  (import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href ||
+    process.argv[1].replace(/\\/g, '/').endsWith('server/index.ts'))
+
+if (isMain) {
+  const port = Number(process.env.PORT || 3456)
+  const hostname = process.env.HOST ?? '0.0.0.0'
+  void startWirecutServer({ port, hostname }).then((running) => {
+    let shuttingDown = false
+    const shutdown = (signal: string) => {
+      if (shuttingDown) return
+      shuttingDown = true
+      console.log(`[Wirecut] Received ${signal}, shutting down cleanly…`)
+      void running.close().finally(() => {
+        process.exit(0)
+      })
+    }
+
+    process.on('SIGTERM', () => shutdown('SIGTERM'))
+    process.on('SIGINT', () => shutdown('SIGINT'))
+  })
 }

@@ -36,7 +36,7 @@ import {
 } from './components/OnboardingAndSettingsModal.tsx'
 import { ReaderDrawer } from './components/ReaderDrawer.tsx'
 import { SourcesManagerView } from './components/SourcesManagerView.tsx'
-import { formatRelativeTime, StoryCard } from './components/StoryCard.tsx'
+import { StoryCard } from './components/StoryCard.tsx'
 import {
   KeyboardShortcutsModal,
   ToastBar,
@@ -44,6 +44,7 @@ import {
 } from './components/ToastAndShortcuts.tsx'
 import { TopicsAndRulesView } from './components/TopicsAndRulesView.tsx'
 import { getTopicPalette } from './topicColors.ts'
+import { formatRelativeTime } from './utils.ts'
 
 type ActiveView = 'stream' | 'saved' | 'topics' | 'sources'
 
@@ -60,6 +61,7 @@ const CONNECTOR_CHANNELS: ReadonlyArray<readonly [ConnectorType, string]> = [
 export default function App() {
   const [loadingInit, setLoadingInit] = useState(true)
   const [authLocked, setAuthLocked] = useState(false)
+  const [feedToken, setFeedToken] = useState<string | null>(null)
   const [authPassword, setAuthPassword] = useState('')
   const [authError, setAuthError] = useState<string | null>(null)
   const [authSubmitting, setAuthSubmitting] = useState(false)
@@ -143,8 +145,12 @@ export default function App() {
   const [readerLoading, setReaderLoading] = useState(false)
 
   // Keyboard focus index & armed vote highlight (A / D -> Space to confirm)
-  const [focusIdx, setFocusIdx] = useState<number>(0)
-  const [armedVote, setArmedVote] = useState<'up' | 'down' | null>(null)
+  const filterKey = `${activeView}|${selectedTopicId}|${selectedConnector}|${selectedSourceId}|${unreadOnly}|${showGated}|${debouncedQuery}`
+  const [focusState, setFocusState] = useState<{
+    key: string
+    idx: number
+    armed: 'up' | 'down' | null
+  }>({ key: '', idx: 0, armed: null })
   const searchInputRef = useRef<HTMLInputElement | null>(null)
 
   useEffect(() => {
@@ -194,8 +200,12 @@ export default function App() {
 
   const loadBootstrap = useCallback(async () => {
     try {
-      const data = await api.bootstrap()
+      const [data, auth] = await Promise.all([
+        api.bootstrap(),
+        api.authStatus().catch(() => null),
+      ])
       setAuthLocked(false)
+      setFeedToken(auth?.feedToken ?? null)
       setProfile(data.profile)
       setTopics(data.topics)
       setSources(data.sources)
@@ -217,7 +227,8 @@ export default function App() {
     setAuthSubmitting(true)
     setAuthError(null)
     try {
-      await api.login(authPassword)
+      const loginRes = await api.login(authPassword)
+      setFeedToken(loginRes.feedToken ?? null)
       setAuthPassword('')
       setAuthLocked(false)
       setLoadingInit(true)
@@ -309,6 +320,7 @@ export default function App() {
     if (activeView !== 'stream' || loadingMoreRef.current) return
     loadingMoreRef.current = true
     setLoadingMoreStream(true)
+    const reqSnap = streamReqSeqRef.current
     const activeFilterSnap = `${selectedTopicId}|${selectedConnector}|${selectedSourceId}|${unreadOnly}|${showGated}|${debouncedQuery}`
     try {
       const res = await api.loadMoreStream({
@@ -320,6 +332,7 @@ export default function App() {
         q: debouncedQuery || undefined,
         excludeIds: streamIdsRef.current,
       })
+      if (reqSnap !== streamReqSeqRef.current) return
       if (res.stagedSummary) setStagedSummary(res.stagedSummary)
       if (res.clusters.length > 0) {
         for (const item of res.clusters) {
@@ -705,13 +718,39 @@ export default function App() {
     return []
   }, [activeView, streamClusters])
 
-  useEffect(() => {
-    setFocusIdx(0)
-    setArmedVote(null)
-  }, [activeView, selectedTopicId, selectedConnector, debouncedQuery])
+  const focusIdx =
+    focusState.key === filterKey
+      ? Math.min(focusState.idx, Math.max(0, activeList.length - 1))
+      : 0
+  const armedVote = focusState.key === filterKey ? focusState.armed : null
 
   // Keyboard shortcuts (W/S move, Q open, E save, A/D highlight vote + Space confirm, F search, R sync, ?)
   useEffect(() => {
+    const setArmedVote = (
+      updater:
+        | ('up' | 'down' | null)
+        | ((prev: 'up' | 'down' | null) => 'up' | 'down' | null)
+    ) => {
+      setFocusState((prev) => {
+        const curIdx = prev.key === filterKey ? prev.idx : 0
+        const curArmed = prev.key === filterKey ? prev.armed : null
+        const nextArmed =
+          typeof updater === 'function' ? updater(curArmed) : updater
+        return { key: filterKey, idx: curIdx, armed: nextArmed }
+      })
+    }
+
+    const moveFocus = (delta: number) => {
+      setFocusState((prev) => {
+        const curIdx = prev.key === filterKey ? prev.idx : 0
+        const next = Math.max(0, Math.min(activeList.length - 1, curIdx + delta))
+        document
+          .getElementById(`story-card-${activeList[next]?.id}`)
+          ?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+        return { key: filterKey, idx: next, armed: null }
+      })
+    }
+
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase()
       if (
@@ -771,24 +810,10 @@ export default function App() {
 
       if (key === 's') {
         e.preventDefault()
-        setArmedVote(null)
-        setFocusIdx((prev) => {
-          const next = Math.min(activeList.length - 1, prev + 1)
-          document
-            .getElementById(`story-card-${activeList[next]?.id}`)
-            ?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
-          return next
-        })
+        moveFocus(1)
       } else if (key === 'w') {
         e.preventDefault()
-        setArmedVote(null)
-        setFocusIdx((prev) => {
-          const next = Math.max(0, prev - 1)
-          document
-            .getElementById(`story-card-${activeList[next]?.id}`)
-            ?.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
-          return next
-        })
+        moveFocus(-1)
       } else if (e.key === 'Q' && e.shiftKey) {
         const current = activeList[focusIdx]
         if (current) {
@@ -841,6 +866,7 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [
     activeList,
+    filterKey,
     focusIdx,
     armedVote,
     readerCluster,
@@ -1527,6 +1553,7 @@ export default function App() {
                 const res = await api.saveTopic(input)
                 setTopics(res.topics)
                 setSources(res.sources)
+                streamCacheRef.current.clear()
                 await loadStream()
               }}
               onUpdateTopicColor={async (id, color) => {
@@ -1539,6 +1566,8 @@ export default function App() {
               onDeleteTopic={async (id) => {
                 const res = await api.deleteTopic(id)
                 setTopics(res.topics)
+                if (selectedTopicId === id) setSelectedTopicId('')
+                streamCacheRef.current.clear()
                 await loadStream()
               }}
               onSaveAntiInterests={async (antiInterestsText, mutedTerms) => {
@@ -1547,6 +1576,7 @@ export default function App() {
                   mutedTerms,
                 })
                 setProfile(res.profile)
+                streamCacheRef.current.clear()
                 await loadStream()
               }}
             />
@@ -1560,6 +1590,13 @@ export default function App() {
               topics={topics}
               onSourcesChanged={async (nextSources) => {
                 setSources(nextSources)
+                if (
+                  selectedSourceId &&
+                  !nextSources.some((s) => s.id === selectedSourceId)
+                ) {
+                  setSelectedSourceId('')
+                }
+                streamCacheRef.current.clear()
                 await loadStream()
               }}
             />
@@ -1665,7 +1702,11 @@ export default function App() {
               <span>Shortcuts</span>
             </button>
             <a
-              href="/feed.xml"
+              href={
+                feedToken
+                  ? `/feed.xml?token=${encodeURIComponent(feedToken)}`
+                  : '/feed.xml'
+              }
               target="_blank"
               rel="noopener noreferrer"
               className="x-footer-link"
@@ -1683,6 +1724,11 @@ export default function App() {
           cluster={readerCluster}
           article={readerArticle}
           loading={readerLoading}
+          topicColor={
+            readerCluster.primaryTopicId
+              ? topicColorById.get(readerCluster.primaryTopicId) ?? null
+              : null
+          }
           onClose={() => setReaderCluster(null)}
           onRefreshExtract={() => void handleOpenReader(readerCluster, true)}
           onInteract={(id, act) => void handleInteract(id, act)}
@@ -1698,6 +1744,7 @@ export default function App() {
             setProfile(res.profile)
             setTopics(res.topics)
             setSources(res.sources)
+            streamCacheRef.current.clear()
             await loadStream()
           }}
         />
@@ -1706,6 +1753,7 @@ export default function App() {
       {showSettings && (
         <SettingsModal
           profile={profile}
+          feedToken={feedToken}
           onClose={() => setShowSettings(false)}
           onSave={async (patch) => {
             const res = await api.updateProfile(patch)

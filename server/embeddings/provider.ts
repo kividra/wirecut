@@ -138,35 +138,48 @@ export function getEmbeddingModelId(cfg: EmbeddingConfig): string {
   return `${cfg.provider}:${cfg.model}`
 }
 
+async function loadLocalPipeline(modelName: string): Promise<FeatureExtractionPipeline> {
+  const profile = resolveLocalModelProfile(modelName)
+  const { pipeline, env } = await import('@huggingface/transformers')
+  env.cacheDir =
+    process.env.HF_HOME || path.resolve(process.cwd(), 'data', 'models')
+  const ext = await pipeline('feature-extraction', modelName, {
+    dtype: profile.dtype,
+  })
+  return ext as unknown as FeatureExtractionPipeline
+}
+
 async function getLocalPipeline(modelName: string): Promise<FeatureExtractionPipeline> {
   if (localPipelinePromise && localModelLoaded === modelName) {
     return localPipelinePromise
   }
 
-  const profile = resolveLocalModelProfile(modelName)
+  const prevPromise = localPipelinePromise
+  const prevModel = localModelLoaded
+  const prevReady = localModelReady
   localModelLoaded = modelName
   localModelReady = false
-  localPipelinePromise = (async () => {
-    try {
-      const { pipeline, env } = await import('@huggingface/transformers')
-      env.cacheDir =
-        process.env.HF_HOME || path.resolve(process.cwd(), 'data', 'models')
-      const ext = await pipeline('feature-extraction', modelName, {
-        dtype: profile.dtype,
-      })
-      localModelReady = true
-      return ext as unknown as FeatureExtractionPipeline
-    } catch (err) {
-      localModelReady = false
-      localPipelinePromise = null
+  const nextPromise = loadLocalPipeline(modelName)
+    .then((ext) => {
+      if (localPipelinePromise === nextPromise) {
+        localModelReady = true
+      }
+      return ext
+    })
+    .catch((err) => {
+      if (localPipelinePromise === nextPromise) {
+        localPipelinePromise = prevPromise
+        localModelLoaded = prevModel
+        localModelReady = prevReady
+      }
       throw err
-    }
-  })()
-
-  return localPipelinePromise
+    })
+  localPipelinePromise = nextPromise
+  return nextPromise
 }
 
-async function embedWithLocalOnnx(
+async function runLocalOnnxEmbedding(
+  extractor: FeatureExtractionPipeline,
   texts: string[],
   model: string,
   role: EmbeddingRole = 'document'
@@ -174,7 +187,6 @@ async function embedWithLocalOnnx(
   if (texts.length === 0) return []
   const profile = resolveLocalModelProfile(model)
   const prefix = role === 'query' ? profile.queryPrefix : profile.documentPrefix
-  const extractor = await getLocalPipeline(model)
   const results: Float32Array[] = []
   const batchSize = profile.batchSize
 
@@ -197,6 +209,16 @@ async function embedWithLocalOnnx(
     }
   }
   return results
+}
+
+async function embedWithLocalOnnx(
+  texts: string[],
+  model: string,
+  role: EmbeddingRole = 'document'
+): Promise<Float32Array[]> {
+  if (texts.length === 0) return []
+  const extractor = await getLocalPipeline(model)
+  return runLocalOnnxEmbedding(extractor, texts, model, role)
 }
 
 export async function verifyLocalEmbeddingModel(modelName: string): Promise<{
@@ -233,8 +255,13 @@ export async function verifyLocalEmbeddingModel(modelName: string): Promise<{
 
   // 2. Smoke-test actual local ONNX inference (guarantees @huggingface/transformers compatibility)
   const profile = resolveLocalModelProfile(clean)
-  const vecs = await embedWithLocalOnnx(
-    ['SignalFeed embedding model verification'],
+  const extractor =
+    localPipelinePromise && localModelLoaded === clean
+      ? await localPipelinePromise
+      : await loadLocalPipeline(clean)
+  const vecs = await runLocalOnnxEmbedding(
+    extractor,
+    ['Wirecut embedding model verification'],
     clean,
     'document'
   )

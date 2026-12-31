@@ -52,14 +52,14 @@ export class SyncEngine {
         staged: false,
         runDiscovery: true,
       }).catch((err) => {
-        console.error('[SignalFeed] Initial background sync error:', err)
+        console.error('[Wirecut] Initial background sync error:', err)
       })
     } else {
       // Ensure existing clusters are semantically scored on boot, then run Cross-Encoder in background
       void recomputeAllClusterScores(this.appDb)
         .then(() => runCrossEncoderBackgroundPass(this.appDb, 40))
         .catch((err) => {
-          console.error('[SignalFeed] Boot semantic scoring error:', err)
+          console.error('[Wirecut] Boot semantic scoring error:', err)
         })
     }
 
@@ -104,6 +104,7 @@ export class SyncEngine {
       await this.runSync({
         staged: true,
         runDiscovery: true,
+        forceBriefing: true,
       })
       return
     }
@@ -113,8 +114,8 @@ export class SyncEngine {
         staged: true,
         runDiscovery: true,
       })
-    } else {
-      // Continuous lightweight discovery trickle while app is open (skips already-probed domains)
+    } else if (Date.now() - this.lastDiscoveryMs >= 15 * 60 * 1000) {
+      // Lightweight discovery trickle throttled to at most once every 15 minutes while app is open
       await this.runBackgroundDiscoveryPass()
     }
   }
@@ -248,15 +249,13 @@ export class SyncEngine {
       void runCrossEncoderBackgroundPass(this.appDb, 40)
 
       let briefingGenerated = false
-      if (!staged) {
-        const hasBriefing = Boolean(this.appDb.getLatestBriefing())
-        if (
-          opts.forceBriefing ||
-          (opts.generateBriefingIfEmpty && !hasBriefing && clustersRanked > 0)
-        ) {
-          await generateBriefingEdition(this.appDb)
-          briefingGenerated = true
-        }
+      const hasBriefing = Boolean(this.appDb.getLatestBriefing())
+      if (
+        opts.forceBriefing ||
+        (!staged && opts.generateBriefingIfEmpty && !hasBriefing && clustersRanked > 0)
+      ) {
+        await generateBriefingEdition(this.appDb)
+        briefingGenerated = true
       }
 
       return {
