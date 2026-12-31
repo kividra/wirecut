@@ -15,7 +15,7 @@
     "dev:web": "npm --workspace=web run dev",
     "build": "npm --workspace=web run build && tsc -p tsconfig.json --noEmit",
     "build:electron": "npm run build && esbuild electron/main.ts --bundle --platform=node --target=node22 --format=esm --packages=external --outfile=dist-electron/main.mjs",
-    "dist:win": "npm run build:electron && electron-builder --win nsis --x64",
+    "dist:win": "npm run build:electron && node scripts/prepare-win-native.mjs && electron-builder --win nsis --x64",
     "lint": "npm --workspace=web run lint",
     "start": "NODE_ENV=production NODE_OPTIONS='--no-warnings=ExperimentalWarning' tsx server/index.ts",
     "test": "NODE_OPTIONS='--no-warnings=ExperimentalWarning' vitest run"

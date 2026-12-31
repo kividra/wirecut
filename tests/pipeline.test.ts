@@ -1267,5 +1267,52 @@ describe('Wirecut Core Pipeline & API', () => {
     expect(remainingCluster.c).toBe(0)
     expect(remainingFts.c).toBe(0)
   })
+
+  it('completes onboarding cleanly via POST /api/onboarding/complete with topics and anti-interests', async () => {
+    const appDb = new AppDatabase(':memory:')
+    const { app, syncEngine } = createServerApp(appDb)
+    // Prevent live outbound network sync during offline unit test while exercising the full route
+    appDb.syncInProgress = true
+
+    try {
+      const existingTopics = appDb.listTopics()
+      const res = await app.request('/api/onboarding/complete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          antiInterestsText: 'Celebrity gossip, sponsored listicles, crypto price predictions',
+          topics: [
+            ...existingTopics.map((t) => ({
+              id: t.id,
+              name: t.name,
+              description: t.description,
+              weight: t.weight,
+              enabled: t.enabled,
+            })),
+            {
+              name: 'Compiler Engineering',
+              description: 'LLVM optimization passes, JIT compilers, and WebAssembly codegen.',
+              weight: 1.4,
+              enabled: true,
+            },
+          ],
+        }),
+      })
+
+      expect(res.status).toBe(200)
+      const json = (await res.json()) as {
+        profile: { onboardingCompleted: boolean; antiInterestsText: string }
+        topics: Array<{ name: string }>
+        sources: unknown[]
+      }
+      expect(json.profile.onboardingCompleted).toBe(true)
+      expect(json.profile.antiInterestsText).toContain('Celebrity gossip')
+      expect(json.topics.some((t) => t.name === 'Compiler Engineering')).toBe(true)
+      expect(json.sources.length).toBeGreaterThan(0)
+    } finally {
+      syncEngine.stop()
+    }
+  }, 30000)
 })
+
 

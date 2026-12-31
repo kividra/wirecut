@@ -371,12 +371,27 @@ export function createServerApp(
       mutedTerms: payload.mutedTerms,
     })
 
-    await runAutonomousDiscovery(appDb, {
-      staged: false,
-      maxNew: 4,
-      ignoreTrialCap: true,
-    })
-    await recomputeAllClusterScores(appDb)
+    try {
+      await runAutonomousDiscovery(appDb, {
+        staged: false,
+        maxNew: 4,
+        ignoreTrialCap: true,
+      })
+    } catch (err) {
+      console.warn(
+        '[Wirecut] Onboarding discovery failed, continuing:',
+        err instanceof Error ? err.message : err
+      )
+    }
+
+    try {
+      await recomputeAllClusterScores(appDb)
+    } catch (err) {
+      console.warn(
+        '[Wirecut] Onboarding score recompute failed, continuing:',
+        err instanceof Error ? err.message : err
+      )
+    }
 
     const unfetched = appDb
       .getFetchableSources()
@@ -390,7 +405,14 @@ export function createServerApp(
         staged: false,
       })
     } else {
-      await generateBriefingEdition(appDb)
+      try {
+        await generateBriefingEdition(appDb)
+      } catch (err) {
+        console.warn(
+          '[Wirecut] Onboarding briefing generation failed, continuing:',
+          err instanceof Error ? err.message : err
+        )
+      }
     }
 
     return c.json({

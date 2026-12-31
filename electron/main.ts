@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import util from 'node:util'
 import {
   app,
   BrowserWindow,
@@ -16,6 +17,7 @@ import {
 let mainWindow: BrowserWindow | null = null
 let runningServer: RunningWirecutServer | null = null
 let isQuitting = false
+let logFileInitialized = false
 
 // Prevent multiple Wirecut desktop instances from fighting over SQLite / ports
 const gotSingleInstanceLock = app.requestSingleInstanceLock()
@@ -29,6 +31,51 @@ if (!gotSingleInstanceLock) {
   })
 }
 
+function setupFileLogging(userDataDir: string): void {
+  if (logFileInitialized) return
+  logFileInitialized = true
+  const logPath = path.join(userDataDir, 'wirecut.log')
+
+  try {
+    if (fs.existsSync(logPath) && fs.statSync(logPath).size > 512 * 1024) {
+      fs.writeFileSync(logPath, '', 'utf8')
+    }
+  } catch {
+    // ignore log rotation failures
+  }
+
+  const writeLine = (level: string, args: unknown[]) => {
+    try {
+      const formatted = util.format(...args)
+      fs.appendFileSync(
+        logPath,
+        `[${new Date().toISOString()}] [${level}] ${formatted}\n`,
+        'utf8'
+      )
+    } catch {
+      // never crash the app because of logging
+    }
+  }
+
+  const origWarn = console.warn.bind(console)
+  const origError = console.error.bind(console)
+  console.warn = (...args: unknown[]) => {
+    writeLine('WARN', args)
+    origWarn(...args)
+  }
+  console.error = (...args: unknown[]) => {
+    writeLine('ERROR', args)
+    origError(...args)
+  }
+
+  process.on('uncaughtException', (err) => {
+    writeLine('UNCAUGHT', [err])
+  })
+  process.on('unhandledRejection', (reason) => {
+    writeLine('UNHANDLED_REJECTION', [reason])
+  })
+}
+
 function configureUserDataPaths(): { dbPath: string; modelsDir: string; userDataDir: string } {
   const userDataDir = app.getPath('userData')
   const dbPath = process.env.WIRECUT_DB || path.join(userDataDir, 'wirecut.db')
@@ -36,6 +83,7 @@ function configureUserDataPaths(): { dbPath: string; modelsDir: string; userData
 
   fs.mkdirSync(path.dirname(dbPath), { recursive: true })
   fs.mkdirSync(modelsDir, { recursive: true })
+  setupFileLogging(userDataDir)
 
   process.env.WIRECUT_DB = dbPath
   process.env.HF_HOME = modelsDir

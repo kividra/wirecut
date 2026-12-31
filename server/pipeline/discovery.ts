@@ -91,24 +91,33 @@ export async function runAutonomousDiscovery(
     }
   }
 
+  let embeddingsAvailable = true
   if (missingTopics.length > 0) {
-    const res = await embedTexts(
-      missingTopics.map((m) => m.text),
-      profile.embeddingConfig,
-      profile.llmConfig,
-      'query'
-    )
-    modelId = res.modelId
-    appDb.saveEmbeddingsBatch(
-      missingTopics.map((m, i) => ({
-        entityType: 'topic',
-        entityId: m.topic.id,
-        modelId: res.modelId,
-        contentHash: m.hash,
-        vector: res.vectors[i],
-      }))
-    )
-    missingTopics.forEach((m, i) => topicVectors.set(m.topic.id, res.vectors[i]))
+    try {
+      const res = await embedTexts(
+        missingTopics.map((m) => m.text),
+        profile.embeddingConfig,
+        profile.llmConfig,
+        'query'
+      )
+      modelId = res.modelId
+      appDb.saveEmbeddingsBatch(
+        missingTopics.map((m, i) => ({
+          entityType: 'topic',
+          entityId: m.topic.id,
+          modelId: res.modelId,
+          contentHash: m.hash,
+          vector: res.vectors[i],
+        }))
+      )
+      missingTopics.forEach((m, i) => topicVectors.set(m.topic.id, res.vectors[i]))
+    } catch (err) {
+      embeddingsAvailable = false
+      console.warn(
+        '[Wirecut] Discovery topic embedding unavailable, continuing without semantic catalog matching:',
+        err instanceof Error ? err.message : err
+      )
+    }
   }
 
   const existingKeys = new Set(
@@ -138,66 +147,78 @@ export async function runAutonomousDiscovery(
       )
   )
 
-  if (unseenCatalog.length > 0 && addedSources.length < maxNew) {
-    const catalogTexts = unseenCatalog.map(
-      (c) => `${c.name}. Topics: ${c.tags.join(', ')}`
-    )
-    const { vectors: catVecs } = await embedTexts(
-      catalogTexts,
-      profile.embeddingConfig,
-      profile.llmConfig
-    )
+  if (
+    embeddingsAvailable &&
+    topicVectors.size > 0 &&
+    unseenCatalog.length > 0 &&
+    addedSources.length < maxNew
+  ) {
+    try {
+      const catalogTexts = unseenCatalog.map(
+        (c) => `${c.name}. Topics: ${c.tags.join(', ')}`
+      )
+      const { vectors: catVecs } = await embedTexts(
+        catalogTexts,
+        profile.embeddingConfig,
+        profile.llmConfig
+      )
 
-    const rankedCatalog: Array<{
-      entry: (typeof CLEAN_SOURCE_CATALOG)[number]
-      topic: Topic
-      sim: number
-    }> = []
+      const rankedCatalog: Array<{
+        entry: (typeof CLEAN_SOURCE_CATALOG)[number]
+        topic: Topic
+        sim: number
+      }> = []
 
-    for (let i = 0; i < unseenCatalog.length; i += 1) {
-      const vec = catVecs[i]
-      if (!vec) continue
-      let bestTopic: Topic | null = null
-      let bestSim = 0
-      for (const t of topics) {
-        const tVec = topicVectors.get(t.id)
-        if (!tVec) continue
-        const sim = cosineSimilarity(vec, tVec)
-        if (sim > bestSim) {
-          bestSim = sim
-          bestTopic = t
+      for (let i = 0; i < unseenCatalog.length; i += 1) {
+        const vec = catVecs[i]
+        if (!vec) continue
+        let bestTopic: Topic | null = null
+        let bestSim = 0
+        for (const t of topics) {
+          const tVec = topicVectors.get(t.id)
+          if (!tVec) continue
+          const sim = cosineSimilarity(vec, tVec)
+          if (sim > bestSim) {
+            bestSim = sim
+            bestTopic = t
+          }
+        }
+        if (bestTopic && bestSim >= Math.max(0.36, bestTopic.adaptiveThreshold)) {
+          rankedCatalog.push({
+            entry: unseenCatalog[i],
+            topic: bestTopic,
+            sim: bestSim,
+          })
         }
       }
-      if (bestTopic && bestSim >= Math.max(0.36, bestTopic.adaptiveThreshold)) {
-        rankedCatalog.push({
-          entry: unseenCatalog[i],
-          topic: bestTopic,
-          sim: bestSim,
+
+      rankedCatalog.sort((a, b) => b.sim - a.sim)
+
+      for (const match of rankedCatalog) {
+        if (addedSources.length >= maxNew) break
+        const added = appDb.upsertSource({
+          connectorType: match.entry.connectorType,
+          name: match.entry.name,
+          urlOrQuery: match.entry.urlOrQuery,
+          siteUrl: match.entry.siteUrl,
+          topicId: match.topic.id,
+          status: 'trial',
+          trustScore: 0.58,
+          staged,
+          discoveryReason: `Semantic catalog match (${match.sim.toFixed(
+            2
+          )}) for ${match.topic.name}`,
         })
+        existingKeys.add(
+          `${added.connectorType}::${added.urlOrQuery.toLowerCase()}`
+        )
+        addedSources.push(added)
       }
-    }
-
-    rankedCatalog.sort((a, b) => b.sim - a.sim)
-
-    for (const match of rankedCatalog) {
-      if (addedSources.length >= maxNew) break
-      const added = appDb.upsertSource({
-        connectorType: match.entry.connectorType,
-        name: match.entry.name,
-        urlOrQuery: match.entry.urlOrQuery,
-        siteUrl: match.entry.siteUrl,
-        topicId: match.topic.id,
-        status: 'trial',
-        trustScore: 0.58,
-        staged,
-        discoveryReason: `Semantic catalog match (${match.sim.toFixed(
-          2
-        )}) for ${match.topic.name}`,
-      })
-      existingKeys.add(
-        `${added.connectorType}::${added.urlOrQuery.toLowerCase()}`
+    } catch (err) {
+      console.warn(
+        '[Wirecut] Discovery catalog embedding failed:',
+        err instanceof Error ? err.message : err
       )
-      addedSources.push(added)
     }
   }
 
