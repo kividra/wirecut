@@ -558,7 +558,7 @@ export class AppDatabase {
       return {
         provider: 'gemini',
         apiKey: process.env.GEMINI_API_KEY,
-        model: process.env.GEMINI_MODEL ?? 'gemini-2.5-flash',
+        model: process.env.GEMINI_MODEL ?? 'gemini-flash-latest',
       }
     }
     if (process.env.OPENAI_API_KEY) {
@@ -585,7 +585,7 @@ export class AppDatabase {
     return {
       provider: 'none',
       apiKey: '',
-      model: 'gemini-2.5-flash',
+      model: 'gemini-flash-latest',
       baseUrl: '',
     }
   }

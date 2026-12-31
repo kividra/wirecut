@@ -458,7 +458,7 @@ export async function callLlmJson(
 
   // OpenAI, Gemini, OpenRouter, Perplexity, Ollama, or CheaperInference (OpenAI-compatible)
   let endpoint = `${CHEAPER_INFERENCE_BASE_URL}/chat/completions`
-  let model = cfg.model || 'gemini-2.5-flash'
+  let model = cfg.model || 'gemini-flash-latest'
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   }
@@ -483,7 +483,7 @@ export async function callLlmJson(
       cfg.baseUrl?.trim() || 'https://generativelanguage.googleapis.com/v1beta/openai'
     ).replace(/\/+$/, '')
     endpoint = `${base}/chat/completions`
-    model = cfg.model || 'gemini-2.5-flash'
+    model = cfg.model || 'gemini-flash-latest'
     headers.Authorization = `Bearer ${cfg.apiKey}`
   } else if (cfg.provider === 'ollama') {
     const base = (cfg.baseUrl || 'http://127.0.0.1:11434').replace(/\/+$/, '')

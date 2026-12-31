@@ -506,7 +506,7 @@ export function SettingsModal({
       setLlmBaseUrl('http://127.0.0.1:11434')
       setLlmWebSearch(false)
     } else if (next === 'cheaperinference') {
-      setLlmModel('gemini-2.5-flash')
+      setLlmModel('gemini-flash-latest')
       setLlmBaseUrl('https://api.cheaperinference.com/v1')
       setLlmWebSearch(false)
     } else {
