@@ -52,7 +52,7 @@ export function getLocalEmbeddingStatus(): {
   return { state: 'idle', model: null }
 }
 
-export function resolveLocalModelProfile(modelName: string): LocalModelProfile {
+function resolveLocalModelProfile(modelName: string): LocalModelProfile {
   const lower = modelName.toLowerCase()
   if (lower.includes('embeddinggemma')) {
     return {

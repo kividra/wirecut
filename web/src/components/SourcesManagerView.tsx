@@ -11,23 +11,16 @@ import {
   VolumeX,
 } from 'lucide-react'
 import { useRef, useState } from 'react'
+import { EPISTEMIC_ROLE_META } from '@shared/metrics.ts'
 import type {
   ConnectorType,
   DiscoveredFeedCandidate,
   Source,
-  SourceEpistemicRole,
   SourceStatus,
   Topic,
 } from '@shared/types.ts'
 import { api } from '../api.ts'
 import { formatRelativeTime } from '../utils.ts'
-
-const SCOUT_ROLE_LABELS: Record<SourceEpistemicRole, string> = {
-  primary_practitioner: 'Primary Practitioner',
-  research_frontier: 'Research Frontier',
-  skeptic_contrarian: 'Skeptic / Contrarian',
-  artifact_stream: 'Artifact Stream',
-}
 
 interface SourcesManagerViewProps {
   sources: Source[]
@@ -631,7 +624,7 @@ export function SourcesManagerView({
                         color: 'var(--accent-primary)',
                       }}
                     >
-                      {SCOUT_ROLE_LABELS[s.scoutMeta.epistemicRole]}
+                      {EPISTEMIC_ROLE_META[s.scoutMeta.epistemicRole].label}
                     </span>
                   )}
                 </div>

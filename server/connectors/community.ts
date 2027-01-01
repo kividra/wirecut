@@ -2,6 +2,9 @@ import { XMLParser } from 'fast-xml-parser'
 import {
   HN_SEARCH_MIN_POINTS,
   HN_TOPIC_MIN_POINTS,
+  ISO_DATE_LENGTH,
+  MAX_ARXIV_CATEGORIES,
+  MS_PER_DAY,
   SNIPPET_MAX_CHARS,
   TITLE_MAX_CHARS,
 } from '../../shared/constants.ts'
@@ -16,8 +19,6 @@ import {
 } from './types.ts'
 
 const MS_PER_SECOND = 1000
-const MS_PER_DAY = 24 * 3600 * MS_PER_SECOND
-const ISO_DATE_LENGTH = 10
 const HN_TOPIC_MAX_SUBQUERIES = 3
 const HN_TOPIC_LOOKBACK_DAYS = 180
 const HN_TOPIC_HITS_PER_QUERY = 15
@@ -34,7 +35,6 @@ const BSKY_MAX_ACTORS = 5
 const BSKY_POSTS_PER_ACTOR = 10
 const BSKY_TITLE_MAX_CHARS = 120
 const BSKY_EXTERNAL_TITLE_MIN_CHARS = 8
-const ARXIV_MAX_CATEGORIES = 3
 const ARXIV_CATEGORY_TIMEOUT_MS = 10000
 const ARXIV_CATEGORY_ITEMS_PER_CAT = 25
 const ARXIV_VETTED_MAX_RESULTS = 35
@@ -595,7 +595,7 @@ export async function fetchArxivSource(
     return { items: [] }
   }
 
-  // 6a. Pure category list fast CDN shortcut (e.g. cs.DC,cs.DB or physics,quant-ph)
+  // 6a. Pure dotted category list fast CDN shortcut (e.g. cs.DC,cs.DB)
   const isPureCategoryList =
     /^(?:cat:)?[a-z-]+\.[A-Z]{2}(?:\s*,\s*(?:cat:)?[a-z-]+\.[A-Z]{2})*$/.test(q)
 
@@ -606,7 +606,7 @@ export async function fetchArxivSource(
     )
     const combined: RawFetchedItem[] = []
     const catResults = await Promise.allSettled(
-      catMatches.slice(0, ARXIV_MAX_CATEGORIES).map(async (cat) => {
+      catMatches.slice(0, MAX_ARXIV_CATEGORIES).map(async (cat) => {
         const rssUrl = `https://rss.arxiv.org/rss/${cat}`
         const res = await cleanHttpFetch(rssUrl, {
           timeoutMs: ARXIV_CATEGORY_TIMEOUT_MS,
@@ -634,7 +634,7 @@ export async function fetchArxivSource(
     return { items: combined }
   }
 
-  // 6e. Structured ArXiv Atom Search API (supports `arxiv-vetted:` prefix to prioritize venue-accepted papers)
+  // 6b. Structured ArXiv Atom Search API (supports `arxiv-vetted:` prefix to prioritize venue-accepted papers)
   const isVettedMode = q.startsWith('arxiv-vetted:')
   const arxivExpr = isVettedMode ? q.slice('arxiv-vetted:'.length).trim() : q
   const maxResults = isVettedMode

@@ -68,7 +68,7 @@ async function getCrossEncoder(modelName: string): Promise<CrossEncoderBundle> {
  * Converts a raw Cross-Encoder relevance logit into a standard [0, 1] logistic probability
  * (logit = 0 maps to 0.50) without model-specific temperature/bias hacks.
  */
-export function calibrateCrossEncoderLogit(logit: number): number {
+function calibrateCrossEncoderLogit(logit: number): number {
   if (logit >= 0) {
     const e = Math.exp(-logit)
     return 1 / (1 + e)

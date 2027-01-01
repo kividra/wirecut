@@ -1,3 +1,4 @@
+import { MS_PER_DAY } from '../../shared/constants.ts'
 import { cosineSimilarity, l2Normalize } from '../embeddings/provider.ts'
 
 export interface WeightedVectorSample {
@@ -26,7 +27,6 @@ export interface MultiInterestTasteProfile {
   clusterCount: number
 }
 
-const MS_PER_DAY = 86400000
 const DEFAULT_HALF_LIFE_DAYS = 14
 const DEFAULT_RECENCY_FLOOR = 0.15
 const UNKNOWN_TIMESTAMP_WEIGHT = 0.5
@@ -60,7 +60,7 @@ export function computeRecencyWeight(
 /**
  * Computes the L2-normalized weighted average vector over a non-empty set of samples.
  */
-export function computeWeightedCentroid(
+function computeWeightedCentroid(
   samples: WeightedVectorSample[]
 ): Float32Array | null {
   if (samples.length === 0) return null
@@ -120,7 +120,7 @@ function sphericalDispersion(
  * with model-agnostic relative spherical dispersion reduction.
  * Returns each cluster's unit centroid together with its peak recency freshness.
  */
-export function clusterWeightedCentroids(
+function clusterWeightedCentroids(
   samples: WeightedVectorSample[],
   maxClusters = DEFAULT_MAX_CLUSTERS
 ): WeightedCentroid[] {
@@ -176,7 +176,6 @@ export function clusterWeightedCentroids(
     let centroids = seeds
     let assignments: number[] = []
     let dispersion = prevDispersion
-    let finalBuckets: WeightedVectorSample[][] = []
 
     for (let iter = 0; iter < KMEANS_EM_ITERATIONS; iter += 1) {
       const step = sphericalDispersion(samples, centroids)
@@ -207,17 +206,21 @@ export function clusterWeightedCentroids(
       }
       if (!valid) break
       centroids = nextCentroids
-      finalBuckets = buckets
     }
 
     const finalStep = sphericalDispersion(samples, centroids)
     dispersion = finalStep.dispersion
     assignments = finalStep.assignments
 
-    // Verify every cluster meets the minimum cluster size
-    const counts = Array.from({ length: k }, () => 0)
-    for (const a of assignments) counts[a] += 1
-    const allHaveMinSize = counts.every((c) => c >= MIN_CLUSTER_SIZE)
+    // Verify every cluster meets the minimum cluster size and compute freshness from final assignments
+    const finalBuckets: WeightedVectorSample[][] = Array.from(
+      { length: k },
+      () => []
+    )
+    for (let i = 0; i < samples.length; i += 1) {
+      finalBuckets[assignments[i]].push(samples[i])
+    }
+    const allHaveMinSize = finalBuckets.every((b) => b.length >= MIN_CLUSTER_SIZE)
 
     if (
       allHaveMinSize &&

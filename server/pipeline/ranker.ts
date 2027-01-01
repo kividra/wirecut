@@ -12,6 +12,7 @@ import {
   SOURCE_TRUST,
 } from '../../shared/constants.ts'
 import type {
+  EmbeddingTextStrategy,
   ExplorationMode,
   RankingFeatureKey,
   RankingModelState,
@@ -56,7 +57,6 @@ import {
   compileTopicIntent,
 } from './topicCompiler.ts'
 
-export { MAX_CURATED_AGE_DAYS, MAX_FEED_AGE_DAYS, MAX_RESEARCH_AGE_DAYS }
 export const UNSEEN_ACTIVE_UNCERTAINTY = 0.25
 
 const DEFAULT_SCORE_STD = 8
@@ -67,7 +67,7 @@ const SEMANTIC_DECIMALS = 4
 const NEG_PHRASE_MIN_WORDS = 2
 const NEG_PHRASE_MIN_CHARS = 8
 const NEG_PHRASE_MAX_CHARS = 45
-const CE_QUERY_MAX_CHARS = 220
+const CE_QUERY_DETAIL_MAX_CHARS = 220
 const RICH_HTML_MAX_CHARS = 1200
 const RICH_EXCERPT_MAX_CHARS = 600
 const CONCISE_EXCERPT_MAX_CHARS = 240
@@ -217,7 +217,7 @@ function buildCrossEncoderQuery(
   if (extraFacets.length > 0) {
     parts.push(extraFacets.join(', '))
   }
-  const detail = parts.join(' — ').slice(0, CE_QUERY_MAX_CHARS)
+  const detail = parts.join(' — ').slice(0, CE_QUERY_DETAIL_MAX_CHARS)
   return detail ? `${t.name}: ${detail}` : t.name
 }
 
@@ -246,11 +246,9 @@ function stripHtmlToPlainText(html: string): string {
     .trim()
 }
 
-export type EmbeddingTextMode = 'concise' | 'rich'
-
 export function resolveEmbeddingTextMode(
-  userStrategy?: 'concise' | 'rich'
-): EmbeddingTextMode {
+  userStrategy?: EmbeddingTextStrategy
+): EmbeddingTextStrategy {
   return userStrategy === 'rich' ? 'rich' : 'concise'
 }
 
@@ -258,7 +256,7 @@ export function buildClusterEmbeddingText(
   title: string,
   snippet: string,
   opts?: {
-    mode?: EmbeddingTextMode
+    mode?: EmbeddingTextStrategy
     articleExcerpt?: string | null
     cleanHtml?: string | null
     extractionFallback?: boolean

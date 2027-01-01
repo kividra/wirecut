@@ -232,7 +232,7 @@ async function extractArticleBody(
       'Full inline text is unavailable for this URL. You can read the original page directly or browse community discussions below.'
   )}</p>`
 
-  // Skip HTML readability scraping on pure HN/Reddit self-thread URLs if snippet exists
+  // Skip HTML readability scraping on pure HN/Bluesky thread URLs
   if (
     targetUrl.includes('news.ycombinator.com/item') ||
     targetUrl.includes('bsky.app/profile/')

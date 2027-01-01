@@ -5,6 +5,7 @@ import { z } from 'zod'
 import {
   MAX_CURATED_AGE_DAYS,
   MIN_LEXICAL_TERM_CHARS,
+  MS_PER_DAY,
   MUTED_TERM_MIN_CHARS,
   SOURCE_TRUST,
 } from '../../shared/constants.ts'
@@ -48,7 +49,7 @@ import { compileTopicIntent } from './topicCompiler.ts'
  * Mass news mills, generic content farms, and SEO aggregators explicitly excluded
  * from profound source scouting in both prompt instructions and local verification.
  */
-export const BLOCKED_SCOUT_HOSTS = new Set([
+const BLOCKED_SCOUT_HOSTS = new Set([
   'techcrunch.com',
   'theverge.com',
   'wired.com',
@@ -90,7 +91,6 @@ const SCOUT_FIELD_LIMITS = {
 } as const
 const CONTEXT_MAX_ACTIVE_SOURCES = 60
 const CONTEXT_MAX_MUTED_SOURCES = 30
-const MS_PER_DAY = 24 * 3600 * 1000
 const MIN_CADENCE_SPAN_MS = 60_000
 const DAYS_PER_MONTH = 30
 const WORD_PROBE_MAX_URLS = 2
@@ -285,7 +285,7 @@ function safeHost(url: string): string {
   }
 }
 
-export function extractJsonObjectFromText(raw: string): unknown {
+function extractJsonObjectFromText(raw: string): unknown {
   const cleaned = raw
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/```\s*$/i, '')
@@ -369,7 +369,7 @@ export function buildScoutContext(
   }
 }
 
-export function identifyBroadFirehoses(
+function identifyBroadFirehoses(
   appDb: AppDatabase,
   targetTopicIds: string[]
 ): ScoutBroadFirehoseHint[] {
@@ -639,7 +639,7 @@ export async function verifyAndAuditScoutCandidate(
     knownBias:
       raw.knownBias?.trim() ||
       'Primary source reflects its author or organization perspective.',
-    recommendedScope: raw.scope === 'global' || ctx.targetTopics.length > 1 ? raw.scope : 'topic',
+    recommendedScope: raw.scope,
     recommendedTopicId: raw.scope === 'global' ? null : (matchedTopic?.id ?? null),
     recommendedTopicName:
       raw.scope === 'global' ? null : (matchedTopic?.name ?? null),

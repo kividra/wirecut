@@ -94,6 +94,10 @@ export const POSITIVE_TASTE_HISTORY_LIMIT = 120
 
 export const HN_TOPIC_MIN_POINTS = 25
 export const HN_SEARCH_MIN_POINTS = 5
+export const MAX_ARXIV_CATEGORIES = 3
+
+export const MS_PER_DAY = 24 * 3600 * 1000
+export const ISO_DATE_LENGTH = 10
 
 export const TOAST_DURATION_MS = 3800
 export const DEFAULT_PORT = 3456

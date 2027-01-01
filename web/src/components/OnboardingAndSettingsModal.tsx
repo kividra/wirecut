@@ -206,7 +206,9 @@ export function OnboardingModal({
         role="dialog"
         aria-labelledby="onboarding-heading"
       >
-        <div className="edition-eyebrow">Welcome to Wirecut</div>
+        <div className="field-label" style={{ marginBottom: 6 }}>
+          Welcome to Wirecut
+        </div>
         <h2
           id="onboarding-heading"
           style={{

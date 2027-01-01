@@ -176,9 +176,7 @@ export function ReaderDrawer({
                   href={s.commentsUrl || s.url}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className={`source-badge ${
-                    s.sourceStatus === 'trial' ? 'trial' : ''
-                  }`}
+                  className="source-badge"
                   style={{ textDecoration: 'none' }}
                 >
                   {s.sourceName}

@@ -15,7 +15,6 @@ import {
 import type {
   ContentKind,
   ReaderLens,
-  ResolvedReaderLens,
   Topic,
   TopicContentMix,
   UserProfile,
@@ -28,17 +27,6 @@ import { HelpTip } from './HelpTip.tsx'
 
 const LENS_OPTIONS: ReaderLens[] = ['auto', 'researcher', 'engineer', 'balanced']
 const MAX_DISPLAY_KEYWORDS = 8
-
-function inferTopicFallbackLens(t: Topic): ResolvedReaderLens {
-  if (t.lens === 'researcher' || t.lens === 'engineer' || t.lens === 'balanced') {
-    return t.lens
-  }
-  return /\b(research|paper|papers|arxiv|theory|alignment|generalization|science|math|physics|biology)\b/i.test(
-    `${t.name} ${t.description}`
-  )
-    ? 'researcher'
-    : 'engineer'
-}
 
 interface TopicsAndRulesViewProps {
   topics: Topic[]
@@ -146,8 +134,10 @@ export function TopicsAndRulesView({
     null
   )
 
-  const [antiText, setAntiText] = useState(profile.antiInterestsText)
-  const [mutedCsv, setMutedCsv] = useState(profile.mutedTerms.join(', '))
+  const [antiDraft, setAntiDraft] = useState<string | null>(null)
+  const [mutedDraft, setMutedDraft] = useState<string | null>(null)
+  const antiText = antiDraft ?? profile.antiInterestsText
+  const mutedCsv = mutedDraft ?? profile.mutedTerms.join(', ')
   const [savingRules, setSavingRules] = useState(false)
   const [busyTopicIds, setBusyTopicIds] = useState<Record<string, boolean>>({})
   const [savedBanner, setSavedBanner] = useState<string | null>(null)
@@ -321,6 +311,8 @@ export function TopicsAndRulesView({
         .map((s) => s.trim())
         .filter(Boolean)
       await onSaveAntiInterests(antiText, terms)
+      setAntiDraft(null)
+      setMutedDraft(null)
       setSavedBanner('Anti-interest & mute rules updated and scores recomputed.')
       setTimeout(() => setSavedBanner(null), TOAST_DURATION_MS)
     } catch (err) {
@@ -334,17 +326,6 @@ export function TopicsAndRulesView({
 
   return (
     <div>
-      <header className="edition-header">
-        <div className="edition-eyebrow">Curation Profile</div>
-        <h1 className="edition-title">Topics &amp; Anti-Noise Rules</h1>
-        <p className="edition-overview">
-          Describe what you want to follow in plain English and pick how
-          Wirecut weights external signals. Every signal dimension (community
-          velocity, builder traction, primary sources, novelty) stays separate
-          with transparent bias tooltips.
-        </p>
-      </header>
-
       {savedBanner && (
         <div
           className="panel-card"
@@ -520,10 +501,7 @@ export function TopicsAndRulesView({
           const pickerOpen = editingColorTopicId === t.id
           const mixOpen = editingMixTopicId === t.id
           const currentLens: ReaderLens = t.lens ?? 'auto'
-          const resolvedMix = normalizeContentMix(
-            t.contentMix,
-            inferTopicFallbackLens(t)
-          )
+          const resolvedMix = normalizeContentMix(t.contentMix)
           const primaryPct = Math.round(resolvedMix.primaryShare * 100)
           const secondaryPct = 100 - primaryPct
           return (
@@ -844,7 +822,7 @@ export function TopicsAndRulesView({
               id="anti-interests-textarea"
               className="text-area"
               value={antiText}
-              onChange={(e) => setAntiText(e.target.value)}
+              onChange={(e) => setAntiDraft(e.target.value)}
             />
           </div>
 
@@ -856,7 +834,7 @@ export function TopicsAndRulesView({
               id="muted-terms-input"
               className="text-input"
               value={mutedCsv}
-              onChange={(e) => setMutedCsv(e.target.value)}
+              onChange={(e) => setMutedDraft(e.target.value)}
               placeholder="memecoin, airdrop, sponsored, price prediction"
             />
           </div>

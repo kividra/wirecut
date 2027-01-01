@@ -5,10 +5,8 @@
 
   --bg-canvas: #111317;
   --bg-surface: #111317;
-  --bg-card: #111317;
   --bg-subtle: rgba(255, 255, 255, 0.042);
   --bg-elevated: #1b1e25;
-  --bg-input: #111317;
   --bg-hover: rgba(255, 255, 255, 0.04);
   --bg-active: #1c1f26;
   --bg-overlay: rgba(0, 0, 0, 0.72);
@@ -21,22 +19,14 @@
 
   /* Sleek dark carbon / graphite chrome accent (zero green, zero blinding white) */
   --accent-primary: #d8dde6;
-  --accent-primary-hover: #eef1f6;
   --accent-btn-bg: #22262f;
   --accent-btn-hover: #2a2f3a;
   --accent-btn-ink: #e4e7ec;
   --accent-soft: #22262f;
   --accent-border: #353b47;
 
-  /* Soft decorative accents only */
-  --decor-tab: #58606e;
-  --decor-bookmark: #8bb5dc;
-  --decor-bookmark-soft: rgba(139, 181, 220, 0.12);
-
   --signal-positive: #81c895;
   --signal-positive-soft: rgba(129, 200, 149, 0.12);
-  --signal-trial: #8d95a0;
-  --signal-trial-soft: rgba(141, 149, 160, 0.12);
   --signal-danger: #df8b87;
   --signal-danger-soft: rgba(223, 139, 135, 0.12);
 
@@ -52,7 +42,6 @@
 
   --radius-sm: 8px;
   --radius-md: 12px;
-  --radius-lg: 16px;
   --radius-pill: 9999px;
 
   --transition-fast: 150ms cubic-bezier(0.2, 0, 0, 1);
@@ -63,10 +52,8 @@
 
   --bg-canvas: #f9fafb;
   --bg-surface: #f9fafb;
-  --bg-card: #f9fafb;
   --bg-subtle: rgba(0, 0, 0, 0.032);
   --bg-elevated: #f1f3f5;
-  --bg-input: #f9fafb;
   --bg-hover: rgba(0, 0, 0, 0.032);
   --bg-active: #eaedf0;
   --bg-overlay: rgba(0, 0, 0, 0.42);
@@ -78,21 +65,14 @@
   --ink-faint: #98a0ab;
 
   --accent-primary: #24292f;
-  --accent-primary-hover: #14171a;
   --accent-btn-bg: #e7eaef;
   --accent-btn-hover: #dce0e7;
   --accent-btn-ink: #1f2328;
   --accent-soft: #e7eaef;
   --accent-border: #cfd5de;
 
-  --decor-tab: #7a828e;
-  --decor-bookmark: #4d80b3;
-  --decor-bookmark-soft: rgba(77, 128, 179, 0.1);
-
   --signal-positive: #4c8c5e;
   --signal-positive-soft: rgba(76, 140, 94, 0.1);
-  --signal-trial: #6e7681;
-  --signal-trial-soft: rgba(110, 118, 129, 0.1);
   --signal-danger: #b85c58;
   --signal-danger-soft: rgba(184, 92, 88, 0.1);
 
@@ -1185,12 +1165,28 @@ a:hover {
   font-size: 0.8rem;
 }
 
-.inner-pane {
-  padding: 18px 20px 48px;
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border-radius: var(--radius-pill);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-muted);
+  cursor: pointer;
+  transition: background var(--transition-fast), color var(--transition-fast);
 }
 
-.edition-header {
-  display: none;
+.icon-btn:hover:not(:disabled) {
+  background: var(--bg-active);
+  color: var(--ink-primary);
+}
+
+.inner-pane {
+  padding: 18px 20px 48px;
 }
 
 .caught-up-banner {

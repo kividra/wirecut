@@ -1,6 +1,7 @@
 import { XMLParser } from 'fast-xml-parser'
 import {
   HN_SEARCH_MIN_POINTS,
+  MS_PER_DAY,
   SNIPPET_MAX_CHARS,
   TITLE_MAX_CHARS,
 } from '../../shared/constants.ts'
@@ -21,12 +22,26 @@ const MAX_DEEP_ARXIV_TOPICS = 2
 const MAX_FACET_TERMS = 2
 const MAX_FALLBACK_KEYWORDS = 3
 const MAX_ARXIV_TERMS = 3
-const MS_PER_DAY = 24 * 3600 * 1000
 const HN_DEEP_LOOKBACK_DAYS = 45
 const HN_DEEP_HITS_PER_PAGE = 25
 const HN_DEEP_TIMEOUT_MS = 8000
 const ARXIV_PAGE_SIZE = 15
 const ARXIV_DEEP_TIMEOUT_MS = 9000
+const PURE_ARXIV_CAT_LIST_RE =
+  /^(?:cat:)?[a-z-]+\.[A-Z]{2}(?:\s*,\s*(?:cat:)?[a-z-]+\.[A-Z]{2})*$/
+
+export function normalizeDeepArxivQuery(rawQuery: string): string {
+  const stripped = rawQuery.replace(/^arxiv-vetted:/i, '').trim()
+  if (!stripped) return ''
+  if (PURE_ARXIV_CAT_LIST_RE.test(stripped)) {
+    const cats = Array.from(
+      stripped.matchAll(/\b([a-z-]+\.[A-Z]{2})\b/g),
+      (m) => `cat:${m[1]}`
+    )
+    if (cats.length > 0) return cats.join(' OR ')
+  }
+  return stripped
+}
 
 const xmlParser = new XMLParser({
   ignoreAttributes: false,
@@ -113,7 +128,9 @@ export async function digDeeperForStream(
         (t.keywords.length > 0
           ? t.keywords.slice(0, MAX_FALLBACK_KEYWORDS).join(' ')
           : fallbackPhrase),
-      arxivQuery: arxivSpec?.urlOrQuery ?? null,
+      arxivQuery: arxivSpec?.urlOrQuery
+        ? normalizeDeepArxivQuery(arxivSpec.urlOrQuery)
+        : null,
     }
   })
 

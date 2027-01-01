@@ -10,14 +10,13 @@ import {
   X,
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
-import { API_KEY_MIN_LENGTH } from '@shared/constants.ts'
+import { EPISTEMIC_ROLE_META, isLlmConfigured } from '@shared/metrics.ts'
 import type {
   ScoutApplyItem,
   ScoutCandidateResult,
   ScoutDepth,
   ScoutRunResponse,
   Source,
-  SourceEpistemicRole,
   Topic,
   UserProfile,
 } from '@shared/types.ts'
@@ -28,35 +27,6 @@ const AUTO_MUTE_MIN_CLEAN_SOURCES = 3
 const PREVIEW_URL_MAX_CHARS = 44
 const PREVIEW_TITLES_MAX = 2
 const PREVIEW_FIREHOSES_MAX = 3
-
-const ROLE_META: Record<
-  SourceEpistemicRole,
-  { label: string; color: string }
-> = {
-  primary_practitioner: {
-    label: 'Primary Practitioner',
-    color: 'var(--accent-primary)',
-  },
-  research_frontier: {
-    label: 'Research Frontier',
-    color: '#7c3aed',
-  },
-  skeptic_contrarian: {
-    label: 'Skeptic / Contrarian',
-    color: '#d97706',
-  },
-  artifact_stream: {
-    label: 'Artifact / Stream',
-    color: '#0891b2',
-  },
-}
-
-function isLlmReady(profile: UserProfile): boolean {
-  const cfg = profile.llmConfig
-  if (!cfg || cfg.provider === 'none') return false
-  if (cfg.provider === 'ollama') return true
-  return Boolean(cfg.apiKey && cfg.apiKey.trim().length >= API_KEY_MIN_LENGTH)
-}
 
 interface SourceScoutModalProps {
   profile: UserProfile
@@ -106,7 +76,7 @@ export function SourceScoutModal({
   const [muteFirehoses, setMuteFirehoses] = useState(true)
   const [showDiscarded, setShowDiscarded] = useState(false)
 
-  const llmConfigured = isLlmReady(profile)
+  const llmConfigured = isLlmConfigured(profile.llmConfig)
   const savedModel = (profile.llmConfig.model ?? '').trim()
   const scoutModel = modelOverride ?? (profile.llmConfig.model ?? '')
   const modelModified =
@@ -255,7 +225,7 @@ export function SourceScoutModal({
       }}
     >
       <div
-        className="modal-card"
+        className="modal-sheet"
         style={{
           maxWidth: 780,
           width: '94vw',
@@ -589,7 +559,7 @@ export function SourceScoutModal({
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                   {result.verified.map((c) => {
-                    const roleInfo = ROLE_META[c.epistemicRole]
+                    const roleInfo = EPISTEMIC_ROLE_META[c.epistemicRole]
                     const checked = Boolean(selectedIds[c.id])
                     const chosenScope = scopeOverrides[c.id] ?? c.recommendedScope
                     return (
@@ -643,7 +613,7 @@ export function SourceScoutModal({
                               >
                                 <CheckCircle2
                                   size={14}
-                                  style={{ color: 'var(--signal-success)' }}
+                                  style={{ color: 'var(--signal-positive)' }}
                                 />
                                 <strong>{c.name}</strong>
                                 <span

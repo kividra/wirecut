@@ -10,6 +10,7 @@ import {
   PERPLEXITY_BASE_URL,
   SNIPPET_MIN_CHARS,
 } from '../../shared/constants.ts'
+import { isLlmConfigured } from '../../shared/metrics.ts'
 import type {
   BriefingEdition,
   LlmConfig,
@@ -21,7 +22,13 @@ import type {
 } from '../../shared/types.ts'
 import type { AppDatabase } from '../db/database.ts'
 
-export { CHEAPER_INFERENCE_BASE_URL, PERPLEXITY_BASE_URL }
+export { isLlmConfigured }
+
+const OPENAI_BASE_URL = 'https://api.openai.com/v1'
+const GEMINI_API_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta'
+const GEMINI_OPENAI_BASE_URL = `${GEMINI_API_BASE_URL}/openai`
+const ANTHROPIC_API_BASE_URL = 'https://api.anthropic.com/v1'
+const ANTHROPIC_API_VERSION = '2023-06-01'
 
 const LLM_TEMPERATURE = 0.2
 const MODEL_LIST_MAX = 100
@@ -59,16 +66,6 @@ const LlmBriefingResponseSchema = z.object({
   ),
 })
 
-export function isLlmConfigured(cfg: LlmConfig): boolean {
-  if (!cfg || cfg.provider === 'none') return false
-  if (cfg.provider === 'ollama') return true
-  return Boolean(cfg.apiKey && cfg.apiKey.trim().length >= API_KEY_MIN_LENGTH)
-}
-
-export const DEFAULT_SEARCH_MODELS: Record<LlmProviderType, string> = {
-  ...DEFAULT_LLM_MODELS,
-}
-
 // Perplexity does not expose a /models discovery API
 const PERPLEXITY_MODELS = [
   'sonar-pro',
@@ -77,7 +74,7 @@ const PERPLEXITY_MODELS = [
   'sonar-reasoning-pro',
 ]
 
-export function providerSupportsWebSearch(provider: LlmProviderType): boolean {
+function providerSupportsWebSearch(provider: LlmProviderType): boolean {
   return (
     provider === 'openrouter' ||
     provider === 'perplexity' ||
@@ -98,7 +95,7 @@ function defaultOptionFor(provider: LlmProviderType): LlmModelOption[] {
       supportsWebSearch: true,
     }))
   }
-  const def = DEFAULT_SEARCH_MODELS[provider]
+  const def = DEFAULT_LLM_MODELS[provider]
   if (!def) return []
   return [
     {
@@ -190,9 +187,7 @@ export async function listAvailableLlmModels(
     }
 
     if (provider === 'gemini') {
-      const rawBase = (
-        cfg.baseUrl?.trim() || 'https://generativelanguage.googleapis.com/v1beta'
-      )
+      const rawBase = (cfg.baseUrl?.trim() || GEMINI_API_BASE_URL)
         .replace(/\/openai\/?$/i, '')
         .replace(/\/+$/, '')
 
@@ -268,10 +263,10 @@ export async function listAvailableLlmModels(
     }
 
     if (provider === 'anthropic') {
-      const res = await fetch('https://api.anthropic.com/v1/models', {
+      const res = await fetch(`${ANTHROPIC_API_BASE_URL}/models`, {
         headers: {
           'x-api-key': cfg.apiKey.trim(),
-          'anthropic-version': '2023-06-01',
+          'anthropic-version': ANTHROPIC_API_VERSION,
         },
         signal: timeout,
       })
@@ -300,10 +295,7 @@ export async function listAvailableLlmModels(
       provider === 'openrouter'
         ? (cfg.baseUrl?.trim() || OPENROUTER_BASE_URL).replace(/\/+$/, '')
         : provider === 'openai'
-        ? (cfg.baseUrl?.trim() || 'https://api.openai.com/v1').replace(
-            /\/+$/,
-            ''
-          )
+        ? (cfg.baseUrl?.trim() || OPENAI_BASE_URL).replace(/\/+$/, '')
         : (cfg.baseUrl?.trim() || CHEAPER_INFERENCE_BASE_URL).replace(
             /\/+$/,
             ''
@@ -385,7 +377,7 @@ export function buildWebSearchRequest(
 
   if (cfg.provider === 'perplexity') {
     const base = (cfg.baseUrl?.trim() || PERPLEXITY_BASE_URL).replace(/\/+$/, '')
-    const model = cfg.model?.trim() || DEFAULT_SEARCH_MODELS.perplexity
+    const model = cfg.model?.trim() || DEFAULT_LLM_MODELS.perplexity
     return {
       endpoint: `${base}/chat/completions`,
       headers: {
@@ -412,13 +404,15 @@ export function buildWebSearchRequest(
       /\/+$/,
       ''
     )
-    let model = cfg.model?.trim() || DEFAULT_SEARCH_MODELS.openrouter
+    let model = cfg.model?.trim() || DEFAULT_LLM_MODELS.openrouter
     if (
       wantSearch &&
       !model.endsWith(':online') &&
       !model.startsWith('perplexity/')
     ) {
       model = `${model}:online`
+    } else if (!wantSearch && model.endsWith(':online')) {
+      model = model.slice(0, -':online'.length)
     }
     return {
       endpoint: `${base}/chat/completions`,
@@ -442,13 +436,11 @@ export function buildWebSearchRequest(
   }
 
   if (cfg.provider === 'gemini' && wantSearch) {
-    const model = (cfg.model?.trim() || DEFAULT_SEARCH_MODELS.gemini).replace(
+    const model = (cfg.model?.trim() || DEFAULT_LLM_MODELS.gemini).replace(
       /^models\//,
       ''
     )
-    const rawBase = (
-      cfg.baseUrl?.trim() || 'https://generativelanguage.googleapis.com/v1beta'
-    )
+    const rawBase = (cfg.baseUrl?.trim() || GEMINI_API_BASE_URL)
       .replace(/\/openai\/?$/i, '')
       .replace(/\/+$/, '')
     return {
@@ -480,11 +472,8 @@ export function buildWebSearchRequest(
   }
 
   if (cfg.provider === 'openai' && wantSearch) {
-    const base = (cfg.baseUrl?.trim() || 'https://api.openai.com/v1').replace(
-      /\/+$/,
-      ''
-    )
-    const model = cfg.model?.trim() || DEFAULT_SEARCH_MODELS.openai
+    const base = (cfg.baseUrl?.trim() || OPENAI_BASE_URL).replace(/\/+$/, '')
+    const model = cfg.model?.trim() || DEFAULT_LLM_MODELS.openai
     return {
       endpoint: `${base}/responses`,
       headers: {
@@ -506,7 +495,7 @@ export function buildWebSearchRequest(
   }
 
   if (cfg.provider === 'anthropic') {
-    const model = cfg.model?.trim() || DEFAULT_SEARCH_MODELS.anthropic
+    const model = cfg.model?.trim() || DEFAULT_LLM_MODELS.anthropic
     const body: Record<string, unknown> = {
       model,
       max_tokens: Math.min(maxTokens, ANTHROPIC_SEARCH_MAX_TOKENS),
@@ -524,11 +513,11 @@ export function buildWebSearchRequest(
       ]
     }
     return {
-      endpoint: 'https://api.anthropic.com/v1/messages',
+      endpoint: `${ANTHROPIC_API_BASE_URL}/messages`,
       headers: {
         'Content-Type': 'application/json',
         'x-api-key': cfg.apiKey,
-        'anthropic-version': '2023-06-01',
+        'anthropic-version': ANTHROPIC_API_VERSION,
       },
       body,
       model,
@@ -542,28 +531,22 @@ export function buildWebSearchRequest(
     /\/+$/,
     ''
   )
-  let model = cfg.model?.trim() || DEFAULT_SEARCH_MODELS.gemini
+  let model = cfg.model?.trim() || DEFAULT_LLM_MODELS.cheaperinference
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   }
   const extraBody: Record<string, unknown> = {}
   if (cfg.provider === 'ollama') {
-    base = `${(cfg.baseUrl || OLLAMA_DEFAULT_BASE_URL).replace(/\/+$/, '')}/v1`
-    model = cfg.model?.trim() || DEFAULT_SEARCH_MODELS.ollama
+    base = `${(cfg.baseUrl?.trim() || OLLAMA_DEFAULT_BASE_URL).replace(/\/+$/, '')}/v1`
+    model = cfg.model?.trim() || DEFAULT_LLM_MODELS.ollama
   } else if (cfg.provider === 'gemini') {
-    base = (
-      cfg.baseUrl?.trim() ||
-      'https://generativelanguage.googleapis.com/v1beta/openai'
-    ).replace(/\/+$/, '')
-    model = cfg.model?.trim() || DEFAULT_SEARCH_MODELS.gemini
+    base = (cfg.baseUrl?.trim() || GEMINI_OPENAI_BASE_URL).replace(/\/+$/, '')
+    model = cfg.model?.trim() || DEFAULT_LLM_MODELS.gemini
     headers.Authorization = `Bearer ${cfg.apiKey}`
     extraBody.reasoning_effort = 'low'
   } else if (cfg.provider === 'openai') {
-    base = (cfg.baseUrl?.trim() || 'https://api.openai.com/v1').replace(
-      /\/+$/,
-      ''
-    )
-    model = cfg.model?.trim() || DEFAULT_SEARCH_MODELS.openai
+    base = (cfg.baseUrl?.trim() || OPENAI_BASE_URL).replace(/\/+$/, '')
+    model = cfg.model?.trim() || DEFAULT_LLM_MODELS.openai
     headers.Authorization = `Bearer ${cfg.apiKey}`
   } else {
     headers.Authorization = `Bearer ${cfg.apiKey}`
@@ -646,6 +629,7 @@ export async function callLlmWithWebSearch(
 
   if (req.parser === 'openai_responses') {
     let text = typeof data.output_text === 'string' ? data.output_text : ''
+    const hasTopLevelText = text.length > 0
     const output = Array.isArray(data.output)
       ? (data.output as Array<Record<string, unknown>>)
       : []
@@ -654,7 +638,7 @@ export async function callLlmWithWebSearch(
         ? (block.content as Array<Record<string, unknown>>)
         : []
       for (const part of content) {
-        if (!text && typeof part.text === 'string') {
+        if (!hasTopLevelText && typeof part.text === 'string') {
           text += part.text
         }
         const anns = Array.isArray(part.annotations)
@@ -736,7 +720,7 @@ export async function callLlmWithWebSearch(
   }
 }
 
-export async function callLlmJson(
+async function callLlmJson(
   cfg: LlmConfig,
   systemPrompt: string,
   userPrompt: string
@@ -744,13 +728,13 @@ export async function callLlmJson(
   const timeout = AbortSignal.timeout(BRIEFING_JSON_TIMEOUT_MS)
 
   if (cfg.provider === 'anthropic') {
-    const model = cfg.model || DEFAULT_SEARCH_MODELS.anthropic
-    const res = await fetch('https://api.anthropic.com/v1/messages', {
+    const model = cfg.model || DEFAULT_LLM_MODELS.anthropic
+    const res = await fetch(`${ANTHROPIC_API_BASE_URL}/messages`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'x-api-key': cfg.apiKey,
-        'anthropic-version': '2023-06-01',
+        'anthropic-version': ANTHROPIC_API_VERSION,
       },
       body: JSON.stringify({
         model,
@@ -770,7 +754,7 @@ export async function callLlmJson(
 
   // OpenAI, Gemini, OpenRouter, Perplexity, Ollama, or CheaperInference (OpenAI-compatible)
   let endpoint = `${CHEAPER_INFERENCE_BASE_URL}/chat/completions`
-  let model = cfg.model || DEFAULT_SEARCH_MODELS.gemini
+  let model = cfg.model || DEFAULT_LLM_MODELS.cheaperinference
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   }
@@ -781,29 +765,33 @@ export async function callLlmJson(
       ''
     )
     endpoint = `${base}/chat/completions`
-    model = cfg.model || DEFAULT_SEARCH_MODELS.openrouter
+    model = cfg.model || DEFAULT_LLM_MODELS.openrouter
     headers.Authorization = `Bearer ${cfg.apiKey}`
   } else if (cfg.provider === 'perplexity') {
     const base = (cfg.baseUrl?.trim() || PERPLEXITY_BASE_URL).replace(/\/+$/, '')
     endpoint = `${base}/chat/completions`
-    model = cfg.model || 'sonar'
+    model = cfg.model || DEFAULT_LLM_MODELS.perplexity
     headers.Authorization = `Bearer ${cfg.apiKey}`
   } else if (cfg.provider === 'openai') {
-    const base = (cfg.baseUrl?.trim() || 'https://api.openai.com/v1').replace(/\/+$/, '')
+    const base = (cfg.baseUrl?.trim() || OPENAI_BASE_URL).replace(/\/+$/, '')
     endpoint = `${base}/chat/completions`
-    model = cfg.model || DEFAULT_SEARCH_MODELS.openai
+    model = cfg.model || DEFAULT_LLM_MODELS.openai
     headers.Authorization = `Bearer ${cfg.apiKey}`
   } else if (cfg.provider === 'gemini') {
-    const base = (
-      cfg.baseUrl?.trim() || 'https://generativelanguage.googleapis.com/v1beta/openai'
-    ).replace(/\/+$/, '')
+    const base = (cfg.baseUrl?.trim() || GEMINI_OPENAI_BASE_URL).replace(
+      /\/+$/,
+      ''
+    )
     endpoint = `${base}/chat/completions`
-    model = cfg.model || DEFAULT_SEARCH_MODELS.gemini
+    model = cfg.model || DEFAULT_LLM_MODELS.gemini
     headers.Authorization = `Bearer ${cfg.apiKey}`
   } else if (cfg.provider === 'ollama') {
-    const base = (cfg.baseUrl || OLLAMA_DEFAULT_BASE_URL).replace(/\/+$/, '')
+    const base = (cfg.baseUrl?.trim() || OLLAMA_DEFAULT_BASE_URL).replace(
+      /\/+$/,
+      ''
+    )
     endpoint = `${base}/v1/chat/completions`
-    model = cfg.model || DEFAULT_SEARCH_MODELS.ollama
+    model = cfg.model || DEFAULT_LLM_MODELS.ollama
   } else {
     const base = (cfg.baseUrl?.trim() || CHEAPER_INFERENCE_BASE_URL).replace(
       /\/+$/,
@@ -1041,6 +1029,7 @@ Return JSON matching:
       const parsed = LlmBriefingResponseSchema.parse(JSON.parse(cleanedJson))
 
       const validIds = new Set(shortlist.map((s) => s.id))
+      const seenChosen = new Set<string>()
       const chosenIds: string[] = []
 
       appDb.transaction(() => {
@@ -1050,7 +1039,8 @@ Return JSON matching:
            WHERE id = ?`
         )
         for (const item of parsed.selected) {
-          if (!validIds.has(item.id)) continue
+          if (!validIds.has(item.id) || seenChosen.has(item.id)) continue
+          seenChosen.add(item.id)
           chosenIds.push(item.id)
           updateStmt.run(
             item.takeaway,

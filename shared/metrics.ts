@@ -1,10 +1,12 @@
-import { CONTENT_MIX_PRIMARY_SHARE } from './constants.ts'
+import { API_KEY_MIN_LENGTH, CONTENT_MIX_PRIMARY_SHARE } from './constants.ts'
 import type {
   ContentKind,
+  LlmConfig,
   RankingFeatureKey,
   ReaderLens,
   ResolvedReaderLens,
   SignalKind,
+  SourceEpistemicRole,
   TopicContentMix,
 } from './types.ts'
 
@@ -291,9 +293,7 @@ export const CONTENT_KIND_META: Record<ContentKind, ContentKindMeta> = {
 
 const VALID_CONTENT_KIND_SET = new Set<string>(ALL_CONTENT_KINDS)
 
-export function defaultContentMixForLens(
-  _lens: ResolvedReaderLens
-): TopicContentMix {
+function defaultContentMix(): TopicContentMix {
   // Domain-agnostic default: let relevance, novelty, and personal taste rank naturally
   // across all content types without forcing any hardcoded paper/release quota.
   return {
@@ -305,9 +305,9 @@ export function defaultContentMixForLens(
 
 export function normalizeContentMix(
   raw: Partial<TopicContentMix> | null | undefined,
-  fallbackLens: ResolvedReaderLens
+  _fallbackLens?: ResolvedReaderLens
 ): TopicContentMix {
-  const defaults = defaultContentMixForLens(fallbackLens)
+  const defaults = defaultContentMix()
   if (!raw || typeof raw !== 'object') return defaults
 
   const enabled = Array.isArray(raw.enabledKinds)
@@ -350,4 +350,32 @@ export function normalizeContentMix(
     primaryShare,
     enabledKinds: finalEnabled,
   }
+}
+
+export const EPISTEMIC_ROLE_META: Record<
+  SourceEpistemicRole,
+  { label: string; color: string }
+> = {
+  primary_practitioner: {
+    label: 'Primary Practitioner',
+    color: 'var(--accent-primary)',
+  },
+  research_frontier: {
+    label: 'Research Frontier',
+    color: '#7c3aed',
+  },
+  skeptic_contrarian: {
+    label: 'Skeptic / Contrarian',
+    color: '#d97706',
+  },
+  artifact_stream: {
+    label: 'Artifact Stream',
+    color: '#0891b2',
+  },
+}
+
+export function isLlmConfigured(cfg: LlmConfig | null | undefined): boolean {
+  if (!cfg || cfg.provider === 'none') return false
+  if (cfg.provider === 'ollama') return true
+  return Boolean(cfg.apiKey && cfg.apiKey.trim().length >= API_KEY_MIN_LENGTH)
 }

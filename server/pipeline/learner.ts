@@ -69,7 +69,7 @@ export function zNormalize(value: number, stats: FeatureStats): number {
   return Math.max(-Z_SCORE_CLAMP, Math.min(Z_SCORE_CLAMP, z))
 }
 
-export function sigmoid(x: number): number {
+function sigmoid(x: number): number {
   if (x >= 0) {
     const e = Math.exp(-x)
     return 1 / (1 + e)

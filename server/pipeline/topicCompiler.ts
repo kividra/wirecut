@@ -1,4 +1,8 @@
-import { HN_TOPIC_MIN_POINTS, SOURCE_TRUST } from '../../shared/constants.ts'
+import {
+  HN_TOPIC_MIN_POINTS,
+  MAX_ARXIV_CATEGORIES,
+  SOURCE_TRUST,
+} from '../../shared/constants.ts'
 import { normalizeContentMix } from '../../shared/metrics.ts'
 import type {
   ConnectorType,
@@ -7,7 +11,6 @@ import type {
   TopicContentMix,
 } from '../../shared/types.ts'
 
-const MAX_ARXIV_CATEGORIES = 3
 const FACET_MIN_CHARS = 2
 const FACET_MAX_CHARS = 64
 const MAX_KEYWORD_FACETS = 5
@@ -270,7 +273,7 @@ function cleanFacetCandidate(raw: string): string {
  * Splits a user's topic keywords & description into clean, distinct focus facets.
  * Explicit user-entered keywords take priority so prose descriptions like
  * "AI research papers on generalization and RSI" never leak generic words
- * ("AI research papers") into OpenReview/ArXiv search queries.
+ * ("AI research papers") into ArXiv/HN search queries.
  */
 function extractRawFocusFacets(topic: Topic): string[] {
   const nameLower = topic.name.trim().toLowerCase()
@@ -461,7 +464,7 @@ function buildHnFacetQuery(
   return domainAnchor ? `search:${primary} ${domainAnchor}` : `search:${primary}`
 }
 
-export function resolveEffectiveLens(
+function resolveEffectiveLens(
   topic: Pick<Topic, 'lens'>,
   intent: TopicIntent
 ): ResolvedReaderLens {

@@ -129,7 +129,17 @@ export function diversifyClusters(
     : (opts.explorationMode ?? 'low')
   const useMmr = opts.mode !== 'off'
 
-  if ((!useMmr && explorationMode === 'off') || candidates.length <= 1) {
+  const hasCustomContentMix = Boolean(
+    opts.topicContentMixes &&
+      Array.from(opts.topicContentMixes.values()).some(
+        (m) => Boolean(m.primaryKind) && m.enabledKinds.length > 1
+      )
+  )
+
+  if (
+    (!useMmr && explorationMode === 'off' && !hasCustomContentMix) ||
+    candidates.length <= 1
+  ) {
     return candidates.slice(0, limit)
   }
 

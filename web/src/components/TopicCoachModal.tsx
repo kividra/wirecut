@@ -10,10 +10,8 @@ import {
   X,
 } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
-import {
-  API_KEY_MIN_LENGTH,
-  TOPIC_NAME_MIN_LENGTH,
-} from '@shared/constants.ts'
+import { TOPIC_NAME_MIN_LENGTH } from '@shared/constants.ts'
+import { isLlmConfigured } from '@shared/metrics.ts'
 import type {
   ReaderLens,
   Topic,
@@ -25,13 +23,6 @@ import { api } from '../api.ts'
 import { LlmModelSelector } from './LlmModelSelector.tsx'
 
 const INPUT_FOCUS_DELAY_MS = 20
-
-function isLlmReady(profile: UserProfile): boolean {
-  const cfg = profile.llmConfig
-  if (!cfg || cfg.provider === 'none') return false
-  if (cfg.provider === 'ollama') return true
-  return Boolean(cfg.apiKey && cfg.apiKey.trim().length >= API_KEY_MIN_LENGTH)
-}
 
 interface EditableDraftTopic {
   name: string
@@ -94,7 +85,7 @@ export function TopicCoachModal({
   const chatEndRef = useRef<HTMLDivElement | null>(null)
   const inputRef = useRef<HTMLTextAreaElement | null>(null)
 
-  const llmConfigured = isLlmReady(profile)
+  const llmConfigured = isLlmConfigured(profile.llmConfig)
   const activeModel = modelOverride ?? (profile.llmConfig.model ?? '')
 
   useEffect(() => {
@@ -211,7 +202,7 @@ export function TopicCoachModal({
       }}
     >
       <div
-        className="modal-card"
+        className="modal-sheet"
         style={{
           maxWidth: 780,
           width: '94vw',
@@ -546,7 +537,7 @@ export function TopicCoachModal({
                             Scout)
                           </label>
                           <textarea
-                            className="textarea-input"
+                            className="text-area"
                             rows={2}
                             value={topic.description}
                             disabled={saving}
@@ -711,7 +702,7 @@ export function TopicCoachModal({
             <textarea
               ref={inputRef}
               id="topic-coach-input"
-              className="textarea-input"
+              className="text-area"
               rows={2}
               disabled={sending || saving}
               placeholder={

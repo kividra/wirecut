@@ -77,7 +77,7 @@ export function KeyboardShortcutsModal({
       aria-label="Keyboard Shortcuts"
     >
       <div
-        className="modal-card"
+        className="modal-sheet"
         style={{ maxWidth: 440, padding: 22 }}
         onClick={(e) => e.stopPropagation()}
       >

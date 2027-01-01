@@ -183,9 +183,12 @@ export function extractClusterSignals(
     ) {
       const pts = Number(meta.hnPoints ?? row.scorePoints ?? 0)
       const cmts = Number(meta.hnComments ?? row.commentCount ?? 0)
-      if (pts + cmts >= communityPoints + communityComments) {
-        communityPoints = Math.max(communityPoints, pts)
-        communityComments = Math.max(communityComments, cmts)
+      if (
+        !communitySourceLabel ||
+        pts + cmts > communityPoints + communityComments
+      ) {
+        communityPoints = pts
+        communityComments = cmts
         communitySourceLabel =
           cType === 'lobsters'
             ? 'Lobsters'

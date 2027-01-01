@@ -399,12 +399,6 @@ export default function App() {
   useEffect(() => {
     if (activeView !== 'stream') return
     if (streamClusters.length < STREAM_LOAD_MORE_MIN_THRESHOLD) return
-    const supportsDeep =
-      !selectedSourceId &&
-      (!selectedConnector ||
-        selectedConnector === 'hackernews' ||
-        selectedConnector === 'arxiv')
-    if (!supportsDeep) return
 
     const el = streamSentinelRef.current
     if (!el) return
@@ -420,8 +414,6 @@ export default function App() {
     return () => observer.disconnect()
   }, [
     activeView,
-    selectedConnector,
-    selectedSourceId,
     handleLoadMoreStream,
     streamClusters.length,
   ])
@@ -892,7 +884,14 @@ export default function App() {
         }
       }
 
-      if (showSettings || (profile && !profile.onboardingCompleted)) return
+      if (
+        showSettings ||
+        showTopicCoach ||
+        scoutModal.open ||
+        (profile && !profile.onboardingCompleted)
+      ) {
+        return
+      }
 
       if (e.key === '?') {
         e.preventDefault()
@@ -985,6 +984,8 @@ export default function App() {
     armedVote,
     readerCluster,
     showSettings,
+    showTopicCoach,
+    scoutModal.open,
     showShortcuts,
     profile,
     handleOpenReader,
@@ -1123,7 +1124,7 @@ export default function App() {
           )}
           <button
             type="submit"
-            className="btn-primary"
+            className="btn btn-primary"
             disabled={authSubmitting || !authPassword.trim()}
             style={{ width: '100%' }}
           >
@@ -1347,7 +1348,13 @@ export default function App() {
                   <span>
                     {flushingStaged
                       ? 'Loading…'
-                      : `Show ${stagedSummary.stagedClustersCount} new`}
+                      : stagedSummary.stagedClustersCount > 0
+                      ? `Show ${stagedSummary.stagedClustersCount} new`
+                      : `Activate ${stagedSummary.stagedSourcesCount} new ${
+                          stagedSummary.stagedSourcesCount === 1
+                            ? 'source'
+                            : 'sources'
+                        }`}
                   </span>
                 </button>
               )}
@@ -1624,7 +1631,6 @@ export default function App() {
                       cluster={cluster}
                       focused={focusIdx === idx}
                       armedVote={focusIdx === idx ? armedVote : null}
-                      mode="stream"
                       topicColor={
                         cluster.primaryTopicId
                           ? topicColorById.get(cluster.primaryTopicId) ?? null
@@ -1862,7 +1868,10 @@ export default function App() {
                 : syncing
                 ? 'Syncing…'
                 : profile.lastSyncAt
-                ? `Synced ${formatRelativeTime(profile.lastSyncAt)} ago`
+                ? (() => {
+                    const rel = formatRelativeTime(profile.lastSyncAt)
+                    return rel === 'now' ? 'Synced just now' : `Synced ${rel} ago`
+                  })()
                 : 'Sync queued'}
             </span>
             {profile.onboardingCompleted && (

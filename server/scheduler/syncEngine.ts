@@ -111,10 +111,14 @@ export class SyncEngine {
       : 0
 
     const now = new Date()
+    const localDate = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(
+      2,
+      '0'
+    )}-${String(now.getDate()).padStart(2, '0')}`
     const hhmm = `${String(now.getHours()).padStart(2, '0')}:${String(
       now.getMinutes()
     ).padStart(2, '0')}`
-    const slotKey = `${now.toISOString().slice(0, 10)}-${hhmm}`
+    const slotKey = `${localDate}-${hhmm}`
     const shouldGenerateScheduledBriefing =
       (profile.briefingSchedule?.briefingTimes ?? []).includes(hhmm) &&
       this.lastScheduledSlot !== slotKey

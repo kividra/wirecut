@@ -81,11 +81,15 @@ export function getTopicPalette(
   return buildHexPalette(hex)
 }
 
+const FAVICON_SIZE_PX = 64
+
 export function getFaviconUrl(url: string): string | null {
   try {
     const host = new URL(url).hostname
     if (!host) return null
-    return `https://www.google.com/s2/favicons?domain=${encodeURIComponent(host)}&sz=64`
+    return `https://www.google.com/s2/favicons?domain=${encodeURIComponent(
+      host
+    )}&sz=${FAVICON_SIZE_PX}`
   } catch {
     return null
   }

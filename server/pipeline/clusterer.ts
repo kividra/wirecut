@@ -72,7 +72,7 @@ const FUZZY_WINDOW_MS = 72 * 3600 * 1000
 const RECENT_CLUSTER_SCAN_LIMIT = 400
 const TITLE_JACCARD_MERGE_THRESHOLD = 0.75
 
-export function normalizeTitleTokens(title: string): Set<string> {
+function normalizeTitleTokens(title: string): Set<string> {
   const cleaned = title
     .toLowerCase()
     .replace(/^\[paper\]\s*/i, '')
@@ -186,9 +186,16 @@ export function ingestSourceItems(
 
       // 1. Find existing cluster by canonical URL
       let targetCluster = appDb.db
-        .prepare('SELECT id, snippet, representative_title FROM clusters WHERE canonical_url = ?')
+        .prepare(
+          'SELECT id, snippet, representative_title, author FROM clusters WHERE canonical_url = ?'
+        )
         .get(canonical) as
-        | { id: string; snippet: string; representative_title: string }
+        | {
+            id: string
+            snippet: string
+            representative_title: string
+            author: string | null
+          }
         | undefined
       let matchedRecent: (typeof recentClusters)[number] | null = null
 
@@ -210,10 +217,15 @@ export function ingestSourceItems(
           ) {
             targetCluster = appDb.db
               .prepare(
-                'SELECT id, snippet, representative_title FROM clusters WHERE id = ?'
+                'SELECT id, snippet, representative_title, author FROM clusters WHERE id = ?'
               )
               .get(cand.id) as
-              | { id: string; snippet: string; representative_title: string }
+              | {
+                  id: string
+                  snippet: string
+                  representative_title: string
+                  author: string | null
+                }
               | undefined
             matchedRecent = cand
             break
@@ -271,13 +283,18 @@ export function ingestSourceItems(
           hit?.sourceIds.add(source.id)
         }
         // Enrich snippet if the earlier source (e.g. HN link post) had an empty or terse snippet
+        const prevSnippetLen = targetCluster.snippet?.length ?? 0
         if (
-          (!targetCluster.snippet || targetCluster.snippet.length < SNIPPET_MIN_CHARS) &&
-          raw.snippet
+          prevSnippetLen < SNIPPET_MIN_CHARS &&
+          raw.snippet &&
+          raw.snippet.length > prevSnippetLen
         ) {
+          const preservedAuthor = targetCluster.author || raw.author || ''
           appDb.db
-            .prepare('UPDATE clusters SET snippet = ? WHERE id = ?')
-            .run(raw.snippet, clusterId)
+            .prepare(
+              'UPDATE clusters SET snippet = ?, author = COALESCE(author, ?) WHERE id = ?'
+            )
+            .run(raw.snippet, raw.author ?? null, clusterId)
           appDb.db
             .prepare('DELETE FROM clusters_fts WHERE cluster_id = ?')
             .run(clusterId)
@@ -290,7 +307,7 @@ export function ingestSourceItems(
               clusterId,
               targetCluster.representative_title,
               raw.snippet,
-              raw.author ?? ''
+              preservedAuthor
             )
         }
       }

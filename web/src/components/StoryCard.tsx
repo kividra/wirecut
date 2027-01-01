@@ -15,7 +15,6 @@ interface StoryCardProps {
   cluster: StoryCluster
   focused: boolean
   armedVote?: 'up' | 'down' | null
-  mode: 'briefing' | 'stream'
   topicColor?: string | null
   onOpenReader: (cluster: StoryCluster) => void
   onInteract: (
@@ -31,7 +30,6 @@ export const StoryCard = memo(function StoryCard({
   cluster,
   focused,
   armedVote = null,
-  mode,
   topicColor,
   onOpenReader,
   onInteract,
@@ -53,9 +51,9 @@ export const StoryCard = memo(function StoryCard({
   return (
     <article
       id={`story-card-${cluster.id}`}
-      className={`story-card ${mode === 'briefing' ? 'is-briefing' : ''} ${
-        focused ? 'focused' : ''
-      } ${cluster.readAt ? 'is-read' : ''}`}
+      className={`story-card ${focused ? 'focused' : ''} ${
+        cluster.readAt ? 'is-read' : ''
+      }`}
       style={
         topicPalette
           ? ({ '--topic-color': topicPalette.dot } as React.CSSProperties)

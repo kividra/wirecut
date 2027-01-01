@@ -103,7 +103,7 @@ export async function runAutonomousDiscovery(
     profile.embeddingConfig,
     profile.llmConfig
   )
-  let modelId = getEmbeddingModelId(effCfg)
+  const modelId = getEmbeddingModelId(effCfg)
 
   // Ensure topic embeddings are ready (using identical text + 'query' role as ranker.ts)
   const cachedTopics = appDb.getEmbeddingsMap('topic', modelId)
@@ -130,7 +130,6 @@ export async function runAutonomousDiscovery(
         profile.llmConfig,
         'query'
       )
-      modelId = res.modelId
       appDb.saveEmbeddingsBatch(
         missingTopics.map((m, i) => ({
           entityType: 'topic',

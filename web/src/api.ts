@@ -88,11 +88,6 @@ export const api = {
       body: JSON.stringify({ password }),
     }),
 
-  logout: () =>
-    jsonRequest<{ authenticated: boolean }>('/api/auth/logout', {
-      method: 'POST',
-    }),
-
   importOpml: (opmlXml: string) =>
     jsonRequest<{
       imported: number
@@ -231,14 +226,6 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ forceBriefing }),
     }),
-
-  generateBriefing: () =>
-    jsonRequest<{ briefing: BriefingEdition; stagedSummary: StagedSummary }>(
-      '/api/briefing/generate',
-      {
-        method: 'POST',
-      }
-    ),
 
   interactCluster: (
     clusterId: string,

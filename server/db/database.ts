@@ -8,6 +8,8 @@ import {
   DEFAULT_LLM_MODELS,
   IMPRESSION_BATCH_MAX,
   IMPRESSION_FATIGUE_MIN_VIEWS,
+  MIN_LEXICAL_TERM_CHARS,
+  MS_PER_DAY,
   POSITIVE_TASTE_HISTORY_LIMIT,
   READING_WPM,
   SOURCE_TRUST,
@@ -73,7 +75,6 @@ const CATALOG_PROVISIONING = {
 const DEFAULT_IMPRESSION_COOLDOWN_MINUTES = 10
 const DEFAULT_CLUSTER_QUERY_LIMIT = 60
 const DEFAULT_PROBED_DOMAIN_TTL_DAYS = 7
-const MS_PER_DAY = 24 * 3600 * 1000
 const MS_PER_MINUTE = 60 * 1000
 const SCORE_PRECISION_DECIMALS = 4
 const FINAL_SCORE_DECIMALS = 2
@@ -105,7 +106,6 @@ const SCOUT_FEEDBACK_LIMITS = {
 } as const
 const EXTRACT_KEYWORD_MIN_CHARS = 3
 const EXTRACT_KEYWORD_MAX_COUNT = 14
-const FTS_TOKEN_MIN_CHARS = 2
 const FTS_MAX_TOKENS = 10
 
 export class AppDatabase {
@@ -1215,10 +1215,17 @@ export class AppDatabase {
     const id = existing ? String(existing.id) : (input.id ?? crypto.randomUUID())
     const finalName = existing && !matchedById ? String(existing.name) : cleanName
 
+    const existingKeywords: string[] = existing
+      ? JSON.parse(String(existing.keywords_json ?? '[]'))
+      : []
     const keywords =
-      input.keywords && input.keywords.length > 0
-        ? input.keywords
-        : extractKeywordsFromText(`${finalName} ${cleanDesc}`)
+      input.keywords !== undefined
+        ? input.keywords.length > 0
+          ? input.keywords
+          : extractKeywordsFromText(`${finalName} ${cleanDesc}`)
+        : existing && existingKeywords.length > 0
+          ? existingKeywords
+          : extractKeywordsFromText(`${finalName} ${cleanDesc}`)
 
     const nextColor =
       input.color !== undefined
@@ -2879,7 +2886,7 @@ export function buildSafeFtsMatchQuery(raw: string): string {
     .toLowerCase()
     .replace(/[^a-z0-9\s]/g, ' ')
     .split(/\s+/)
-    .filter((t) => t.length >= FTS_TOKEN_MIN_CHARS)
+    .filter((t) => t.length >= MIN_LEXICAL_TERM_CHARS)
     .slice(0, FTS_MAX_TOKENS)
 
   if (tokens.length === 0) return ''

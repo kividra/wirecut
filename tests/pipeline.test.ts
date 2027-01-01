@@ -3534,5 +3534,205 @@ describe('Wirecut Core Pipeline & API', () => {
     expect(agedHigh).toBeGreaterThan(agedLow)
     appDb.db.close()
   })
+
+  it('preserves existing topic keywords on partial updates, normalizes deep ArXiv queries, attributes community badges atomically, and enforces contentMix when diversity mode is off', async () => {
+    const { normalizeDeepArxivQuery } = await import(
+      '../server/pipeline/deepFetch.ts'
+    )
+    const { extractClusterSignals } = await import(
+      '../server/pipeline/signals.ts'
+    )
+    const { diversifyClusters } = await import(
+      '../server/pipeline/diversifier.ts'
+    )
+    const { buildWebSearchRequest, callLlmWithWebSearch } = await import(
+      '../server/llm/adapter.ts'
+    )
+
+    // 1. upsertTopic preserves existing keywords when keywords is omitted (e.g. lens/pause/contentMix update)
+    const appDb = new AppDatabase(':memory:')
+    const created = appDb.upsertTopic({
+      name: 'Formal Verification',
+      description: 'Interactive theorem provers and proof assistants.',
+      keywords: ['Lean4', 'Coq', 'SMT'],
+      lens: 'researcher',
+      enabled: true,
+    })
+    const updated = appDb.upsertTopic({
+      id: created.id,
+      name: created.name,
+      description: created.description,
+      lens: 'balanced',
+      enabled: false,
+    })
+    expect(updated.keywords).toEqual(['Lean4', 'Coq', 'SMT'])
+    expect(updated.lens).toBe('balanced')
+    expect(updated.enabled).toBe(false)
+    appDb.db.close()
+
+    // 2. normalizeDeepArxivQuery strips arxiv-vetted: prefix and expands pure comma category lists
+    expect(normalizeDeepArxivQuery('arxiv-vetted:(cat:cs.LG) AND ti:"grokking"')).toBe(
+      '(cat:cs.LG) AND ti:"grokking"'
+    )
+    expect(normalizeDeepArxivQuery('cs.LG,cs.AI,cs.CL')).toBe(
+      'cat:cs.LG OR cat:cs.AI OR cat:cs.CL'
+    )
+    expect(normalizeDeepArxivQuery('arxiv-vetted:cs.PL, cs.LO')).toBe(
+      'cat:cs.PL OR cat:cs.LO'
+    )
+
+    // 3. OpenRouter :online suffix is stripped when webSearchEnabled === false
+    const orNoSearch = buildWebSearchRequest(
+      {
+        provider: 'openrouter',
+        apiKey: 'sk-or-test-key-123456',
+        model: 'openai/gpt-4o-mini:online',
+        webSearchEnabled: false,
+      },
+      'sys',
+      'usr'
+    )
+    expect(orNoSearch.usedWebSearch).toBe(false)
+    expect(orNoSearch.model).toBe('openai/gpt-4o-mini')
+    expect((orNoSearch.body as { model: string }).model).toBe('openai/gpt-4o-mini')
+
+    // 4. OpenAI Responses API accumulates all text chunks when top-level output_text is absent
+    const originalFetch = globalThis.fetch
+    try {
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify({
+            output: [
+              {
+                content: [
+                  { text: '{"part":1,' },
+                  { text: '"part2":true}' },
+                ],
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )) as typeof fetch
+      const resp = await callLlmWithWebSearch(
+        {
+          provider: 'openai',
+          apiKey: 'sk-test-openai-key-123456',
+          model: 'gpt-4o-mini',
+          webSearchEnabled: true,
+        },
+        'system',
+        'user'
+      )
+      expect(resp.text).toBe('{"part":1,"part2":true}')
+    } finally {
+      globalThis.fetch = originalFetch
+    }
+
+    // 5. extractClusterSignals attributes community points, comments, and source label atomically
+    const signals = extractClusterSignals(
+      [
+        {
+          connectorType: 'reddit',
+          sourceName: 'r/MachineLearning',
+          scorePoints: 15,
+          commentCount: 3,
+          rawMetaJson: JSON.stringify({ signalKind: 'generalist_discussion' }),
+        },
+        {
+          connectorType: 'hackernews',
+          sourceName: 'Hacker News',
+          scorePoints: 260,
+          commentCount: 84,
+          rawMetaJson: JSON.stringify({ signalKind: 'generalist_discussion' }),
+        },
+      ],
+      2
+    )
+    expect(signals.communitySourceLabel).toBe('HN')
+    expect(signals.communityPoints).toBe(260)
+    expect(signals.communityComments).toBe(84)
+
+    // 6. diversifyClusters still enforces custom topicContentMixes when mode === 'off' and explorationMode === 'off'
+    const nowIso = new Date().toISOString()
+    const makeCluster = (
+      id: string,
+      contentKind: 'paper' | 'essay',
+      finalScore: number
+    ) => ({
+      id,
+      canonicalUrl: `https://example.org/${id}`,
+      representativeTitle: `Story ${id}`,
+      snippet: 'Technical analysis of systems.',
+      author: null,
+      publishedAt: nowIso,
+      primaryTopicId: 'topic-mix',
+      primaryTopicName: 'Systems',
+      contentKind,
+      sourceCount: 1,
+      discussionPoints: 0,
+      commentCount: 0,
+      tier1Score: finalScore,
+      finalScore,
+      semanticScore: 0.8,
+      isGated: false,
+      staged: false,
+      firstSeenAt: nowIso,
+      summaryTakeaway: null,
+      whyItMatters: null,
+      scoreBreakdown: {
+        semanticRelevance: 0.8,
+        antiInterestPenalty: 0,
+        corroborationBonus: 0,
+        communitySignal: 0,
+        sourceTrust: 0.7,
+        freshness: 0.9,
+        feedbackAdjustment: 0,
+        matchedTopic: 'Systems',
+      },
+      readAt: null,
+      savedAt: null,
+      feedback: 0 as const,
+      sources: [
+        {
+          itemId: `item-${id}`,
+          sourceId: `src-${id}`,
+          sourceName: `Source ${id}`,
+          connectorType: 'rss' as const,
+          sourceStatus: 'active' as const,
+          url: `https://example.org/${id}`,
+          commentsUrl: null,
+          scorePoints: 0,
+          commentCount: 0,
+        },
+      ],
+    })
+
+    const candidates = [
+      makeCluster('p1', 'paper', 95),
+      makeCluster('p2', 'paper', 92),
+      makeCluster('p3', 'paper', 90),
+      makeCluster('p4', 'paper', 88),
+      makeCluster('e1', 'essay', 85),
+      makeCluster('p5', 'paper', 70),
+    ]
+    const mixed = diversifyClusters(candidates, new Map(), {
+      limit: 4,
+      mode: 'off',
+      explorationMode: 'off',
+      topicContentMixes: new Map([
+        [
+          'topic-mix',
+          {
+            primaryKind: 'paper',
+            primaryShare: 0.6,
+            enabledKinds: ['paper', 'essay'],
+          },
+        ],
+      ]),
+    })
+    expect(mixed.map((c) => c.id)).toContain('e1')
+    expect(mixed).toHaveLength(4)
+  })
 })
+
 
