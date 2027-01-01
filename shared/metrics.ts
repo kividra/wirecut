@@ -362,7 +362,7 @@ export const EPISTEMIC_ROLE_META: Record<
   },
   research_frontier: {
     label: 'Research Frontier',
-    color: '#7c3aed',
+    color: '#5b9bd5',
   },
   skeptic_contrarian: {
     label: 'Skeptic / Contrarian',

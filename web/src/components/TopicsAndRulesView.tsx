@@ -356,19 +356,8 @@ export function TopicsAndRulesView({
       )}
 
       <section className="panel-card">
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            flexWrap: 'wrap',
-            gap: 10,
-            marginBottom: 12,
-          }}
-        >
-          <h2 style={{ margin: 0, fontSize: '1.05rem' }}>
-            Add a New Interest Topic
-          </h2>
+        <div className="section-header-row">
+          <h2 className="section-heading">Add a New Interest Topic</h2>
           {onOpenTopicCoach && (
             <button
               id="open-topic-coach-btn"
@@ -378,45 +367,41 @@ export function TopicsAndRulesView({
               title="Collaborate with an AI Topic Architect to craft strong topic descriptions, anchor keywords, and anti-noise rules"
             >
               <Sparkles size={13} />
-              <span>Build Topic Profile with AI</span>
+              <span>Build with AI</span>
             </button>
           )}
         </div>
         <form onSubmit={handleAddTopic} className="form-grid">
-          <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: 'minmax(0, 1fr) 150px 175px',
-              gap: 12,
-            }}
-          >
-            <div>
-              <label htmlFor="new-topic-name" className="field-label">
-                Topic Name
-              </label>
-              <input
-                id="new-topic-name"
-                className="text-input"
-                placeholder="e.g., Distributed Systems, Security, AI, Macro"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                required
-              />
-            </div>
+          <div>
+            <label htmlFor="new-topic-name" className="field-label">
+              Topic Name
+            </label>
+            <input
+              id="new-topic-name"
+              className="text-input"
+              placeholder="e.g., Distributed Systems, Security, AI, Macro"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              required
+            />
+          </div>
+
+          <div className="topic-form-split">
             <div>
               <label htmlFor="new-topic-weight" className="field-label">
-                Priority ({weight.toFixed(1)}×)
+                Priority Weight ({weight.toFixed(1)}×)
               </label>
-              <input
-                id="new-topic-weight"
-                type="range"
-                min={TOPIC_WEIGHT.min}
-                max={TOPIC_WEIGHT.max}
-                step={TOPIC_WEIGHT.step}
-                value={weight}
-                onChange={(e) => setWeight(Number(e.target.value))}
-                style={{ width: '100%', marginTop: 10 }}
-              />
+              <div className="topic-slider-wrap">
+                <input
+                  id="new-topic-weight"
+                  type="range"
+                  min={TOPIC_WEIGHT.min}
+                  max={TOPIC_WEIGHT.max}
+                  step={TOPIC_WEIGHT.step}
+                  value={weight}
+                  onChange={(e) => setWeight(Number(e.target.value))}
+                />
+              </div>
             </div>
             <div>
               <label
@@ -448,13 +433,7 @@ export function TopicsAndRulesView({
             </div>
           </div>
 
-          <p
-            style={{
-              margin: '-4px 0 0',
-              fontSize: '0.79rem',
-              color: 'var(--ink-muted)',
-            }}
-          >
+          <p className="topic-lens-note">
             <strong>{READER_LENS_META[newLens].label}:</strong>{' '}
             {READER_LENS_META[newLens].summary}
           </p>
@@ -477,7 +456,7 @@ export function TopicsAndRulesView({
             <TopicColorPicker value={newColor} onChange={setNewColor} />
           </div>
 
-          <div>
+          <div className="form-actions-end">
             <button
               id="add-topic-submit-btn"
               type="submit"
@@ -491,10 +470,10 @@ export function TopicsAndRulesView({
         </form>
       </section>
 
-      <section style={{ marginBottom: 28 }}>
-        <h2 style={{ fontSize: '1.05rem', margin: '0 0 12px' }}>
-          Your Topics ({topics.length})
-        </h2>
+      <section style={{ marginBottom: 24 }}>
+        <div className="section-header-row" style={{ marginBottom: 12 }}>
+          <h2 className="section-heading">Your Topics ({topics.length})</h2>
+        </div>
 
         {topics.map((t) => {
           const activeHex = getTopicHex(t.name, t.color)
@@ -505,89 +484,83 @@ export function TopicsAndRulesView({
           const primaryPct = Math.round(resolvedMix.primaryShare * 100)
           const secondaryPct = 100 - primaryPct
           return (
-            <div
+            <article
               key={t.id}
-              className="panel-card"
-              style={{
-                opacity: t.enabled ? 1 : 0.6,
-                padding: '16px 20px',
-                marginBottom: 12,
-              }}
+              className={`panel-card topic-card ${t.enabled ? '' : 'is-paused'}`}
             >
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'flex-start',
-                  justifyContent: 'space-between',
-                  gap: 12,
-                }}
-              >
-                <div style={{ flex: 1 }}>
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 10,
-                      marginBottom: 4,
-                      flexWrap: 'wrap',
-                    }}
-                  >
-                    <button
-                      type="button"
-                      className="topic-dot-trigger"
-                      style={{ backgroundColor: activeHex }}
-                      title="Change topic color"
-                      aria-label={`Change color for ${t.name}`}
-                      onClick={() =>
-                        setEditingColorTopicId(pickerOpen ? null : t.id)
-                      }
-                    />
-                    <strong style={{ fontSize: '1rem' }}>{t.name}</strong>
-                    <span className="kbd-hint">{t.weight.toFixed(2)}× weight</span>
-                  </div>
-                  <p
-                    style={{
-                      margin: '0 0 8px',
-                      fontSize: '0.88rem',
-                      color: 'var(--ink-secondary)',
-                    }}
-                  >
-                    {t.description}
-                  </p>
-                  <div className="source-badges">
-                    {t.keywords.slice(0, MAX_DISPLAY_KEYWORDS).map((kw) => (
-                      <span key={kw} className="source-badge">
-                        {kw}
-                      </span>
-                    ))}
+              <div className="topic-card-header">
+                <div className="topic-card-title-group">
+                  <button
+                    type="button"
+                    className="topic-dot-trigger"
+                    style={{ backgroundColor: activeHex }}
+                    title="Change topic color"
+                    aria-label={`Change color for ${t.name}`}
+                    onClick={() =>
+                      setEditingColorTopicId(pickerOpen ? null : t.id)
+                    }
+                  />
+                  <div className="topic-card-title-body">
+                    <h3 className="topic-card-title">{t.name}</h3>
+                    <span className="kbd-hint">{t.weight.toFixed(2)}×</span>
                   </div>
                 </div>
 
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 6,
-                    flexWrap: 'wrap',
-                    justifyContent: 'flex-end',
-                  }}
-                >
-                  <select
-                    className="lens-select-inline"
-                    aria-label={`Signal lens for ${t.name}`}
-                    value={currentLens}
+                <div className="topic-card-lifecycle">
+                  <button
+                    type="button"
+                    className="btn btn-sm"
                     disabled={Boolean(busyTopicIds[t.id])}
-                    title={`${READER_LENS_META[currentLens].label} lens — Prioritizes: ${READER_LENS_META[currentLens].prioritizes} Discounts: ${READER_LENS_META[currentLens].discounts}`}
-                    onChange={(e) =>
-                      void handleChangeLens(t, e.target.value as ReaderLens)
-                    }
+                    onClick={() => void handleToggleTopic(t)}
                   >
-                    {LENS_OPTIONS.map((opt) => (
-                      <option key={opt} value={opt}>
-                        Lens: {READER_LENS_META[opt].label}
-                      </option>
-                    ))}
-                  </select>
+                    {t.enabled ? 'Pause' : 'Enable'}
+                  </button>
+                  <button
+                    type="button"
+                    className="icon-btn danger"
+                    disabled={Boolean(busyTopicIds[t.id])}
+                    onClick={() => void handleDeleteTopic(t)}
+                    title="Delete topic"
+                    aria-label={`Delete ${t.name}`}
+                  >
+                    <Trash2 size={15} />
+                  </button>
+                </div>
+              </div>
+
+              {t.description && (
+                <p className="topic-card-desc">{t.description}</p>
+              )}
+
+              {t.keywords.length > 0 && (
+                <div className="topic-keywords">
+                  {t.keywords.slice(0, MAX_DISPLAY_KEYWORDS).map((kw) => (
+                    <span key={kw} className="topic-keyword-chip">
+                      {kw}
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              <div className="topic-card-toolbar">
+                <select
+                  className="lens-select-inline"
+                  aria-label={`Signal lens for ${t.name}`}
+                  value={currentLens}
+                  disabled={Boolean(busyTopicIds[t.id])}
+                  title={`${READER_LENS_META[currentLens].label} lens — Prioritizes: ${READER_LENS_META[currentLens].prioritizes} Discounts: ${READER_LENS_META[currentLens].discounts}`}
+                  onChange={(e) =>
+                    void handleChangeLens(t, e.target.value as ReaderLens)
+                  }
+                >
+                  {LENS_OPTIONS.map((opt) => (
+                    <option key={opt} value={opt}>
+                      Lens: {READER_LENS_META[opt].label}
+                    </option>
+                  ))}
+                </select>
+
+                <div className="topic-toolbar-actions">
                   {onScoutTopic && (
                     <button
                       type="button"
@@ -624,24 +597,6 @@ export function TopicsAndRulesView({
                   >
                     <Palette size={14} style={{ color: activeHex }} />
                     <span>Color</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={Boolean(busyTopicIds[t.id])}
-                    onClick={() => void handleToggleTopic(t)}
-                  >
-                    {t.enabled ? 'Pause' : 'Enable'}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-sm"
-                    disabled={Boolean(busyTopicIds[t.id])}
-                    onClick={() => void handleDeleteTopic(t)}
-                    title="Delete topic"
-                    aria-label={`Delete ${t.name}`}
-                  >
-                    <Trash2 size={14} />
                   </button>
                 </div>
               </div>
@@ -784,31 +739,19 @@ export function TopicsAndRulesView({
                   />
                 </div>
               )}
-            </div>
+            </article>
           )
         })}
       </section>
 
       <section className="panel-card">
-        <h2
-          style={{
-            margin: '0 0 8px',
-            fontSize: '1.05rem',
-            display: 'flex',
-            alignItems: 'center',
-            gap: 8,
-          }}
-        >
-          <ShieldAlert size={17} />
-          <span>Anti-Interests &amp; Mute Rules</span>
-        </h2>
-        <p
-          style={{
-            margin: '0 0 14px',
-            fontSize: '0.86rem',
-            color: 'var(--ink-secondary)',
-          }}
-        >
+        <div className="section-header-row" style={{ marginBottom: 8 }}>
+          <h2 className="section-heading">
+            <ShieldAlert size={17} />
+            <span>Anti-Interests &amp; Mute Rules</span>
+          </h2>
+        </div>
+        <p className="section-subcopy">
           Stories matching these themes or phrases receive heavy ranking penalties
           locally and are filtered out of your stream.
         </p>
@@ -839,7 +782,7 @@ export function TopicsAndRulesView({
             />
           </div>
 
-          <div>
+          <div className="form-actions-end">
             <button
               id="save-noise-rules-btn"
               type="submit"

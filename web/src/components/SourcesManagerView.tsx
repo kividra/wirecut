@@ -481,11 +481,11 @@ export function SourcesManagerView({
         </section>
 
         <section className="panel-card" style={{ marginBottom: 0 }}>
-          <h2 style={{ margin: '0 0 8px', fontSize: '0.98rem' }}>
+          <h2 className="section-heading" style={{ marginBottom: 12 }}>
             Add Clean Protocol / Topic Stream
           </h2>
           <form onSubmit={handleAddProtocolQuery} className="form-grid">
-            <div style={{ display: 'grid', gridTemplateColumns: '155px 1fr', gap: 8 }}>
+            <div className="source-form-split">
               <select
                 id="manual-connector-select"
                 className="select-input"
@@ -512,7 +512,7 @@ export function SourcesManagerView({
               />
             </div>
 
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 155px', gap: 8 }}>
+            <div className="source-form-split source-form-split--reverse">
               <input
                 id="manual-source-query"
                 className="text-input"
@@ -545,7 +545,7 @@ export function SourcesManagerView({
               </select>
             </div>
 
-            <div>
+            <div className="form-actions-end">
               <button
                 id="add-protocol-stream-btn"
                 type="submit"
@@ -585,117 +585,84 @@ export function SourcesManagerView({
       </div>
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-        {visibleSources.map((s) => (
-          <div
-            key={s.id}
-            className="panel-card"
-            style={{ padding: '14px 18px', marginBottom: 0 }}
-          >
-            <div
-              style={{
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                gap: 14,
-                flexWrap: 'wrap',
-              }}
-            >
-              <div style={{ minWidth: 220, flex: 1 }}>
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 8,
-                    flexWrap: 'wrap',
-                    marginBottom: 4,
-                  }}
-                >
+        {visibleSources.map((s) => {
+          const scopedTopic = s.topicId
+            ? topics.find((t) => t.id === s.topicId)
+            : null
+          const trustPct = Math.round(s.trustScore * 100)
+          return (
+            <article key={s.id} className="panel-card source-card">
+              <div className="source-card-header">
+                <div className="source-card-title-row">
                   <span className={`status-pill status-${s.status}`}>
                     {s.status}
                   </span>
-                  <strong>{s.name}</strong>
+                  <span className="source-card-name">{s.name}</span>
                   <span className="kbd-hint">{s.connectorType}</span>
                   {s.scoutMeta && (
                     <span
                       className="kbd-hint"
                       title={`${s.scoutMeta.rationale}\nBias: ${s.scoutMeta.knownBias}`}
-                      style={{
-                        borderColor: 'var(--accent-primary)',
-                        color: 'var(--accent-primary)',
-                      }}
+                      style={{ color: EPISTEMIC_ROLE_META[s.scoutMeta.epistemicRole].color }}
                     >
                       {EPISTEMIC_ROLE_META[s.scoutMeta.epistemicRole].label}
                     </span>
                   )}
                 </div>
-                {s.scoutMeta && (
-                  <div
-                    style={{
-                      fontSize: '0.77rem',
-                      color: 'var(--ink-secondary)',
-                      marginBottom: 4,
-                    }}
-                  >
-                    {s.scoutMeta.blindspotCovered}
-                    {s.scoutMeta.verifiedPostsPerMonth
-                      ? ` · ~${s.scoutMeta.verifiedPostsPerMonth}/mo`
-                      : ''}
-                    {s.scoutMeta.verifiedAvgWords
-                      ? ` · ~${s.scoutMeta.verifiedAvgWords}w`
-                      : ''}
-                  </div>
-                )}
-                <div
-                  style={{
-                    fontFamily: 'var(--font-mono)',
-                    fontSize: '0.74rem',
-                    color: 'var(--ink-muted)',
-                    display: 'flex',
-                    flexWrap: 'wrap',
-                    columnGap: 6,
-                    rowGap: 2,
-                  }}
-                >
-                  <span style={{ wordBreak: 'break-all' }}>{s.urlOrQuery}</span>
-                  {s.lastFetchedAt && (
-                    <span style={{ whiteSpace: 'nowrap' }}>
-                      · synced {formatRelativeTime(s.lastFetchedAt)}
-                    </span>
-                  )}
-                  {s.stats.itemsFetched > 0 && (
-                    <span style={{ whiteSpace: 'nowrap' }}>
-                      · {s.stats.itemsFetched} items
-                    </span>
-                  )}
-                  {s.stats.lastError && (
-                    <span style={{ color: 'var(--signal-danger)' }}>
-                      · {s.stats.lastError}
-                    </span>
-                  )}
-                </div>
-              </div>
 
-              <div style={{ display: 'flex', alignItems: 'center', gap: 14 }}>
-                <div title={`Trust score: ${Math.round(s.trustScore * 100)}%`}>
-                  <div
-                    style={{
-                      fontFamily: 'var(--font-mono)',
-                      fontSize: '0.71rem',
-                      color: 'var(--ink-muted)',
-                      marginBottom: 3,
-                    }}
-                  >
-                    trust {Math.round(s.trustScore * 100)}%
+                <div
+                  className="source-card-trust"
+                  title={`Trust score: ${trustPct}%`}
+                >
+                  <div className="source-card-trust-label">
+                    trust {trustPct}%
                   </div>
                   <div className="trust-meter">
                     <div
                       className="trust-fill"
-                      style={{ width: `${Math.round(s.trustScore * 100)}%` }}
+                      style={{ width: `${trustPct}%` }}
                     />
                   </div>
                 </div>
+              </div>
 
-                <div style={{ display: 'flex', gap: 6 }}>
+              {s.scoutMeta && (
+                <div className="source-card-scout-note">
+                  {s.scoutMeta.blindspotCovered}
+                  {s.scoutMeta.verifiedPostsPerMonth
+                    ? ` · ~${s.scoutMeta.verifiedPostsPerMonth}/mo`
+                    : ''}
+                  {s.scoutMeta.verifiedAvgWords
+                    ? ` · ~${s.scoutMeta.verifiedAvgWords}w`
+                    : ''}
+                </div>
+              )}
+
+              <div className="source-card-meta">
+                <span style={{ overflowWrap: 'anywhere' }}>{s.urlOrQuery}</span>
+                {s.lastFetchedAt && (
+                  <span style={{ whiteSpace: 'nowrap' }}>
+                    · synced {formatRelativeTime(s.lastFetchedAt)}
+                  </span>
+                )}
+                {s.stats.itemsFetched > 0 && (
+                  <span style={{ whiteSpace: 'nowrap' }}>
+                    · {s.stats.itemsFetched} items
+                  </span>
+                )}
+                {s.stats.lastError && (
+                  <span style={{ color: 'var(--signal-danger)' }}>
+                    · {s.stats.lastError}
+                  </span>
+                )}
+              </div>
+
+              <div className="source-card-footer">
+                {scopedTopic && (
+                  <span className="topic-keyword-chip">{scopedTopic.name}</span>
+                )}
+
+                <div className="source-card-actions">
                   {s.status !== 'pinned' && (
                     <button
                       type="button"
@@ -723,27 +690,28 @@ export function SourcesManagerView({
                   {s.status !== 'muted' && (
                     <button
                       type="button"
-                      className="btn btn-ghost btn-sm"
+                      className="icon-btn"
                       title="Mute source"
+                      aria-label={`Mute ${s.name}`}
                       onClick={() => void handleStatusChange(s.id, 'muted')}
                     >
-                      <VolumeX size={14} />
+                      <VolumeX size={15} />
                     </button>
                   )}
                   <button
                     type="button"
-                    className="btn btn-ghost btn-sm"
+                    className="icon-btn danger"
                     title="Delete source"
                     aria-label={`Delete ${s.name}`}
                     onClick={() => void handleDeleteSource(s.id)}
                   >
-                    <Trash2 size={14} />
+                    <Trash2 size={15} />
                   </button>
                 </div>
               </div>
-            </div>
-          </div>
-        ))}
+            </article>
+          )
+        })}
       </div>
     </div>
   )

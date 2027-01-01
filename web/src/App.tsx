@@ -218,6 +218,10 @@ export default function App() {
   }, [profile?.uiPrefs?.theme, profile?.uiPrefs?.density])
 
   useEffect(() => {
+    centerColumnRef.current?.scrollTo({ top: 0 })
+  }, [activeView])
+
+  useEffect(() => {
     const id = setTimeout(() => {
       setDebouncedQuery(searchQuery.trim())
       if (searchQuery.trim() && activeView !== 'stream') {

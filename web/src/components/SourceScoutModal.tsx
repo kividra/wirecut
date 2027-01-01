@@ -235,24 +235,14 @@ export function SourceScoutModal({
           overflow: 'hidden',
         }}
       >
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 12,
-            marginBottom: 12,
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <div className="modal-header">
+          <h2 className="modal-title">
             <Globe size={18} />
-            <h2 style={{ margin: 0, fontSize: '1.08rem' }}>
-              Scout Profound Sources (Live Web Search)
-            </h2>
-          </div>
+            <span>Scout Profound Sources (Live Web Search)</span>
+          </h2>
           <button
             type="button"
-            className="btn btn-ghost btn-sm"
+            className="icon-btn"
             disabled={running || applying}
             onClick={onClose}
             aria-label="Close scout modal"
@@ -267,7 +257,7 @@ export function SourceScoutModal({
               className="panel-card"
               style={{
                 padding: '16px 18px',
-                borderColor: 'var(--accent-primary)',
+                borderColor: 'var(--border-strong)',
                 marginBottom: 12,
               }}
             >

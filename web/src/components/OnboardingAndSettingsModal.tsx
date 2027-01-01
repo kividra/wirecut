@@ -646,20 +646,17 @@ export function SettingsModal({
       <div
         id="settings-modal"
         className="modal-sheet"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Engine & Syndication Settings"
         onClick={(e) => e.stopPropagation()}
       >
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            marginBottom: 16,
-          }}
-        >
+        <div className="modal-header">
           <h2
             style={{
               fontFamily: 'var(--font-serif)',
-              fontSize: '1.5rem',
+              fontSize: '1.45rem',
+              fontWeight: 500,
               margin: 0,
             }}
           >
@@ -667,7 +664,8 @@ export function SettingsModal({
           </h2>
           <button
             type="button"
-            className="btn btn-ghost btn-sm"
+            className="icon-btn"
+            aria-label="Close settings"
             onClick={onClose}
           >
             <X size={16} />
@@ -835,17 +833,7 @@ export function SettingsModal({
                   })}
                 </div>
               </div>
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 12,
-                  marginTop: 14,
-                  paddingTop: 12,
-                  borderTop: '1px solid var(--border-subtle)',
-                }}
-              >
+              <div className="settings-toggle-row">
                 <div
                   className="label-with-help"
                   style={{
@@ -884,17 +872,7 @@ export function SettingsModal({
                   ))}
                 </div>
               </div>
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 12,
-                  marginTop: 12,
-                  paddingTop: 12,
-                  borderTop: '1px solid var(--border-subtle)',
-                }}
-              >
+              <div className="settings-toggle-row">
                 <div
                   className="label-with-help"
                   style={{
@@ -1081,13 +1059,7 @@ export function SettingsModal({
               </HelpTip>
             </span>
             <div className="form-grid">
-              <div
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'minmax(170px, 0.85fr) minmax(0, 1.35fr)',
-                  gap: 10,
-                }}
-              >
+              <div className="settings-split-grid">
                 <div>
                   <label htmlFor="emb-provider-select" className="field-label">
                     Embedding Provider

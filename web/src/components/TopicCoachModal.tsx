@@ -212,24 +212,14 @@ export function TopicCoachModal({
           overflow: 'hidden',
         }}
       >
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            gap: 12,
-            marginBottom: 10,
-          }}
-        >
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <div className="modal-header">
+          <h2 className="modal-title">
             <Sparkles size={18} />
-            <h2 style={{ margin: 0, fontSize: '1.08rem' }}>
-              AI Topic Profile Helper
-            </h2>
-          </div>
+            <span>AI Topic Profile Helper</span>
+          </h2>
           <button
             type="button"
-            className="btn btn-ghost btn-sm"
+            className="icon-btn"
             disabled={sending || saving}
             onClick={onClose}
             aria-label="Close topic helper"
@@ -244,7 +234,7 @@ export function TopicCoachModal({
               className="panel-card"
               style={{
                 padding: '16px 18px',
-                borderColor: 'var(--accent-primary)',
+                borderColor: 'var(--border-strong)',
                 marginBottom: 12,
               }}
             >
@@ -394,9 +384,9 @@ export function TopicCoachModal({
                 <div
                   className="panel-card"
                   style={{
-                    padding: '10px 14px',
+                    padding: '12px 14px',
                     marginBottom: 12,
-                    borderColor: 'var(--accent-primary)',
+                    borderColor: 'var(--border-strong)',
                   }}
                 >
                   <div
@@ -429,7 +419,7 @@ export function TopicCoachModal({
                   style={{
                     padding: '14px 16px',
                     marginBottom: 12,
-                    borderColor: 'var(--signal-positive)',
+                    borderColor: 'var(--border-strong)',
                   }}
                 >
                   <div
@@ -520,7 +510,7 @@ export function TopicCoachModal({
                           {draftTopics.length > 1 && (
                             <button
                               type="button"
-                              className="btn btn-ghost btn-sm"
+                              className="icon-btn danger"
                               disabled={saving}
                               onClick={() => removeDraftTopic(idx)}
                               title="Remove drafted topic"
