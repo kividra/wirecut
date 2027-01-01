@@ -91,6 +91,11 @@ export function TopicCoachModal({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !sending && !saving) {
+        const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase()
+        if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+          ;(e.target as HTMLElement).blur()
+          return
+        }
         e.preventDefault()
         onClose()
       }
@@ -107,8 +112,9 @@ export function TopicCoachModal({
     const text = (textOverride ?? draftInput).trim()
     if (!text || !llmConfigured || sending) return
 
+    const prevMessages = messages
     const nextMessages: TopicCoachMessage[] = [
-      ...messages,
+      ...prevMessages,
       { role: 'user', content: text },
     ]
     setMessages(nextMessages)
@@ -133,6 +139,8 @@ export function TopicCoachModal({
         setSteeringHint(res.draft.scoutSteeringHint ?? '')
       }
     } catch (err) {
+      setMessages(prevMessages)
+      if (!textOverride) setDraftInput(text)
       setError(
         err instanceof Error
           ? err.message
@@ -158,6 +166,7 @@ export function TopicCoachModal({
   }
 
   const handleSave = async (scoutAfter: boolean) => {
+    if (saving) return
     const validTopics = draftTopics
       .map((t) => ({
         name: t.name.trim(),
@@ -171,7 +180,12 @@ export function TopicCoachModal({
       }))
       .filter((t) => t.name.length >= TOPIC_NAME_MIN_LENGTH)
 
-    if (validTopics.length === 0 || saving) return
+    if (validTopics.length === 0) {
+      setError(
+        `Each drafted topic needs a name of at least ${TOPIC_NAME_MIN_LENGTH} characters before saving.`
+      )
+      return
+    }
     setSaving(true)
     setError(null)
     try {
@@ -466,14 +480,7 @@ export function TopicCoachModal({
                           gap: 8,
                         }}
                       >
-                        <div
-                          style={{
-                            display: 'grid',
-                            gridTemplateColumns: 'minmax(0, 1fr) 170px auto',
-                            gap: 8,
-                            alignItems: 'end',
-                          }}
-                        >
+                        <div className="coach-topic-grid">
                           <div>
                             <label className="field-label">Topic Name</label>
                             <input

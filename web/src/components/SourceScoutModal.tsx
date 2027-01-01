@@ -38,7 +38,7 @@ interface SourceScoutModalProps {
   onProfileUpdated?: (profile: UserProfile) => void
   onSourcesApplied: (
     sources: Source[],
-    meta: { addedCount: number; mutedCount: number }
+    meta: { addedCount: number; mutedCount: number; syncing?: boolean }
   ) => void
 }
 
@@ -53,6 +53,13 @@ export function SourceScoutModal({
   onSourcesApplied,
 }: SourceScoutModalProps) {
   const enabledTopics = topics.filter((t) => t.enabled)
+  const initialPausedTopic =
+    initialTopicId && !enabledTopics.some((t) => t.id === initialTopicId)
+      ? topics.find((t) => t.id === initialTopicId) ?? null
+      : null
+  const selectableTopics = initialPausedTopic
+    ? [initialPausedTopic, ...enabledTopics]
+    : enabledTopics
   const [targetTopicId, setTargetTopicId] = useState<string>(
     initialTopicId ?? ''
   )
@@ -108,6 +115,11 @@ export function SourceScoutModal({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && !running && !applying) {
+        const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase()
+        if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+          ;(e.target as HTMLElement).blur()
+          return
+        }
         e.preventDefault()
         onClose()
       }
@@ -203,6 +215,7 @@ export function SourceScoutModal({
       onSourcesApplied(applied.sources, {
         addedCount: applied.addedCount,
         mutedCount: applied.mutedCount,
+        syncing: applied.syncing,
       })
       onClose()
     } catch (err) {
@@ -313,9 +326,10 @@ export function SourceScoutModal({
                     <option value="">
                       All Enabled Topics ({enabledTopics.length}) — Whole Profile
                     </option>
-                    {enabledTopics.map((t) => (
+                    {selectableTopics.map((t) => (
                       <option key={t.id} value={t.id}>
                         Topic: {t.name}
+                        {!t.enabled ? ' (Paused)' : ''}
                       </option>
                     ))}
                   </select>
@@ -437,7 +451,9 @@ export function SourceScoutModal({
                 <button
                   type="submit"
                   className="btn btn-primary btn-sm"
-                  disabled={running || enabledTopics.length === 0}
+                  disabled={
+                    running || (!targetTopicId && enabledTopics.length === 0)
+                  }
                 >
                   {running ? (
                     <RefreshCw size={14} className="spin" />

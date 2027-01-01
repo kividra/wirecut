@@ -1308,13 +1308,11 @@ a:hover {
 
 .reader-byline {
   font-size: 0.84rem;
+  line-height: 1.55;
   color: var(--ink-muted);
   padding-bottom: 18px;
   margin-bottom: 22px;
   border-bottom: 1px solid var(--border-subtle);
-  display: flex;
-  flex-wrap: wrap;
-  gap: 12px;
 }
 
 .reader-prose {
@@ -2469,15 +2467,197 @@ a:hover {
   border-top: 1px solid var(--border-subtle);
 }
 
+/* Light-theme WCAG AA contrast overrides for StoryCard actions & Reader topic pill */
+.story-topic-pill--tinted {
+  color: color-mix(in srgb, var(--topic-color) 78%, var(--ink-primary));
+  background: color-mix(in srgb, var(--topic-color) 14%, transparent);
+  border-color: color-mix(in srgb, var(--topic-color) 32%, transparent);
+}
+
+:root[data-theme='light'] .story-topic-pill--tinted {
+  color: color-mix(in srgb, var(--topic-color) 62%, #111827);
+  background: color-mix(in srgb, var(--topic-color) 13%, #ffffff);
+  border-color: color-mix(in srgb, var(--topic-color) 34%, transparent);
+}
+
+:root[data-theme='light'] .icon-action.action-comment:hover {
+  color: #1d4ed8;
+  background: rgba(29, 78, 216, 0.1);
+}
+
+:root[data-theme='light'] .icon-action.action-upvote:hover,
+:root[data-theme='light'] .icon-action.upvoted {
+  color: #15803d;
+  background: rgba(21, 128, 61, 0.1);
+}
+
+:root[data-theme='light'] .icon-action.action-downvote:hover {
+  color: #b91c1c;
+  background: rgba(185, 28, 28, 0.1);
+}
+
+:root[data-theme='light'] .icon-action.action-bookmark:hover,
+:root[data-theme='light'] .icon-action.saved {
+  color: #9a5b13;
+  background: rgba(154, 91, 19, 0.11);
+}
+
+/* Viewport-aware HelpTip directional flips */
+.help-tip-popover--bottom {
+  bottom: auto;
+  top: calc(100% + 8px);
+}
+
+.help-tip-popover--right {
+  left: auto;
+  right: 0;
+}
+
+/* Onboarding sticky CTA & responsive grids */
+.onboarding-custom-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr) auto;
+  gap: 8px;
+}
+
+.onboarding-footer-sticky {
+  position: sticky;
+  bottom: -26px;
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 14px 26px 16px;
+  margin: 6px -26px -26px;
+  background: var(--bg-surface);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.coach-topic-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 170px auto;
+  gap: 8px;
+  align-items: end;
+}
+
+/* Tablet & mobile Search + Topic filter row (shown when right rail is hidden) */
+.x-tablet-filters {
+  display: none;
+}
+
+.reader-toolbar-left,
+.reader-toolbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Keep toast stack above right-rail footer links (Shortcuts / RSS) on desktop */
+.sf-toast-stack {
+  bottom: 78px;
+}
+
+@media (max-width: 1120px) {
+  .x-tablet-filters {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 20px 10px;
+  }
+
+  .x-tablet-search {
+    flex: 1 1 180px;
+    min-width: 0;
+    margin-bottom: 0;
+  }
+
+  .x-tablet-search .search-input {
+    padding: 7px 30px 7px 34px;
+    font-size: 0.84rem;
+  }
+
+  .x-tablet-topic-select {
+    flex: 0 1 185px;
+    min-width: 120px;
+    max-width: 210px;
+    height: 34px;
+    padding: 0 10px;
+    font-size: 0.8rem;
+  }
+
+  .sf-toast-stack {
+    bottom: 20px;
+  }
+}
+
+@media (max-width: 760px) {
+  .x-nav-item--desktop-only {
+    display: none;
+  }
+
+  .x-nav-list {
+    justify-content: space-between;
+    gap: 2px;
+  }
+
+  .x-nav-item {
+    font-size: 0.84rem;
+    padding: 7px 9px;
+    gap: 6px;
+    white-space: nowrap;
+  }
+
+  .x-tablet-filters {
+    padding: 0 14px 10px;
+    flex-wrap: wrap;
+  }
+
+  .x-tablet-topic-select {
+    flex: 1 1 140px;
+    max-width: none;
+  }
+
+  .filter-strip {
+    overflow-x: visible;
+  }
+
+  .filter-strip .chip-group {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+
+  .story-topic-inline {
+    max-width: 120px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+
 @media (max-width: 600px) {
   .topic-form-split,
   .source-form-split,
   .source-form-split--reverse,
-  .settings-split-grid {
+  .settings-split-grid,
+  .onboarding-custom-grid,
+  .coach-topic-grid {
     grid-template-columns: 1fr;
   }
 
   .inner-pane {
     padding: 16px 14px 48px;
+  }
+
+  .reader-toolbar {
+    flex-wrap: wrap;
+    padding: 10px 12px;
+    gap: 8px;
+  }
+
+  .reader-toolbar-actions {
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
+  .reader-toolbar .kbd-hint {
+    display: none;
   }
 }

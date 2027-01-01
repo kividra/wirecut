@@ -80,6 +80,7 @@ const SYNC_POLL_INTERVAL_MS = 2500
 
 export default function App() {
   const [loadingInit, setLoadingInit] = useState(true)
+  const [initError, setInitError] = useState<string | null>(null)
   const [authLocked, setAuthLocked] = useState(false)
   const [feedToken, setFeedToken] = useState<string | null>(null)
   const [authPassword, setAuthPassword] = useState('')
@@ -113,6 +114,9 @@ export default function App() {
   }>({ stagedClustersCount: 0, stagedSourcesCount: 0 })
   const [flushingStaged, setFlushingStaged] = useState(false)
   const [loadingMoreStream, setLoadingMoreStream] = useState(false)
+  const [exhaustedFilterKey, setExhaustedFilterKey] = useState<string | null>(
+    null
+  )
   const centerColumnRef = useRef<HTMLElement | null>(null)
   const streamSentinelRef = useRef<HTMLDivElement | null>(null)
   const streamIdsRef = useRef<string[]>([])
@@ -172,15 +176,49 @@ export default function App() {
   const [readerArticle, setReaderArticle] =
     useState<CleanArticleResponse | null>(null)
   const [readerLoading, setReaderLoading] = useState(false)
+  const [readerError, setReaderError] = useState<string | null>(null)
+  const readerReqSeqRef = useRef(0)
+  const colorUpdateSeqRef = useRef<Record<string, number>>({})
 
   // Keyboard focus index & armed vote highlight (A / D -> Space to confirm)
-  const filterKey = `${activeView}|${selectedTopicId}|${selectedConnector}|${selectedContentKind}|${selectedSourceId}|${unreadOnly}|${showGated}|${debouncedQuery}`
+  const filterKey =
+    activeView === 'saved'
+      ? 'saved'
+      : `${activeView}|${selectedTopicId}|${selectedConnector}|${selectedContentKind}|${selectedSourceId}|${unreadOnly}|${showGated}|${debouncedQuery}`
+  const hasMoreStream = exhaustedFilterKey !== filterKey
   const [focusState, setFocusState] = useState<{
     key: string
     idx: number
     armed: 'up' | 'down' | null
   }>({ key: '', idx: 0, armed: null })
   const searchInputRef = useRef<HTMLInputElement | null>(null)
+  const tabletSearchInputRef = useRef<HTMLInputElement | null>(null)
+
+  const getScrollObserverRoot = useCallback((): HTMLElement | null => {
+    const el = centerColumnRef.current
+    if (!el) return null
+    const overflowY = window.getComputedStyle(el).overflowY
+    return overflowY === 'auto' || overflowY === 'scroll' ? el : null
+  }, [])
+
+  const scrollStreamToTop = useCallback((behavior: ScrollBehavior = 'auto') => {
+    const el = centerColumnRef.current
+    if (el && getScrollObserverRoot()) {
+      el.scrollTo({ top: 0, behavior })
+    } else {
+      window.scrollTo({ top: 0, behavior })
+    }
+  }, [getScrollObserverRoot])
+
+  const handleSearchInputChange = useCallback(
+    (nextValue: string) => {
+      setSearchQuery(nextValue)
+      if (nextValue.trim() && activeView !== 'stream') {
+        setActiveView('stream')
+      }
+    },
+    [activeView]
+  )
 
   useEffect(() => {
     streamIdsRef.current = streamClusters.map((c) => c.id)
@@ -198,15 +236,17 @@ export default function App() {
     }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
         setSourceFilterOpen(false)
       }
     }
     document.addEventListener('mousedown', onMouseDown)
-    document.addEventListener('keydown', onKeyDown)
+    document.addEventListener('keydown', onKeyDown, true)
     setTimeout(() => sourceSearchInputRef.current?.focus(), 0)
     return () => {
       document.removeEventListener('mousedown', onMouseDown)
-      document.removeEventListener('keydown', onKeyDown)
+      document.removeEventListener('keydown', onKeyDown, true)
     }
   }, [sourceFilterOpen])
 
@@ -218,21 +258,19 @@ export default function App() {
   }, [profile?.uiPrefs?.theme, profile?.uiPrefs?.density])
 
   useEffect(() => {
-    centerColumnRef.current?.scrollTo({ top: 0 })
-  }, [activeView])
+    scrollStreamToTop('auto')
+  }, [activeView, scrollStreamToTop])
 
   useEffect(() => {
     const id = setTimeout(() => {
       setDebouncedQuery(searchQuery.trim())
-      if (searchQuery.trim() && activeView !== 'stream') {
-        setActiveView('stream')
-      }
     }, SEARCH_DEBOUNCE_MS)
     return () => clearTimeout(id)
-  }, [searchQuery, activeView])
+  }, [searchQuery])
 
   const loadBootstrap = useCallback(async () => {
     try {
+      setInitError(null)
       const [data, auth] = await Promise.all([
         api.bootstrap(),
         api.authStatus().catch(() => null),
@@ -250,7 +288,11 @@ export default function App() {
         setAuthLocked(true)
         return
       }
-      throw err
+      setInitError(
+        err instanceof Error
+          ? err.message
+          : 'Could not connect to the Wirecut server.'
+      )
     }
   }, [])
 
@@ -277,16 +319,19 @@ export default function App() {
   }
 
   const loadStream = useCallback(async () => {
-    const cacheKey = `${activeView}|${selectedTopicId}|${selectedConnector}|${selectedContentKind}|${selectedSourceId}|${unreadOnly}|${showGated}|${debouncedQuery}`
+    const isSavedView = activeView === 'saved'
+    const cacheKey = isSavedView
+      ? 'saved'
+      : `stream|${selectedTopicId}|${selectedConnector}|${selectedContentKind}|${selectedSourceId}|${unreadOnly}|${showGated}|${debouncedQuery}`
     const cached = streamCacheRef.current.get(cacheKey)
 
     // 1. Instant 0ms render from exact cache OR client-side filtered pool (zero wait for network!)
     if (cached) {
       setStreamClusters(cached)
-    } else if (!debouncedQuery && clusterPoolRef.current.size > 0) {
+    } else if ((isSavedView || !debouncedQuery) && clusterPoolRef.current.size > 0) {
       const instant = Array.from(clusterPoolRef.current.values())
         .filter((c) => {
-          if (activeView === 'saved') return Boolean(c.savedAt)
+          if (isSavedView) return Boolean(c.savedAt)
           if (c.feedback < 0) return false
           if (!showGated && c.isGated) return false
           if (selectedTopicId && c.primaryTopicId !== selectedTopicId) return false
@@ -323,25 +368,47 @@ export default function App() {
       !showGated &&
       !debouncedQuery
 
-    const res = await api.fetchStream({
-      topicId: selectedTopicId || undefined,
-      connectorType: selectedConnector || undefined,
-      contentKind: selectedContentKind || undefined,
-      sourceId: selectedSourceId || undefined,
-      savedOnly: activeView === 'saved',
-      unreadOnly,
-      showGated,
-      q: debouncedQuery || undefined,
-      limit: isInitialUnfiltered ? INITIAL_STREAM_LIMIT : FILTERED_STREAM_LIMIT,
-    })
+    try {
+      const res = await api.fetchStream(
+        isSavedView
+          ? {
+              savedOnly: true,
+              showGated: true,
+              limit: INITIAL_STREAM_LIMIT,
+            }
+          : {
+              topicId: selectedTopicId || undefined,
+              connectorType: selectedConnector || undefined,
+              contentKind: selectedContentKind || undefined,
+              sourceId: selectedSourceId || undefined,
+              savedOnly: false,
+              unreadOnly,
+              showGated,
+              q: debouncedQuery || undefined,
+              limit: isInitialUnfiltered
+                ? INITIAL_STREAM_LIMIT
+                : FILTERED_STREAM_LIMIT,
+            }
+      )
 
-    if (reqId !== streamReqSeqRef.current) return
-    for (const item of res.clusters) {
-      clusterPoolRef.current.set(item.id, item)
+      if (reqId !== streamReqSeqRef.current) return
+      for (const item of res.clusters) {
+        clusterPoolRef.current.set(item.id, item)
+      }
+      streamCacheRef.current.set(cacheKey, res.clusters)
+      setStreamClusters(res.clusters)
+      if (res.stagedSummary) setStagedSummary(res.stagedSummary)
+    } catch (err) {
+      if (reqId !== streamReqSeqRef.current) return
+      if (err instanceof ApiError && err.status === 401) {
+        setAuthLocked(true)
+        return
+      }
+      pushToast(
+        err instanceof Error ? err.message : 'Could not refresh stream',
+        { variant: 'error' }
+      )
     }
-    streamCacheRef.current.set(cacheKey, res.clusters)
-    setStreamClusters(res.clusters)
-    if (res.stagedSummary) setStagedSummary(res.stagedSummary)
   }, [
     activeView,
     selectedTopicId,
@@ -351,10 +418,12 @@ export default function App() {
     unreadOnly,
     showGated,
     debouncedQuery,
+    pushToast,
   ])
 
   const handleLoadMoreStream = useCallback(async () => {
-    if (activeView !== 'stream' || loadingMoreRef.current) return
+    if (activeView !== 'stream' || loadingMoreRef.current || !hasMoreStream)
+      return
     loadingMoreRef.current = true
     setLoadingMoreStream(true)
     const reqSnap = streamReqSeqRef.current
@@ -383,6 +452,15 @@ export default function App() {
           streamCacheRef.current.set(`stream|${activeFilterSnap}`, merged)
           return merged
         })
+      } else {
+        setExhaustedFilterKey(filterKey)
+      }
+    } catch (err) {
+      if (reqSnap === streamReqSeqRef.current) {
+        pushToast(
+          err instanceof Error ? err.message : 'Could not load more stories',
+          { variant: 'error' }
+        )
       }
     } finally {
       loadingMoreRef.current = false
@@ -390,6 +468,8 @@ export default function App() {
     }
   }, [
     activeView,
+    filterKey,
+    hasMoreStream,
     selectedTopicId,
     selectedConnector,
     selectedContentKind,
@@ -397,11 +477,12 @@ export default function App() {
     unreadOnly,
     showGated,
     debouncedQuery,
+    pushToast,
   ])
 
   // Proactive infinite scroll: only trigger when the user has a scrollable list and scrolls near the bottom
   useEffect(() => {
-    if (activeView !== 'stream') return
+    if (activeView !== 'stream' || !hasMoreStream) return
     if (streamClusters.length < STREAM_LOAD_MORE_MIN_THRESHOLD) return
 
     const el = streamSentinelRef.current
@@ -412,12 +493,14 @@ export default function App() {
           void handleLoadMoreStream()
         }
       },
-      { root: centerColumnRef.current, rootMargin: '600px 0px' }
+      { root: getScrollObserverRoot(), rootMargin: '600px 0px' }
     )
     observer.observe(el)
     return () => observer.disconnect()
   }, [
     activeView,
+    hasMoreStream,
+    getScrollObserverRoot,
     handleLoadMoreStream,
     streamClusters.length,
   ])
@@ -480,7 +563,7 @@ export default function App() {
           }
         }
       },
-      { root: centerColumnRef.current, threshold: [0, IMPRESSION_VISIBLE_RATIO] }
+      { root: getScrollObserverRoot(), threshold: [0, IMPRESSION_VISIBLE_RATIO] }
     )
 
     for (const id of unreadIds) {
@@ -502,7 +585,7 @@ export default function App() {
       document.removeEventListener('visibilitychange', onVisChange)
       flushPending()
     }
-  }, [activeView, streamClusters])
+  }, [activeView, getScrollObserverRoot, streamClusters])
 
   // Run bootstrap ONCE on initial mount
   useEffect(() => {
@@ -515,16 +598,18 @@ export default function App() {
     })()
   }, [loadBootstrap])
 
+  const hasProfile = Boolean(profile)
+
   // Reload only the lightweight /api/stream endpoint when filters change
   useEffect(() => {
-    if (authLocked || !profile) return
+    if (authLocked || !hasProfile) return
     if (activeView !== 'stream' && activeView !== 'saved') return
     void loadStream()
-  }, [activeView, loadStream, authLocked, profile])
+  }, [activeView, loadStream, authLocked, hasProfile])
 
   // Active-tab heartbeat every 60s so background discovery runs only while the app is open
   useEffect(() => {
-    if (authLocked || !profile) return
+    if (authLocked || !hasProfile) return
     const timer = setInterval(async () => {
       if (document.visibilityState !== 'visible') return
       try {
@@ -535,23 +620,30 @@ export default function App() {
       }
     }, HEARTBEAT_INTERVAL_MS)
     return () => clearInterval(timer)
-  }, [authLocked, profile])
+  }, [authLocked, hasProfile])
 
   const invalidateStreamCache = useCallback(() => {
     streamCacheRef.current.clear()
     clusterPoolRef.current.clear()
+    setExhaustedFilterKey(null)
   }, [])
 
   useEffect(() => {
     if (!profile?.syncInProgress && !syncing && embeddingStatus.state !== 'loading')
       return
+    let cancelled = false
+    let pollInFlight = false
     const timer = setInterval(async () => {
+      if (pollInFlight || cancelled) return
+      pollInFlight = true
       try {
         const hb = await api.heartbeat()
+        if (cancelled) return
         setStagedSummary(hb.stagedSummary)
         if (hb.embeddingStatus) setEmbeddingStatus(hb.embeddingStatus)
         if (!hb.syncInProgress && hb.embeddingStatus?.state !== 'loading') {
           const data = await api.bootstrap()
+          if (cancelled) return
           setProfile(data.profile)
           setTopics(data.topics)
           setSources(data.sources)
@@ -563,9 +655,14 @@ export default function App() {
         }
       } catch {
         // ignore transient poll errors
+      } finally {
+        pollInFlight = false
       }
     }, SYNC_POLL_INTERVAL_MS)
-    return () => clearInterval(timer)
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+    }
   }, [
     profile?.syncInProgress,
     syncing,
@@ -609,7 +706,7 @@ export default function App() {
       setStagedSummary(res.stagedSummary)
       invalidateStreamCache()
       await loadStream()
-      centerColumnRef.current?.scrollTo({ top: 0, behavior: 'smooth' })
+      scrollStreamToTop('smooth')
     } catch (err) {
       pushToast(
         err instanceof Error ? err.message : 'Could not load new stories',
@@ -618,23 +715,33 @@ export default function App() {
     } finally {
       setFlushingStaged(false)
     }
-  }, [flushingStaged, invalidateStreamCache, loadStream, pushToast])
+  }, [flushingStaged, invalidateStreamCache, loadStream, pushToast, scrollStreamToTop])
 
   const patchClusterInState = useCallback((updated: StoryCluster) => {
+    const prev = clusterPoolRef.current.get(updated.id)
+    const savedChanged = prev ? Boolean(prev.savedAt) !== Boolean(updated.savedAt) : true
     clusterPoolRef.current.set(updated.id, updated)
+    if (savedChanged) {
+      streamCacheRef.current.delete('saved')
+    }
     for (const [key, list] of streamCacheRef.current.entries()) {
-      const next =
-        updated.feedback === -1
-          ? list.filter((c) => c.id !== updated.id)
-          : list.map((c) => (c.id === updated.id ? updated : c))
+      const parts = key.split('|')
+      const isUnreadCache = parts[0] === 'stream' && parts[5] === 'true'
+      const shouldRemove =
+        updated.feedback === -1 || (isUnreadCache && Boolean(updated.readAt))
+      const next = shouldRemove
+        ? list.filter((c) => c.id !== updated.id)
+        : list.map((c) => (c.id === updated.id ? updated : c))
       streamCacheRef.current.set(key, next)
     }
-    setStreamClusters((prev) =>
+    setStreamClusters((prevList) =>
       updated.feedback === -1
-        ? prev.filter((c) => c.id !== updated.id)
-        : prev.map((c) => (c.id === updated.id ? updated : c))
+        ? prevList.filter((c) => c.id !== updated.id)
+        : prevList.map((c) => (c.id === updated.id ? updated : c))
     )
-    setReaderCluster((prev) => (prev && prev.id === updated.id ? updated : prev))
+    setReaderCluster((prevReader) =>
+      prevReader && prevReader.id === updated.id ? updated : prevReader
+    )
   }, [])
 
   const interactQueueRef = useRef<Map<string, Promise<void>>>(new Map())
@@ -744,22 +851,35 @@ export default function App() {
     ]
   )
 
+  const handleCloseReader = useCallback(() => {
+    readerReqSeqRef.current += 1
+    setReaderCluster(null)
+    setReaderError(null)
+    setReaderLoading(false)
+  }, [])
+
   const handleOpenReader = useCallback(
     async (cluster: StoryCluster, refresh = false) => {
+      const seq = ++readerReqSeqRef.current
       setReaderCluster(cluster)
+      setReaderError(null)
       if (!refresh) setReaderArticle(null)
       setReaderLoading(true)
       try {
         const res = await api.openReader(cluster.id, refresh)
+        if (seq !== readerReqSeqRef.current) return
         setReaderArticle(res.article)
         patchClusterInState(res.cluster)
       } catch (err) {
-        pushToast(
-          err instanceof Error ? err.message : 'Could not extract article',
-          { variant: 'error' }
-        )
+        if (seq !== readerReqSeqRef.current) return
+        const message =
+          err instanceof Error ? err.message : 'Could not extract article'
+        setReaderError(message)
+        pushToast(message, { variant: 'error' })
       } finally {
-        setReaderLoading(false)
+        if (seq === readerReqSeqRef.current) {
+          setReaderLoading(false)
+        }
       }
     },
     [patchClusterInState, pushToast]
@@ -862,23 +982,30 @@ export default function App() {
     }
 
     const onKeyDown = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase()
+      const targetEl = e.target as HTMLElement | null
+      const tag = targetEl?.tagName?.toLowerCase()
       if (
         tag === 'input' ||
         tag === 'textarea' ||
         tag === 'select' ||
-        (e.target as HTMLElement | null)?.isContentEditable
+        targetEl?.isContentEditable
       ) {
         if (e.key === 'Escape') {
-          ;(e.target as HTMLElement).blur()
+          targetEl?.blur()
         }
         return
       }
 
       if (e.key === 'Escape') {
+        if (e.defaultPrevented) return
         if (showShortcuts) {
           e.preventDefault()
           setShowShortcuts(false)
+          return
+        }
+        if (sourceFilterOpen) {
+          e.preventDefault()
+          setSourceFilterOpen(false)
           return
         }
         if (armedVote) {
@@ -903,16 +1030,29 @@ export default function App() {
         return
       }
 
-      if (showShortcuts) return
+      if (showShortcuts || sourceFilterOpen || readerCluster) return
 
       // Ignore modified combos except Shift+Q and '?'
       if (e.metaKey || e.ctrlKey || e.altKey) return
+
+      // Never hijack Enter or Space when focus is on an interactive control (nav buttons, links, chips)
+      if (
+        (e.key === 'Enter' || e.key === ' ') &&
+        targetEl?.closest('button, a, [role="button"], summary')
+      ) {
+        return
+      }
 
       const key = e.key.toLowerCase()
 
       if (e.key === '/' || key === 'f') {
         e.preventDefault()
-        searchInputRef.current?.focus()
+        const desktopInput = searchInputRef.current
+        if (desktopInput && desktopInput.offsetParent !== null) {
+          desktopInput.focus()
+        } else {
+          tabletSearchInputRef.current?.focus()
+        }
         return
       }
 
@@ -922,7 +1062,6 @@ export default function App() {
         return
       }
 
-      if (readerCluster) return
       if (activeList.length === 0) return
 
       if (key === 's') {
@@ -987,6 +1126,7 @@ export default function App() {
     focusIdx,
     armedVote,
     readerCluster,
+    sourceFilterOpen,
     showSettings,
     showTopicCoach,
     scoutModal.open,
@@ -1140,6 +1280,60 @@ export default function App() {
   }
 
   if (loadingInit || !profile) {
+    if (initError && !loadingInit) {
+      return (
+        <div
+          style={{
+            minHeight: '100vh',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: 24,
+            background: 'var(--bg-canvas)',
+          }}
+        >
+          <div
+            className="panel-card"
+            style={{
+              width: '100%',
+              maxWidth: 400,
+              padding: 24,
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 12,
+            }}
+          >
+            <h1 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 600 }}>
+              Unable to reach Wirecut
+            </h1>
+            <p
+              style={{
+                margin: 0,
+                fontSize: '0.84rem',
+                color: 'var(--ink-secondary)',
+                lineHeight: 1.45,
+              }}
+            >
+              {initError}
+            </p>
+            <div>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => {
+                  setLoadingInit(true)
+                  void loadBootstrap().finally(() => setLoadingInit(false))
+                }}
+              >
+                <RefreshCw size={13} />
+                <span>Retry</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )
+    }
+
     return (
       <div
         style={{
@@ -1171,13 +1365,47 @@ export default function App() {
             onClick={() => {
               setSelectedTopicId('')
               setActiveView('stream')
-              centerColumnRef.current?.scrollTo({ top: 0, behavior: 'smooth' })
+              scrollStreamToTop('smooth')
             }}
           >
             <span className="x-brand-icon">W</span>
             <span className="x-brand-name">Wirecut</span>
           </button>
           <div className="x-mobile-actions">
+            <button
+              type="button"
+              className="icon-btn"
+              title={`Switch to ${
+                profile.uiPrefs.theme === 'dark' ? 'light' : 'dark'
+              } theme`}
+              aria-label={`Switch to ${
+                profile.uiPrefs.theme === 'dark' ? 'light' : 'dark'
+              } theme`}
+              onClick={() => void toggleTheme()}
+            >
+              {profile.uiPrefs.theme === 'dark' ? (
+                <Moon size={16} />
+              ) : (
+                <Sun size={16} />
+              )}
+            </button>
+            <button
+              type="button"
+              className="icon-btn"
+              title={`Switch to ${
+                profile.uiPrefs.density === 'compact' ? 'standard' : 'compact'
+              } density`}
+              aria-label={`Switch to ${
+                profile.uiPrefs.density === 'compact' ? 'standard' : 'compact'
+              } density`}
+              onClick={() => void toggleDensity()}
+            >
+              {profile.uiPrefs.density === 'compact' ? (
+                <Rows3 size={16} />
+              ) : (
+                <List size={16} />
+              )}
+            </button>
             <button
               type="button"
               className="icon-btn"
@@ -1250,7 +1478,7 @@ export default function App() {
           <button
             id="open-settings-btn"
             type="button"
-            className="x-nav-item"
+            className="x-nav-item x-nav-item--desktop-only"
             onClick={() => setShowSettings(true)}
           >
             <Settings size={20} strokeWidth={1.75} />
@@ -1365,261 +1593,315 @@ export default function App() {
           </div>
 
           {activeView === 'stream' && (
-            <div className="x-filter-strip">
-              {/* Left Zone: Source & Topic Filters */}
-              <div className="x-source-filter-zone" ref={sourcePopoverRef}>
-                <button
-                  type="button"
-                  className={`filter-chip ${
-                    !selectedConnector &&
-                    !selectedSourceId &&
-                    !selectedContentKind
-                      ? 'active'
-                      : ''
-                  }`}
-                  onClick={() => {
-                    setSelectedConnector('')
-                    setSelectedSourceId('')
-                    setSelectedContentKind('')
-                    setSourceFilterOpen(false)
-                  }}
-                >
-                  All
-                </button>
-
-                <select
-                  id="content-kind-filter-select"
-                  className={`x-kind-select ${
-                    selectedContentKind ? 'active' : ''
-                  }`}
-                  aria-label="Filter by content type"
-                  value={selectedContentKind}
-                  onChange={(e) =>
-                    setSelectedContentKind(e.target.value as ContentKind | '')
-                  }
-                >
-                  <option value="">All types</option>
-                  {ALL_CONTENT_KINDS.map((kind) => (
-                    <option key={kind} value={kind}>
-                      {CONTENT_KIND_META[kind].label}
-                    </option>
-                  ))}
-                </select>
-
-                <div className="x-filter-popover-wrap">
-                  <button
-                    id="source-filter-btn"
-                    type="button"
-                    className={`x-filter-trigger ${
-                      activeSourceFilterLabel ? 'active' : ''
-                    }`}
-                    aria-expanded={sourceFilterOpen}
-                    aria-haspopup="listbox"
-                    onClick={() => {
-                      setSourceFilterOpen((o) => !o)
-                      setSourceSearch('')
-                    }}
-                  >
-                    <ListFilter size={13} />
-                    <span className="x-filter-trigger-label">
-                      {activeSourceFilterLabel || 'Filter sources'}
-                    </span>
-                    <ChevronDown
-                      size={13}
-                      className={sourceFilterOpen ? 'rotated' : ''}
-                    />
-                  </button>
-
-                  {activeSourceFilterLabel && (
+            <>
+              <div className="x-tablet-filters">
+                <div className="search-box x-tablet-search">
+                  <Search size={14} strokeWidth={1.9} className="search-icon" />
+                  <input
+                    id="tablet-search-input"
+                    ref={tabletSearchInputRef}
+                    type="text"
+                    className="search-input"
+                    placeholder="Search stream…"
+                    aria-label="Search stream"
+                    value={searchQuery}
+                    onChange={(e) => handleSearchInputChange(e.target.value)}
+                  />
+                  {searchQuery && (
                     <button
                       type="button"
-                      className="x-filter-clear-btn"
-                      title="Clear source filter"
-                      aria-label="Clear source filter"
-                      onClick={() => {
-                        setSelectedConnector('')
-                        setSelectedSourceId('')
-                      }}
+                      className="search-clear-btn"
+                      onClick={() => setSearchQuery('')}
+                      aria-label="Clear search"
                     >
-                      <X size={12} />
+                      <X size={13} />
                     </button>
-                  )}
-
-                  {sourceFilterOpen && (
-                    <div
-                      className="x-source-popover"
-                      role="dialog"
-                      aria-label="Filter by source"
-                    >
-                      <div className="x-popover-search-wrap">
-                        <Search size={13} className="x-popover-search-icon" />
-                        <input
-                          ref={sourceSearchInputRef}
-                          type="text"
-                          className="x-popover-search"
-                          placeholder="Search channels or sources…"
-                          value={sourceSearch}
-                          onChange={(e) => setSourceSearch(e.target.value)}
-                        />
-                        {sourceSearch && (
-                          <button
-                            type="button"
-                            className="x-popover-search-clear"
-                            onClick={() => setSourceSearch('')}
-                            aria-label="Clear search"
-                          >
-                            <X size={12} />
-                          </button>
-                        )}
-                      </div>
-
-                      <div className="x-popover-scroll">
-                        {!normalizedSourceSearch && (
-                          <button
-                            type="button"
-                            className={`x-popover-item ${
-                              !selectedConnector && !selectedSourceId
-                                ? 'selected'
-                                : ''
-                            }`}
-                            onClick={() => {
-                              setSelectedConnector('')
-                              setSelectedSourceId('')
-                              setSourceFilterOpen(false)
-                            }}
-                          >
-                            <span className="x-popover-item-name">
-                              All sources
-                            </span>
-                            <span className="x-popover-item-meta">
-                              {activeSourcesCount}
-                              {!selectedConnector && !selectedSourceId && (
-                                <Check size={13} />
-                              )}
-                            </span>
-                          </button>
-                        )}
-
-                        {filteredChannels.length > 0 && (
-                          <>
-                            <div className="x-popover-section-label">
-                              Channels
-                            </div>
-                            {filteredChannels.map(([type, label]) => {
-                              const isSelected =
-                                selectedConnector === type && !selectedSourceId
-                              const count = channelCounts.get(type) ?? 0
-                              return (
-                                <button
-                                  key={type}
-                                  type="button"
-                                  className={`x-popover-item ${
-                                    isSelected ? 'selected' : ''
-                                  }`}
-                                  onClick={() => {
-                                    setSelectedConnector(type)
-                                    setSelectedSourceId('')
-                                    setSourceFilterOpen(false)
-                                  }}
-                                >
-                                  <span className="x-popover-item-name">
-                                    {label}
-                                  </span>
-                                  <span className="x-popover-item-meta">
-                                    {count > 0 ? count : ''}
-                                    {isSelected && <Check size={13} />}
-                                  </span>
-                                </button>
-                              )
-                            })}
-                          </>
-                        )}
-
-                        {filteredSources.length > 0 && (
-                          <>
-                            <div className="x-popover-section-label">
-                              Sources ({filteredSources.length})
-                            </div>
-                            {filteredSources.map((src) => {
-                              const isSelected = selectedSourceId === src.id
-                              const channelLabel =
-                                CONNECTOR_CHANNELS.find(
-                                  ([t]) => t === src.connectorType
-                                )?.[1] || src.connectorType
-                              return (
-                                <button
-                                  key={src.id}
-                                  type="button"
-                                  className={`x-popover-item ${
-                                    isSelected ? 'selected' : ''
-                                  }`}
-                                  onClick={() => {
-                                    setSelectedSourceId(src.id)
-                                    setSelectedConnector('')
-                                    setSourceFilterOpen(false)
-                                  }}
-                                >
-                                  <span className="x-popover-item-name">
-                                    {src.name}
-                                  </span>
-                                  <span className="x-popover-item-meta">
-                                    <span className="x-popover-tag">
-                                      {channelLabel}
-                                    </span>
-                                    {isSelected && <Check size={13} />}
-                                  </span>
-                                </button>
-                              )
-                            })}
-                          </>
-                        )}
-
-                        {filteredChannels.length === 0 &&
-                          filteredSources.length === 0 && (
-                            <div className="x-popover-empty">
-                              No matching sources
-                            </div>
-                          )}
-                      </div>
-                    </div>
                   )}
                 </div>
 
-                {selectedTopicId && (
-                  <button
-                    type="button"
-                    className="filter-chip active"
-                    onClick={() => setSelectedTopicId('')}
-                    title="Clear topic filter"
+                {profile.onboardingCompleted && enabledTopics.length > 0 && (
+                  <select
+                    id="tablet-topic-select"
+                    className={`select-input x-tablet-topic-select ${
+                      selectedTopicId ? 'active' : ''
+                    }`}
+                    aria-label="Filter by topic"
+                    value={selectedTopicId}
+                    onChange={(e) => setSelectedTopicId(e.target.value)}
                   >
-                    {activeTopicName} ×
-                  </button>
+                    <option value="">All topics</option>
+                    {enabledTopics.map((topic) => (
+                      <option key={topic.id} value={topic.id}>
+                        {topic.name}
+                      </option>
+                    ))}
+                  </select>
                 )}
               </div>
 
-              {/* Right Zone: View State Toggles (Visually separated from Sources) */}
-              <div
-                className="x-view-toggles"
-                role="group"
-                aria-label="Stream visibility toggles"
-              >
-                <button
-                  type="button"
-                  className={`x-toggle-btn ${unreadOnly ? 'active' : ''}`}
-                  onClick={() => setUnreadOnly((u) => !u)}
+              <div className="x-filter-strip">
+                {/* Left Zone: Source & Topic Filters */}
+                <div className="x-source-filter-zone" ref={sourcePopoverRef}>
+                  <button
+                    type="button"
+                    className={`filter-chip ${
+                      !selectedConnector &&
+                      !selectedSourceId &&
+                      !selectedContentKind
+                        ? 'active'
+                        : ''
+                    }`}
+                    aria-pressed={
+                      !selectedConnector &&
+                      !selectedSourceId &&
+                      !selectedContentKind
+                    }
+                    onClick={() => {
+                      setSelectedConnector('')
+                      setSelectedSourceId('')
+                      setSelectedContentKind('')
+                      setSourceFilterOpen(false)
+                    }}
+                  >
+                    All
+                  </button>
+
+                  <select
+                    id="content-kind-filter-select"
+                    className={`x-kind-select ${
+                      selectedContentKind ? 'active' : ''
+                    }`}
+                    aria-label="Filter by content type"
+                    value={selectedContentKind}
+                    onChange={(e) =>
+                      setSelectedContentKind(e.target.value as ContentKind | '')
+                    }
+                  >
+                    <option value="">All types</option>
+                    {ALL_CONTENT_KINDS.map((kind) => (
+                      <option key={kind} value={kind}>
+                        {CONTENT_KIND_META[kind].label}
+                      </option>
+                    ))}
+                  </select>
+
+                  <div className="x-filter-popover-wrap">
+                    <button
+                      id="source-filter-btn"
+                      type="button"
+                      className={`x-filter-trigger ${
+                        activeSourceFilterLabel ? 'active' : ''
+                      }`}
+                      aria-expanded={sourceFilterOpen}
+                      aria-haspopup="listbox"
+                      onClick={() => {
+                        setSourceFilterOpen((o) => !o)
+                        setSourceSearch('')
+                      }}
+                    >
+                      <ListFilter size={13} />
+                      <span className="x-filter-trigger-label">
+                        {activeSourceFilterLabel || 'Filter sources'}
+                      </span>
+                      <ChevronDown
+                        size={13}
+                        className={sourceFilterOpen ? 'rotated' : ''}
+                      />
+                    </button>
+
+                    {activeSourceFilterLabel && (
+                      <button
+                        type="button"
+                        className="x-filter-clear-btn"
+                        title="Clear source filter"
+                        aria-label="Clear source filter"
+                        onClick={() => {
+                          setSelectedConnector('')
+                          setSelectedSourceId('')
+                        }}
+                      >
+                        <X size={12} />
+                      </button>
+                    )}
+
+                    {sourceFilterOpen && (
+                      <div
+                        className="x-source-popover"
+                        role="dialog"
+                        aria-label="Filter by source"
+                      >
+                        <div className="x-popover-search-wrap">
+                          <Search size={13} className="x-popover-search-icon" />
+                          <input
+                            ref={sourceSearchInputRef}
+                            type="text"
+                            className="x-popover-search"
+                            placeholder="Search channels or sources…"
+                            value={sourceSearch}
+                            onChange={(e) => setSourceSearch(e.target.value)}
+                          />
+                          {sourceSearch && (
+                            <button
+                              type="button"
+                              className="x-popover-search-clear"
+                              onClick={() => setSourceSearch('')}
+                              aria-label="Clear search"
+                            >
+                              <X size={12} />
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="x-popover-scroll">
+                          {!normalizedSourceSearch && (
+                            <button
+                              type="button"
+                              className={`x-popover-item ${
+                                !selectedConnector && !selectedSourceId
+                                  ? 'selected'
+                                  : ''
+                              }`}
+                              onClick={() => {
+                                setSelectedConnector('')
+                                setSelectedSourceId('')
+                                setSourceFilterOpen(false)
+                              }}
+                            >
+                              <span className="x-popover-item-name">
+                                All sources
+                              </span>
+                              <span className="x-popover-item-meta">
+                                {activeSourcesCount}
+                                {!selectedConnector && !selectedSourceId && (
+                                  <Check size={13} />
+                                )}
+                              </span>
+                            </button>
+                          )}
+
+                          {filteredChannels.length > 0 && (
+                            <>
+                              <div className="x-popover-section-label">
+                                Channels
+                              </div>
+                              {filteredChannels.map(([type, label]) => {
+                                const isSelected =
+                                  selectedConnector === type && !selectedSourceId
+                                const count = channelCounts.get(type) ?? 0
+                                return (
+                                  <button
+                                    key={type}
+                                    type="button"
+                                    className={`x-popover-item ${
+                                      isSelected ? 'selected' : ''
+                                    }`}
+                                    onClick={() => {
+                                      setSelectedConnector(type)
+                                      setSelectedSourceId('')
+                                      setSourceFilterOpen(false)
+                                    }}
+                                  >
+                                    <span className="x-popover-item-name">
+                                      {label}
+                                    </span>
+                                    <span className="x-popover-item-meta">
+                                      {count}
+                                      {isSelected && <Check size={13} />}
+                                    </span>
+                                  </button>
+                                )
+                              })}
+                            </>
+                          )}
+
+                          {filteredSources.length > 0 && (
+                            <>
+                              <div className="x-popover-section-label">
+                                Sources ({filteredSources.length})
+                              </div>
+                              {filteredSources.map((src) => {
+                                const isSelected = selectedSourceId === src.id
+                                const channelLabel =
+                                  CONNECTOR_CHANNELS.find(
+                                    ([t]) => t === src.connectorType
+                                  )?.[1] || src.connectorType
+                                return (
+                                  <button
+                                    key={src.id}
+                                    type="button"
+                                    className={`x-popover-item ${
+                                      isSelected ? 'selected' : ''
+                                    }`}
+                                    onClick={() => {
+                                      setSelectedSourceId(src.id)
+                                      setSelectedConnector('')
+                                      setSourceFilterOpen(false)
+                                    }}
+                                  >
+                                    <span className="x-popover-item-name">
+                                      {src.name}
+                                    </span>
+                                    <span className="x-popover-item-meta">
+                                      <span className="x-popover-tag">
+                                        {channelLabel}
+                                      </span>
+                                      {isSelected && <Check size={13} />}
+                                    </span>
+                                  </button>
+                                )
+                              })}
+                            </>
+                          )}
+
+                          {filteredChannels.length === 0 &&
+                            filteredSources.length === 0 && (
+                              <div className="x-popover-empty">
+                                No matching sources
+                              </div>
+                            )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {selectedTopicId && (
+                    <button
+                      type="button"
+                      className="filter-chip active"
+                      onClick={() => setSelectedTopicId('')}
+                      title="Clear topic filter"
+                    >
+                      {activeTopicName} ×
+                    </button>
+                  )}
+                </div>
+
+                {/* Right Zone: View State Toggles (Visually separated from Sources) */}
+                <div
+                  className="x-view-toggles"
+                  role="group"
+                  aria-label="Stream visibility toggles"
                 >
-                  Unread
-                </button>
-                <button
-                  type="button"
-                  className={`x-toggle-btn ${showGated ? 'active' : ''}`}
-                  onClick={() => setShowGated((g) => !g)}
-                  title="Include lower-relevance stories filtered by your adaptive gate"
-                >
-                  Gated
-                </button>
+                  <button
+                    type="button"
+                    className={`x-toggle-btn ${unreadOnly ? 'active' : ''}`}
+                    aria-pressed={unreadOnly}
+                    onClick={() => setUnreadOnly((u) => !u)}
+                  >
+                    Unread
+                  </button>
+                  <button
+                    type="button"
+                    className={`x-toggle-btn ${showGated ? 'active' : ''}`}
+                    aria-pressed={showGated}
+                    onClick={() => setShowGated((g) => !g)}
+                    title="Include lower-relevance stories filtered by your adaptive gate"
+                  >
+                    Gated
+                  </button>
+                </div>
               </div>
-            </div>
+            </>
           )}
         </header>
 
@@ -1704,7 +1986,9 @@ export default function App() {
               topics={topics}
               profile={profile}
               onSaveTopic={async (input) => {
-                const prevTopics = topics
+                const prevSingle = input.id
+                  ? topics.find((t) => t.id === input.id) ?? null
+                  : null
                 if (input.id && input.enabled !== undefined) {
                   setTopics((prev) =>
                     prev.map((t) =>
@@ -1722,19 +2006,44 @@ export default function App() {
                   if (res.stagedSummary) setStagedSummary(res.stagedSummary)
                   invalidateStreamCache()
                 } catch (err) {
-                  setTopics(prevTopics)
+                  if (prevSingle) {
+                    setTopics((prev) =>
+                      prev.map((t) => (t.id === prevSingle.id ? prevSingle : t))
+                    )
+                  }
                   throw err
                 }
               }}
               onUpdateTopicColor={async (id, color) => {
+                const prevColor = topics.find((t) => t.id === id)?.color ?? null
+                const seq = (colorUpdateSeqRef.current[id] ?? 0) + 1
+                colorUpdateSeqRef.current[id] = seq
                 setTopics((prev) =>
                   prev.map((t) => (t.id === id ? { ...t, color } : t))
                 )
-                const res = await api.updateTopicColor(id, color)
-                setTopics(res.topics)
+                try {
+                  const res = await api.updateTopicColor(id, color)
+                  if (colorUpdateSeqRef.current[id] === seq) {
+                    setTopics(res.topics)
+                  }
+                } catch (err) {
+                  if (colorUpdateSeqRef.current[id] === seq) {
+                    setTopics((prev) =>
+                      prev.map((t) =>
+                        t.id === id ? { ...t, color: prevColor } : t
+                      )
+                    )
+                  }
+                  pushToast(
+                    err instanceof Error
+                      ? err.message
+                      : 'Could not update topic color',
+                    { variant: 'error' }
+                  )
+                }
               }}
               onDeleteTopic={async (id) => {
-                const prevTopics = topics
+                const removed = topics.find((t) => t.id === id) ?? null
                 setTopics((prev) => prev.filter((t) => t.id !== id))
                 if (selectedTopicId === id) setSelectedTopicId('')
                 try {
@@ -1744,7 +2053,13 @@ export default function App() {
                   invalidateStreamCache()
                   pushToast('Topic deleted')
                 } catch (err) {
-                  setTopics(prevTopics)
+                  if (removed) {
+                    setTopics((prev) =>
+                      prev.some((t) => t.id === removed.id)
+                        ? prev
+                        : [...prev, removed]
+                    )
+                  }
                   pushToast(
                     err instanceof Error ? err.message : 'Could not delete topic',
                     { variant: 'error' }
@@ -1774,8 +2089,10 @@ export default function App() {
               sources={sources}
               topics={topics}
               onOpenScout={() => setScoutModal({ open: true, topicId: null })}
-              onSourcesChanged={(nextSources) => {
+              onSourcesChanged={(nextSources, meta) => {
                 setSources(nextSources)
+                if (meta?.syncing) setSyncing(true)
+                if (meta?.stagedSummary) setStagedSummary(meta.stagedSummary)
                 if (
                   selectedSourceId &&
                   !nextSources.some((s) => s.id === selectedSourceId)
@@ -1800,7 +2117,7 @@ export default function App() {
             className="search-input"
             placeholder="Search stream…"
             value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
+            onChange={(e) => handleSearchInputChange(e.target.value)}
           />
           {searchQuery ? (
             <button
@@ -1841,6 +2158,7 @@ export default function App() {
                     key={topic.id}
                     type="button"
                     className={`x-topic-row ${isSelected ? 'active' : ''}`}
+                    aria-pressed={isSelected}
                     onClick={() => {
                       setSelectedTopicId(isSelected ? '' : topic.id)
                       setActiveView('stream')
@@ -1919,12 +2237,14 @@ export default function App() {
           cluster={readerCluster}
           article={readerArticle}
           loading={readerLoading}
+          error={readerError}
+          disableEscape={showShortcuts}
           topicColor={
             readerCluster.primaryTopicId
               ? topicColorById.get(readerCluster.primaryTopicId) ?? null
               : null
           }
-          onClose={() => setReaderCluster(null)}
+          onClose={handleCloseReader}
           onRefreshExtract={() => void handleOpenReader(readerCluster, true)}
           onInteract={(id, act) => void handleInteract(id, act)}
         />
@@ -1953,6 +2273,13 @@ export default function App() {
           profile={profile}
           feedToken={feedToken}
           onClose={() => setShowSettings(false)}
+          onProfileSynced={(nextProfile) => setProfile(nextProfile)}
+          onRankingModelReset={() => {
+            invalidateStreamCache()
+            if (activeView === 'stream' || activeView === 'saved') {
+              void loadStream()
+            }
+          }}
           onSave={async (patch) => {
             const res = await api.updateProfile(patch)
             setProfile(res.profile)
@@ -1978,22 +2305,28 @@ export default function App() {
             const savedTopics: Topic[] = []
             let latestTopics = topics
             let latestSources = sources
-            for (const item of draftedTopics) {
-              const res = await api.saveTopic({
-                name: item.name,
-                description: item.description,
-                keywords: item.keywords,
-                lens: item.lens,
-                weight: item.weight,
-                enabled: true,
-              })
-              savedTopics.push(res.topic)
-              latestTopics = res.topics
-              latestSources = res.sources
-              if (res.stagedSummary) setStagedSummary(res.stagedSummary)
+            try {
+              for (const item of draftedTopics) {
+                const res = await api.saveTopic({
+                  name: item.name,
+                  description: item.description,
+                  keywords: item.keywords,
+                  lens: item.lens,
+                  weight: item.weight,
+                  enabled: true,
+                })
+                savedTopics.push(res.topic)
+                latestTopics = res.topics
+                latestSources = res.sources
+                if (res.stagedSummary) setStagedSummary(res.stagedSummary)
+              }
+            } finally {
+              if (savedTopics.length > 0) {
+                setTopics(latestTopics)
+                setSources(latestSources)
+                invalidateStreamCache()
+              }
             }
-            setTopics(latestTopics)
-            setSources(latestSources)
 
             if (mergeAntiInterests.length > 0) {
               const existingParts = profile.antiInterestsText
@@ -2015,7 +2348,6 @@ export default function App() {
               }
             }
 
-            invalidateStreamCache()
             pushToast(
               `Saved ${savedTopics.length} topic${savedTopics.length === 1 ? '' : 's'} from AI Topic Helper`
             )
@@ -2046,8 +2378,9 @@ export default function App() {
               `Saved default model: ${nextProfile.llmConfig.model || nextProfile.llmConfig.provider}`
             )
           }}
-          onSourcesApplied={(nextSources, { addedCount, mutedCount }) => {
+          onSourcesApplied={(nextSources, { addedCount, mutedCount, syncing: isSyncing }) => {
             setSources(nextSources)
+            if (isSyncing) setSyncing(true)
             invalidateStreamCache()
             const parts = [
               `Added ${addedCount} verified source${addedCount === 1 ? '' : 's'} (syncing now)`,

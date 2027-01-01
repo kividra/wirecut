@@ -129,6 +129,23 @@ export function resolveEffectiveEmbeddingConfig(
       ? DEFAULT_EMBEDDING_MODELS.ollama
       : DEFAULT_EMBEDDING_MODELS.openrouter
 
+  const looksLikeOpenRouter =
+    fallbackKey.startsWith('sk-or-') ||
+    Boolean(embeddingConfig?.model?.includes('/'))
+
+  const defaultBaseUrl =
+    provider === 'ollama'
+      ? llmConfig?.baseUrl?.trim() || OLLAMA_DEFAULT_BASE_URL
+      : provider === 'openai'
+      ? looksLikeOpenRouter
+        ? OPENROUTER_BASE_URL
+        : 'https://api.openai.com/v1'
+      : provider === 'gemini'
+      ? 'https://generativelanguage.googleapis.com/v1beta/openai'
+      : provider === 'cheaperinference'
+      ? 'https://api.cheaperinference.com/v1'
+      : OPENROUTER_BASE_URL
+
   return {
     provider: isCloudApi ? 'openrouter' : provider,
     model: embeddingConfig?.model?.trim() || defaultModel,
@@ -136,14 +153,18 @@ export function resolveEffectiveEmbeddingConfig(
     baseUrl:
       embeddingConfig?.baseUrl?.trim() ||
       (provider === 'ollama'
-        ? llmConfig?.baseUrl?.trim() || OLLAMA_DEFAULT_BASE_URL
-        : process.env.EMBEDDING_API_BASE_URL?.trim() || OPENROUTER_BASE_URL),
+        ? defaultBaseUrl
+        : process.env.EMBEDDING_API_BASE_URL?.trim() || defaultBaseUrl),
     textStrategy: embeddingConfig?.textStrategy === 'rich' ? 'rich' : 'concise',
   }
 }
 
 export function getEmbeddingModelId(cfg: EmbeddingConfig): string {
   return `${cfg.provider}:${cfg.model}`
+}
+
+export function getLocalFallbackEmbeddingModelId(): string {
+  return `local:${DEFAULT_LOCAL_EMBEDDING_MODEL}`
 }
 
 async function loadLocalPipeline(modelName: string): Promise<FeatureExtractionPipeline> {

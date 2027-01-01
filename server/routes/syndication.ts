@@ -1,7 +1,23 @@
 import type { StoryCluster } from '../../shared/types.ts'
 
+function stripIllegalXmlChars(str: string): string {
+  let out = ''
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i)
+    if (
+      code === 0x09 ||
+      code === 0x0a ||
+      code === 0x0d ||
+      (code >= 0x20 && code !== 0x7f)
+    ) {
+      out += str[i]
+    }
+  }
+  return out
+}
+
 function escapeXml(str: string): string {
-  return str
+  return stripIllegalXmlChars(str)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')

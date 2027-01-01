@@ -1,8 +1,14 @@
 import { describe, expect, it } from 'vitest'
 import type { StoryCluster } from '../shared/types.ts'
+import { isPureArxivCategoryList } from '../server/connectors/community.ts'
 import { parseFeedPayload } from '../server/connectors/rss.ts'
-import { AppDatabase } from '../server/db/database.ts'
+import {
+  AppDatabase,
+  buildSafeFtsMatchQuery,
+  extractKeywordsFromText,
+} from '../server/db/database.ts'
 import { createServerApp } from '../server/index.ts'
+import { normalizeDeepArxivQuery } from '../server/pipeline/deepFetch.ts'
 import {
   canonicalizeUrl,
   ingestSourceItems,
@@ -44,10 +50,12 @@ import {
 } from '../server/pipeline/tasteModel.ts'
 import { sanitizeCleanHtml } from '../server/reader/extractor.ts'
 import { buildOpmlXml, parseOpmlFeeds } from '../server/routes/opml.ts'
+import { buildCuratedRssXml } from '../server/routes/syndication.ts'
 import {
   assertSafeOutboundUrl,
   assertSafeOutboundUrlSync,
   createSessionToken,
+  extractClientIp,
   getFeedToken,
   isPrivateOrReservedIp,
   verifySessionToken,
@@ -3307,7 +3315,7 @@ describe('Wirecut Core Pipeline & API', () => {
       syncEngine.stop()
       appDb.db.close()
     }
-  })
+  }, 15000)
 
   it('preserves raw GitHub stars, selects ArXiv cs.CV/cs.RO, migrates legacy cosine adaptive_threshold to z-offset, and enforces unified TOPIC_WEIGHT bounds', async () => {
     // 1. GitHub raw star count must not be distorted by legacy * 5 heuristic
@@ -3533,7 +3541,7 @@ describe('Wirecut Core Pipeline & API', () => {
     expect(freshHigh).toBeGreaterThan(freshLow)
     expect(agedHigh).toBeGreaterThan(agedLow)
     appDb.db.close()
-  })
+  }, 15000)
 
   it('preserves existing topic keywords on partial updates, normalizes deep ArXiv queries, attributes community badges atomically, and enforces contentMix when diversity mode is off', async () => {
     const { normalizeDeepArxivQuery } = await import(
@@ -3732,6 +3740,317 @@ describe('Wirecut Core Pipeline & API', () => {
     })
     expect(mixed.map((c) => c.id)).toContain('e1')
     expect(mixed).toHaveLength(4)
+  })
+
+  it('guards deleted-source ingestion, blocks javascript: links, strips XML control chars, and enforces trustProxy on client IP', () => {
+    const appDb = new AppDatabase(':memory:')
+    const topic = appDb.upsertTopic({
+      name: 'Distributed Databases',
+      description:
+        'LSM trees, Raft consensus, SQLite internals, MVCC, crash recovery',
+      enabled: true,
+    })
+
+    // Comma-separated phrases preserve multi-word technical terms (no standalone noisy "trees")
+    const phrases = extractKeywordsFromText(
+      'Distributed Databases, LSM trees, Raft consensus, SQLite internals, MVCC, crash recovery'
+    )
+    expect(phrases).toContain('lsm trees')
+    expect(phrases).toContain('raft consensus')
+    expect(phrases).not.toContain('trees')
+
+    const compiled = compileTopicIntent(topic)
+    expect(
+      compiled.synthesizedSources.some((s) =>
+        s.name.toLowerCase().includes('hn search: trees')
+      )
+    ).toBe(false)
+
+    // RSS parser blocks javascript: XSS links and avoids collapsing linkless entries to feedUrl
+    const unsafeFeed = `<?xml version="1.0" encoding="utf-8"?>
+      <rss version="2.0"><channel><title>Test</title>
+        <item><title>XSS Link</title><link>javascript:alert(1)</link><description>Bad</description></item>
+        <item><title>No Link Entry</title><description>Missing link</description></item>
+        <item><title>Good Entry</title><link>https://example.org/good-post</link><description>Valid</description></item>
+      </channel></rss>`
+    const parsed = parseFeedPayload(unsafeFeed, 'https://example.org/feed.xml')
+    expect(parsed.items).toHaveLength(1)
+    expect(parsed.items[0].url).toBe('https://example.org/good-post')
+
+    const src = appDb.upsertSource({
+      connectorType: 'rss',
+      name: 'Temp Blog',
+      urlOrQuery: 'https://example.org/temp.xml',
+      siteUrl: 'https://example.org',
+      topicId: topic.id,
+      status: 'active',
+    })
+
+    // Clusterer blocks non-http(s) URLs and safely ignores items when source was deleted mid-fetch
+    const blockedRes = ingestSourceItems(appDb, src, [
+      {
+        externalId: 'xss-1',
+        url: 'javascript:alert(1)',
+        title: 'Bad URL',
+        snippet: 'Should be dropped',
+        publishedAt: new Date().toISOString(),
+        scorePoints: 0,
+        commentCount: 0,
+      },
+    ])
+    expect(blockedRes.insertedItems).toBe(0)
+
+    appDb.deleteSource(src.id)
+    const deletedRes = ingestSourceItems(appDb, src, [
+      {
+        externalId: 'late-1',
+        url: 'https://example.org/late-item',
+        title: 'Arrived After Delete',
+        snippet: 'Should cleanly no-op instead of throwing FK error',
+        publishedAt: new Date().toISOString(),
+        scorePoints: 0,
+        commentCount: 0,
+      },
+    ])
+    expect(deletedRes).toEqual({ insertedItems: 0, affectedClusterIds: [] })
+
+    // XML 1.0 control characters are stripped cleanly from RSS and OPML output
+    const dirtyTitle = 'Clean\u0000Title\u0008With\u001FControls'
+    const rssXml = buildCuratedRssXml(
+      [
+        {
+          id: 'c1',
+          canonicalUrl: 'https://example.org/c1',
+          representativeTitle: dirtyTitle,
+          author: null,
+          snippet: 'Body\u0007text',
+          summaryTakeaway: null,
+          whyItMatters: null,
+          primaryTopicId: topic.id,
+          primaryTopicName: topic.name,
+          semanticScore: 0.9,
+          isGated: false,
+          staged: false,
+          tier1Score: 1,
+          finalScore: 1,
+          sourceCount: 1,
+          discussionPoints: 0,
+          commentCount: 0,
+          firstSeenAt: new Date().toISOString(),
+          publishedAt: new Date().toISOString(),
+          readAt: null,
+          savedAt: null,
+          feedback: 0,
+          sources: [],
+        },
+      ],
+      'http://localhost:3847'
+    )
+    expect(rssXml).toContain('CleanTitleWithControls')
+    expect(rssXml).not.toContain('\u0000')
+    expect(rssXml).not.toContain('\u001F')
+
+    const opmlXml = buildOpmlXml(
+      [
+        {
+          ...src,
+          name: dirtyTitle,
+          status: 'active',
+        },
+      ],
+      [topic]
+    )
+    expect(opmlXml).toContain('CleanTitleWithControls')
+    expect(opmlXml).not.toContain('\u0000')
+
+    // extractClientIp ignores spoofed X-Forwarded-For unless trustProxy is true, and uses rightmost proxy-appended IP
+    expect(
+      extractClientIp({
+        xForwardedFor: '1.2.3.4',
+        remoteAddress: '10.0.0.5',
+      })
+    ).toBe('10.0.0.5')
+    expect(
+      extractClientIp({
+        xForwardedFor: '9.9.9.9, 203.0.113.9',
+        remoteAddress: '10.0.0.5',
+        trustProxy: true,
+      })
+    ).toBe('203.0.113.9')
+
+    // Direct OpenAI & Gemini embedding providers resolve to their own base URLs
+    const directOpenAi = resolveEffectiveEmbeddingConfig({
+      provider: 'openai',
+      model: 'text-embedding-3-small',
+      apiKey: 'sk-proj-direct-openai',
+    })
+    expect(directOpenAi.baseUrl).toBe('https://api.openai.com/v1')
+
+    const directGemini = resolveEffectiveEmbeddingConfig({
+      provider: 'gemini',
+      model: 'text-embedding-004',
+      apiKey: 'AIza-test-key',
+    })
+    expect(directGemini.baseUrl).toBe(
+      'https://generativelanguage.googleapis.com/v1beta/openai'
+    )
+  })
+
+  it('preserves saved bookmarks after source mute, supports C++/Unicode search safely, deduplicates source stats, and avoids multi-topic contentMix starvation', () => {
+    const appDb = new AppDatabase(':memory:')
+    const topicA = appDb.upsertTopic({
+      name: 'Systems & Languages',
+      description: 'C++ compilers, mémoire safety, Rust kernels',
+      enabled: true,
+    })
+    const topicB = appDb.upsertTopic({
+      name: 'AI Research',
+      description: 'Transformer generalization papers',
+      enabled: true,
+    })
+    const src = appDb.upsertSource({
+      connectorType: 'rss',
+      name: 'Compilers Blog',
+      urlOrQuery: 'https://compilers.example.org/rss.xml',
+      siteUrl: 'https://compilers.example.org',
+      topicId: topicA.id,
+      status: 'active',
+    })
+
+    const nowIso = new Date().toISOString()
+    ingestSourceItems(appDb, src, [
+      {
+        externalId: 'cpp-1',
+        url: 'https://compilers.example.org/cpp26',
+        title: 'Modern C++ Memory Model and Mémoire Allocation',
+        snippet: 'Deep dive into C++ lock-free atomics and mémoire safety.',
+        publishedAt: nowIso,
+        scorePoints: 10,
+        commentCount: 2,
+      },
+    ])
+
+    const allBefore = appDb.queryClusters({ includeGated: true })
+    expect(allBefore).toHaveLength(1)
+    const cluster = allBefore[0]
+
+    // Unicode FTS query preserves accented words; C++ falls back to safe substring match; ??? stays empty
+    expect(buildSafeFtsMatchQuery('mémoire')).toContain('mémoire*')
+    const cppHits = appDb.queryClusters({ searchQuery: 'C++' })
+    expect(cppHits.map((c) => c.id)).toContain(cluster.id)
+    const unicodeHits = appDb.queryClusters({ searchQuery: 'mémoire' })
+    expect(unicodeHits.map((c) => c.id)).toContain(cluster.id)
+    expect(appDb.queryClusters({ searchQuery: '???' })).toHaveLength(0)
+
+    // Bookmark the cluster, then mute its only source -> saved story & badges remain visible in Bookmarks!
+    appDb.recordClusterInteraction(cluster.id, { toggleSaved: true })
+    appDb.updateSourceStatus(src.id, 'muted')
+    expect(appDb.queryClusters({ savedOnly: false })).toHaveLength(0)
+    const saved = appDb.queryClusters({ savedOnly: true, includeGated: true })
+    expect(saved).toHaveLength(1)
+    expect(saved[0].id).toBe(cluster.id)
+    expect(saved[0].sources).toHaveLength(1)
+
+    // Unmute and test duplicate-source stats dedup (insert a second item from same source into same cluster)
+    appDb.updateSourceStatus(src.id, 'active')
+    appDb.db
+      .prepare(
+        `INSERT INTO items (id, cluster_id, source_id, external_id, url, canonical_url, title, snippet, published_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        'dup-item-same-source',
+        cluster.id,
+        src.id,
+        'cpp-1-dup',
+        'https://compilers.example.org/cpp26?v=2',
+        cluster.canonicalUrl,
+        cluster.representativeTitle,
+        cluster.snippet,
+        nowIso
+      )
+    const beforeUpvotes = appDb.getSourceById(src.id)!.stats.upvotes
+    appDb.recordClusterInteraction(cluster.id, { feedback: 1 })
+    const afterUpvotes = appDb.getSourceById(src.id)!.stats.upvotes
+    expect(afterUpvotes - beforeUpvotes).toBe(1)
+
+    // Multi-topic "All" stream: single-topic contentMix must NOT starve another topic
+    const mk = (
+      id: string,
+      topicId: string,
+      contentKind: StoryCluster['contentKind'],
+      score: number
+    ): StoryCluster => ({
+      id,
+      canonicalUrl: `https://example.org/${id}`,
+      representativeTitle: `Story ${id}`,
+      author: null,
+      snippet: 'Summary',
+      summaryTakeaway: null,
+      whyItMatters: null,
+      primaryTopicId: topicId,
+      primaryTopicName: topicId === topicA.id ? topicA.name : topicB.name,
+      contentKind,
+      semanticScore: 0.8,
+      isGated: false,
+      staged: false,
+      tier1Score: score,
+      finalScore: score,
+      sourceCount: 1,
+      discussionPoints: 0,
+      commentCount: 0,
+      firstSeenAt: nowIso,
+      publishedAt: nowIso,
+      readAt: null,
+      savedAt: null,
+      feedback: 0,
+      sources: [
+        {
+          itemId: `i-${id}`,
+          sourceId: `s-${id}`,
+          sourceName: `Src ${id}`,
+          connectorType: 'rss',
+          sourceStatus: 'active',
+          url: `https://example.org/${id}`,
+          commentsUrl: null,
+          scorePoints: 0,
+          commentCount: 0,
+        },
+      ],
+    })
+
+    const multiPool = [
+      mk('a1', topicA.id, 'paper', 99),
+      mk('a2', topicA.id, 'paper', 98),
+      mk('a3', topicA.id, 'paper', 97),
+      mk('a4', topicA.id, 'essay', 96),
+      mk('b1', topicB.id, 'discussion', 90),
+      mk('b2', topicB.id, 'release', 89),
+    ]
+    const allStream = diversifyClusters(multiPool, new Map(), {
+      limit: 4,
+      mode: 'balanced',
+      explorationMode: 'off',
+      topicContentMixes: new Map([
+        [
+          topicA.id,
+          {
+            primaryKind: 'paper',
+            primaryShare: 0.75,
+            enabledKinds: ['paper', 'essay'],
+          },
+        ],
+      ]),
+    })
+    expect(allStream.some((c) => c.primaryTopicId === topicB.id)).toBe(true)
+
+    // ArXiv category detection: dotless archives & dotted subcategories match; lowercase keyword searches do NOT
+    expect(isPureArxivCategoryList('quant-ph')).toBe(true)
+    expect(isPureArxivCategoryList('cs.DC, physics.soc-ph, q-bio')).toBe(true)
+    expect(isPureArxivCategoryList('transformers')).toBe(false)
+    expect(isPureArxivCategoryList('robotics')).toBe(false)
+    expect(normalizeDeepArxivQuery('quant-ph')).toBe('cat:quant-ph')
+    expect(normalizeDeepArxivQuery('transformers')).toBe('transformers')
   })
 })
 

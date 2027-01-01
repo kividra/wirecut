@@ -51,7 +51,6 @@ import { runAutonomousDiscovery } from './pipeline/discovery.ts'
 import { diversifyClusters } from './pipeline/diversifier.ts'
 import {
   getRankingModelState,
-  recomputeAllClusterScores,
   runCrossEncoderBackgroundPass,
   scheduleRecomputeClusterScores,
 } from './pipeline/ranker.ts'
@@ -204,9 +203,13 @@ export function createServerApp(
       return c.json({ authenticated: true, authEnabled: false })
     }
 
+    const remoteAddress = (
+      c.env as { incoming?: { socket?: { remoteAddress?: string } } } | undefined
+    )?.incoming?.socket?.remoteAddress
     const clientIp = extractClientIp({
       xForwardedFor: c.req.header('x-forwarded-for'),
       xRealIp: c.req.header('x-real-ip'),
+      remoteAddress,
     })
     const rate = loginLimiter.check(clientIp)
     if (!rate.allowed) {
@@ -415,7 +418,14 @@ export function createServerApp(
           prev.uiPrefs.diversityMode !== updated.uiPrefs.diversityMode))
 
     if (rankingAffectingChange) {
-      void scheduleRecomputeClusterScores(appDb)
+      void scheduleRecomputeClusterScores(appDb).catch((err) => {
+        if (
+          !(err instanceof Error) ||
+          !err.message.includes('database is not open')
+        ) {
+          console.warn('[Wirecut] Profile update score recompute failed:', err)
+        }
+      })
     }
 
     return c.json({ profile: updated })
@@ -529,7 +539,16 @@ export function createServerApp(
   })
 
   app.post('/api/ranking-model/cross-encode', async (c) => {
-    void runCrossEncoderBackgroundPass(appDb, CROSS_ENCODER_BG_MAX_PAIRS)
+    void runCrossEncoderBackgroundPass(appDb, CROSS_ENCODER_BG_MAX_PAIRS).catch(
+      (err) => {
+        if (
+          !(err instanceof Error) ||
+          !err.message.includes('database is not open')
+        ) {
+          console.warn('[Wirecut] Cross-encoder background pass failed:', err)
+        }
+      }
+    )
     return c.json({ started: true, rankingModel: getRankingModelState(appDb) })
   })
 
@@ -542,11 +561,10 @@ export function createServerApp(
       .parse(await c.req.json())
 
     try {
-      const current = appDb.getProfile()
-
       if (kind === 'cross_encoder') {
         const verified = await verifyCrossEncoderModel(model)
-        const existing = current.embeddingConfig.savedCrossEncoderModels ?? []
+        const latest = appDb.getProfile()
+        const existing = latest.embeddingConfig.savedCrossEncoderModels ?? []
         const nextSaved = Array.from(
           new Set([
             ...existing,
@@ -557,7 +575,7 @@ export function createServerApp(
         )
         const updatedProfile = appDb.updateProfile({
           embeddingConfig: {
-            ...current.embeddingConfig,
+            ...latest.embeddingConfig,
             savedCrossEncoderModels: nextSaved,
           },
         })
@@ -572,7 +590,8 @@ export function createServerApp(
       }
 
       const verified = await verifyLocalEmbeddingModel(model)
-      const existing = current.embeddingConfig.savedModels ?? []
+      const latest = appDb.getProfile()
+      const existing = latest.embeddingConfig.savedModels ?? []
       const nextSaved = Array.from(
         new Set([
           ...existing,
@@ -583,7 +602,7 @@ export function createServerApp(
       )
       const updatedProfile = appDb.updateProfile({
         embeddingConfig: {
-          ...current.embeddingConfig,
+          ...latest.embeddingConfig,
           savedModels: nextSaved,
         },
       })
@@ -759,7 +778,20 @@ export function createServerApp(
       })
       .parse(await c.req.json())
 
-    const parsedFeeds = parseOpmlFeeds(opmlXml)
+    let parsedFeeds: ReturnType<typeof parseOpmlFeeds>
+    try {
+      parsedFeeds = parseOpmlFeeds(opmlXml)
+    } catch (err) {
+      return c.json(
+        {
+          error:
+            err instanceof Error
+              ? `Invalid OPML XML: ${err.message}`
+              : 'Could not parse OPML XML.',
+        },
+        400
+      )
+    }
     if (parsedFeeds.length === 0) {
       return c.json(
         { error: 'No valid RSS/Atom <outline xmlUrl="..."/> feeds found in OPML.' },
@@ -798,12 +830,16 @@ export function createServerApp(
       const matchedTopicId = feed.folder
         ? (topicByLowerName.get(feed.folder.trim().toLowerCase()) ?? null)
         : null
+      const safeSiteUrl =
+        feed.htmlUrl && /^https?:\/\//i.test(feed.htmlUrl.trim())
+          ? feed.htmlUrl.trim()
+          : feed.xmlUrl
 
       const created = appDb.upsertSource({
         connectorType: 'rss',
         name: feed.title,
         urlOrQuery: feed.xmlUrl,
-        siteUrl: feed.htmlUrl || feed.xmlUrl,
+        siteUrl: safeSiteUrl,
         topicId: matchedTopicId,
         status: 'active',
         staged: false,
@@ -814,7 +850,7 @@ export function createServerApp(
     }
 
     let syncing = false
-    if (importedSourceIds.length > 0 && !appDb.syncInProgress) {
+    if (importedSourceIds.length > 0) {
       syncing = true
       void syncEngine
         .runSync({
@@ -1032,11 +1068,15 @@ export function createServerApp(
 
     const added: Array<{ id: string; name: string }> = []
     for (const item of input.sources) {
+      const safeSiteUrl =
+        item.siteUrl && /^https?:\/\//i.test(item.siteUrl.trim())
+          ? item.siteUrl.trim()
+          : item.urlOrQuery
       const saved = appDb.upsertSource({
         connectorType: item.connectorType,
         name: item.name,
         urlOrQuery: item.urlOrQuery,
-        siteUrl: item.siteUrl || item.urlOrQuery,
+        siteUrl: safeSiteUrl,
         topicId: item.topicId,
         status: item.status,
         trustScore:
@@ -1058,11 +1098,12 @@ export function createServerApp(
       if (updated) mutedCount += 1
     }
 
-    if (added.length > 0 && !appDb.syncInProgress) {
+    if (added.length > 0) {
       void syncEngine
         .runSync({
           sourceIds: added.map((a) => a.id),
           staged: false,
+          runDiscovery: false,
         })
         .catch((err) => {
           if (
@@ -1403,6 +1444,9 @@ export function createServerApp(
       (diversityMode !== 'off' || (!skipExploration && explorationMode !== 'off'))
 
     const fetchFreshBatch = () => {
+      const scanLimit = body.contentKind
+        ? Math.max(excludeSet.size + LOAD_MORE_POOL_BUFFER * 4, 400)
+        : excludeSet.size + LOAD_MORE_POOL_BUFFER
       const pool = appDb.queryClusters({
         topicId: body.topicId || undefined,
         connectorType: body.connectorType || undefined,
@@ -1410,7 +1454,7 @@ export function createServerApp(
         unreadOnly: Boolean(body.unreadOnly),
         includeGated: Boolean(body.showGated),
         searchQuery: body.q || undefined,
-        limit: excludeSet.size + LOAD_MORE_POOL_BUFFER,
+        limit: scanLimit,
         offset: 0,
       })
       const remaining = pool.filter(
@@ -1476,6 +1520,7 @@ export function createServerApp(
     ) {
       const deep = await digDeeperForStream(appDb, {
         topicId: body.topicId || undefined,
+        connectorType: body.connectorType || undefined,
       })
       deepFetched = deep.fetchedItems
       nextClusters = fetchFreshBatch()
@@ -1497,7 +1542,7 @@ export function createServerApp(
 
   app.post('/api/briefing/generate', async (c) => {
     appDb.flushStagedContent()
-    await recomputeAllClusterScores(appDb)
+    await scheduleRecomputeClusterScores(appDb)
     const briefing = await generateBriefingEdition(appDb)
     return c.json({
       briefing,
@@ -1534,7 +1579,14 @@ export function createServerApp(
 
     const res = appDb.recordImpressions(clusterIds)
     if (res.fatigued > 0) {
-      void scheduleRecomputeClusterScores(appDb)
+      void scheduleRecomputeClusterScores(appDb).catch((err) => {
+        if (
+          !(err instanceof Error) ||
+          !err.message.includes('database is not open')
+        ) {
+          console.warn('[Wirecut] Impressions score recompute failed:', err)
+        }
+      })
     }
     return c.json(res)
   })
@@ -1553,7 +1605,14 @@ export function createServerApp(
       feedback: action.feedback as FeedbackValue | undefined,
     })
     if (!updated) return c.json({ error: 'Not found' }, 404)
-    void scheduleRecomputeClusterScores(appDb)
+    void scheduleRecomputeClusterScores(appDb).catch((err) => {
+      if (
+        !(err instanceof Error) ||
+        !err.message.includes('database is not open')
+      ) {
+        console.warn('[Wirecut] Interaction score recompute failed:', err)
+      }
+    })
     return c.json({
       cluster: appDb.getClusterById(updated.id),
       sources: appDb.listSources(),
@@ -1598,7 +1657,14 @@ export function createServerApp(
     const extracted = await extractCleanArticleAndDiscussions(cluster, rawMetas)
     appDb.saveCachedArticle(extracted)
     // Refresh embedding & scores asynchronously with the newly extracted clean article lead
-    void scheduleRecomputeClusterScores(appDb)
+    void scheduleRecomputeClusterScores(appDb).catch((err) => {
+      if (
+        !(err instanceof Error) ||
+        !err.message.includes('database is not open')
+      ) {
+        console.warn('[Wirecut] Reader extraction score recompute failed:', err)
+      }
+    })
 
     return c.json({
       article: extracted,
@@ -1716,12 +1782,12 @@ export async function startWirecutServer(opts: {
   const { app, syncEngine } = createServerApp(appDb, {
     staticDir: opts.staticDir,
   })
-  if (opts.startBackgroundLoop !== false) {
-    syncEngine.startBackgroundLoop()
-  }
 
   return new Promise<RunningWirecutServer>((resolve, reject) => {
     const server = serve({ fetch: app.fetch, port, hostname }, (info) => {
+      if (opts.startBackgroundLoop !== false) {
+        syncEngine.startBackgroundLoop()
+      }
       const boundPort = info.port
       const url = `http://${hostname}:${boundPort}`
       console.log(`[Wirecut] Server listening on ${url}`)
@@ -1758,6 +1824,12 @@ export async function startWirecutServer(opts: {
               }
               resClose()
             })
+            const closable = server as unknown as {
+              closeIdleConnections?: () => void
+              closeAllConnections?: () => void
+            }
+            closable.closeIdleConnections?.()
+            closable.closeAllConnections?.()
           }),
       })
     })
@@ -1783,18 +1855,23 @@ const isMain =
 if (isMain) {
   const port = Number(process.env.PORT || DEFAULT_PORT)
   const hostname = process.env.HOST ?? '0.0.0.0'
-  void startWirecutServer({ port, hostname }).then((running) => {
-    let shuttingDown = false
-    const shutdown = (signal: string) => {
-      if (shuttingDown) return
-      shuttingDown = true
-      console.log(`[Wirecut] Received ${signal}, shutting down cleanly…`)
-      void running.close().finally(() => {
-        process.exit(0)
-      })
-    }
+  void startWirecutServer({ port, hostname })
+    .then((running) => {
+      let shuttingDown = false
+      const shutdown = (signal: string) => {
+        if (shuttingDown) return
+        shuttingDown = true
+        console.log(`[Wirecut] Received ${signal}, shutting down cleanly…`)
+        void running.close().finally(() => {
+          process.exit(0)
+        })
+      }
 
-    process.on('SIGTERM', () => shutdown('SIGTERM'))
-    process.on('SIGINT', () => shutdown('SIGINT'))
-  })
+      process.on('SIGTERM', () => shutdown('SIGTERM'))
+      process.on('SIGINT', () => shutdown('SIGINT'))
+    })
+    .catch((err) => {
+      console.error('[Wirecut] Fatal startup error:', err)
+      process.exit(1)
+    })
 }

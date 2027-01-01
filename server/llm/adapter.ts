@@ -537,10 +537,17 @@ export function buildWebSearchRequest(
   }
   const extraBody: Record<string, unknown> = {}
   if (cfg.provider === 'ollama') {
-    base = `${(cfg.baseUrl?.trim() || OLLAMA_DEFAULT_BASE_URL).replace(/\/+$/, '')}/v1`
+    const ollamaRoot = (cfg.baseUrl?.trim() || OLLAMA_DEFAULT_BASE_URL)
+      .replace(/\/+$/, '')
+      .replace(/\/v1$/i, '')
+    base = `${ollamaRoot}/v1`
     model = cfg.model?.trim() || DEFAULT_LLM_MODELS.ollama
   } else if (cfg.provider === 'gemini') {
-    base = (cfg.baseUrl?.trim() || GEMINI_OPENAI_BASE_URL).replace(/\/+$/, '')
+    const rawGemini = (cfg.baseUrl?.trim() || GEMINI_OPENAI_BASE_URL).replace(
+      /\/+$/,
+      ''
+    )
+    base = /\/v1beta$/i.test(rawGemini) ? `${rawGemini}/openai` : rawGemini
     model = cfg.model?.trim() || DEFAULT_LLM_MODELS.gemini
     headers.Authorization = `Bearer ${cfg.apiKey}`
     extraBody.reasoning_effort = 'low'
@@ -619,8 +626,17 @@ export async function callLlmWithWebSearch(
     for (const chunk of gm.groundingChunks ?? []) {
       if (chunk.web?.uri) citations.add(chunk.web.uri)
     }
+    if (!text) {
+      const finishReason =
+        typeof first.finishReason === 'string' ? first.finishReason : ''
+      throw new Error(
+        `${cfg.provider} (${req.model}) returned an empty response${
+          finishReason ? ` (finishReason: ${finishReason})` : ''
+        }. Try increasing token budget or selecting a different model.`
+      )
+    }
     return {
-      text: text || '{}',
+      text,
       usedWebSearch: req.usedWebSearch,
       model: req.model,
       citations: Array.from(citations),
@@ -649,8 +665,14 @@ export async function callLlmWithWebSearch(
         }
       }
     }
+    const trimmedText = text.trim()
+    if (!trimmedText) {
+      throw new Error(
+        `${cfg.provider} (${req.model}) returned an empty response. Try increasing token budget or selecting a different model.`
+      )
+    }
     return {
-      text: text.trim() || '{}',
+      text: trimmedText,
       usedWebSearch: req.usedWebSearch,
       model: req.model,
       citations: Array.from(citations),
@@ -673,8 +695,14 @@ export async function callLlmWithWebSearch(
         if (c.url) citations.add(c.url)
       }
     }
+    const joinedText = textParts.join('\n').trim()
+    if (!joinedText) {
+      throw new Error(
+        `${cfg.provider} (${req.model}) returned an empty response. Try increasing token budget or selecting a different model.`
+      )
+    }
     return {
-      text: textParts.join('\n').trim() || '{}',
+      text: joinedText,
       usedWebSearch: req.usedWebSearch,
       model: req.model,
       citations: Array.from(citations),
@@ -720,6 +748,19 @@ export async function callLlmWithWebSearch(
   }
 }
 
+function extractFirstJsonObject(raw: string): string {
+  const trimmed = raw
+    .replace(/^```(?:json)?\s*/i, '')
+    .replace(/```\s*$/i, '')
+    .trim()
+  const start = trimmed.indexOf('{')
+  const end = trimmed.lastIndexOf('}')
+  if (start !== -1 && end > start) {
+    return trimmed.slice(start, end + 1)
+  }
+  return trimmed
+}
+
 async function callLlmJson(
   cfg: LlmConfig,
   systemPrompt: string,
@@ -747,9 +788,14 @@ async function callLlmJson(
     })
     if (!res.ok) throw new Error(`Anthropic HTTP ${res.status}`)
     const data = (await res.json()) as {
-      content?: Array<{ text?: string }>
+      content?: Array<{ type?: string; text?: string }>
     }
-    return data.content?.[0]?.text ?? '{}'
+    const text = (data.content ?? [])
+      .filter((b) => (!b.type || b.type === 'text') && typeof b.text === 'string')
+      .map((b) => b.text as string)
+      .join('\n')
+      .trim()
+    return text || '{}'
   }
 
   // OpenAI, Gemini, OpenRouter, Perplexity, Ollama, or CheaperInference (OpenAI-compatible)
@@ -765,7 +811,7 @@ async function callLlmJson(
       ''
     )
     endpoint = `${base}/chat/completions`
-    model = cfg.model || DEFAULT_LLM_MODELS.openrouter
+    model = (cfg.model || DEFAULT_LLM_MODELS.openrouter).replace(/:online$/i, '')
     headers.Authorization = `Bearer ${cfg.apiKey}`
   } else if (cfg.provider === 'perplexity') {
     const base = (cfg.baseUrl?.trim() || PERPLEXITY_BASE_URL).replace(/\/+$/, '')
@@ -778,18 +824,18 @@ async function callLlmJson(
     model = cfg.model || DEFAULT_LLM_MODELS.openai
     headers.Authorization = `Bearer ${cfg.apiKey}`
   } else if (cfg.provider === 'gemini') {
-    const base = (cfg.baseUrl?.trim() || GEMINI_OPENAI_BASE_URL).replace(
+    const rawGemini = (cfg.baseUrl?.trim() || GEMINI_OPENAI_BASE_URL).replace(
       /\/+$/,
       ''
     )
+    const base = /\/v1beta$/i.test(rawGemini) ? `${rawGemini}/openai` : rawGemini
     endpoint = `${base}/chat/completions`
     model = cfg.model || DEFAULT_LLM_MODELS.gemini
     headers.Authorization = `Bearer ${cfg.apiKey}`
   } else if (cfg.provider === 'ollama') {
-    const base = (cfg.baseUrl?.trim() || OLLAMA_DEFAULT_BASE_URL).replace(
-      /\/+$/,
-      ''
-    )
+    const base = (cfg.baseUrl?.trim() || OLLAMA_DEFAULT_BASE_URL)
+      .replace(/\/+$/, '')
+      .replace(/\/v1$/i, '')
     endpoint = `${base}/v1/chat/completions`
     model = cfg.model || DEFAULT_LLM_MODELS.ollama
   } else {
@@ -801,18 +847,22 @@ async function callLlmJson(
     headers.Authorization = `Bearer ${cfg.apiKey}`
   }
 
+  const body: Record<string, unknown> = {
+    model,
+    temperature: LLM_TEMPERATURE,
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userPrompt },
+    ],
+  }
+  if (cfg.provider !== 'perplexity') {
+    body.response_format = { type: 'json_object' }
+  }
+
   const res = await fetch(endpoint, {
     method: 'POST',
     headers,
-    body: JSON.stringify({
-      model,
-      temperature: LLM_TEMPERATURE,
-      response_format: { type: 'json_object' },
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: userPrompt },
-      ],
-    }),
+    body: JSON.stringify(body),
     signal: timeout,
   })
   if (!res.ok) throw new Error(`${cfg.provider} HTTP ${res.status}`)
@@ -949,7 +999,8 @@ function safeDomain(url: string): string {
 }
 
 export async function generateBriefingEdition(
-  appDb: AppDatabase
+  appDb: AppDatabase,
+  opts?: { includeStaged?: boolean }
 ): Promise<BriefingEdition> {
   const profile = appDb.getProfile()
   const topics = appDb.listTopics().filter((t) => t.enabled)
@@ -963,6 +1014,7 @@ export async function generateBriefingEdition(
 
   const rawPool = appDb.queryClusters({
     hideDownvoted: true,
+    includeStaged: Boolean(opts?.includeStaged),
     limit: BRIEFING_POOL_LIMIT,
   })
 
@@ -1022,10 +1074,7 @@ Return JSON matching:
         systemPrompt,
         userPrompt
       )
-      const cleanedJson = rawJsonText
-        .replace(/^```json\s*/i, '')
-        .replace(/```\s*$/i, '')
-        .trim()
+      const cleanedJson = extractFirstJsonObject(rawJsonText)
       const parsed = LlmBriefingResponseSchema.parse(JSON.parse(cleanedJson))
 
       const validIds = new Set(shortlist.map((s) => s.id))
@@ -1035,7 +1084,9 @@ Return JSON matching:
       appDb.transaction(() => {
         const updateStmt = appDb.db.prepare(
           `UPDATE clusters
-           SET summary_takeaway = ?, why_it_matters = ?, final_score = MAX(0, tier1_score + ?)
+           SET summary_takeaway = ?,
+               why_it_matters = ?,
+               final_score = CASE WHEN feedback = -1 THEN 0 ELSE MAX(0, tier1_score + ?) END
            WHERE id = ?`
         )
         for (const item of parsed.selected) {

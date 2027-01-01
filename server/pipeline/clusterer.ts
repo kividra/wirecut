@@ -153,9 +153,19 @@ export function ingestSourceItems(
   }))
 
   appDb.transaction(() => {
+    const liveSource = appDb.db
+      .prepare('SELECT id, topic_id FROM sources WHERE id = ?')
+      .get(source.id) as { id: string; topic_id: string | null } | undefined
+    if (!liveSource) {
+      return
+    }
+    const liveTopicId = liveSource.topic_id ?? null
+
     for (const raw of items) {
       if (!raw.url || !raw.title) continue
+      if (!/^https?:\/\//i.test(raw.url.trim())) continue
       const canonical = canonicalizeUrl(raw.url)
+      if (!/^https?:\/\//i.test(canonical)) continue
       const rawPubMs = new Date(raw.publishedAt).getTime()
 
       // Check if exact (source_id, external_id) already ingested
@@ -249,7 +259,7 @@ export function ingestSourceItems(
             raw.title,
             raw.author ?? null,
             raw.snippet ?? '',
-            source.topicId ?? null,
+            liveTopicId,
             stagedFlag,
             now,
             raw.publishedAt
@@ -332,7 +342,9 @@ export function ingestSourceItems(
           raw.author ?? null,
           raw.snippet ?? '',
           raw.publishedAt,
-          raw.commentsUrl ?? null,
+          raw.commentsUrl && /^https?:\/\//i.test(raw.commentsUrl.trim())
+            ? raw.commentsUrl.trim()
+            : null,
           raw.scorePoints ?? 0,
           raw.commentCount ?? 0,
           JSON.stringify(raw.rawMeta ?? {})

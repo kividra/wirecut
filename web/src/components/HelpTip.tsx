@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useRef, useState } from 'react'
+import { type ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 interface HelpTipProps {
   label: string
@@ -6,36 +6,49 @@ interface HelpTipProps {
 }
 
 export function HelpTip({ label, children }: HelpTipProps) {
-  const [hovered, setHovered] = useState(false)
-  const [pinned, setPinned] = useState(false)
+  const [open, setOpen] = useState(false)
+  const [placement, setPlacement] = useState<{
+    vertical: 'top' | 'bottom'
+    horizontal: 'left' | 'right'
+  }>({ vertical: 'top', horizontal: 'left' })
   const rootRef = useRef<HTMLSpanElement | null>(null)
-  const open = hovered || pinned
+
+  useLayoutEffect(() => {
+    if (!open || !rootRef.current) return
+    const rect = rootRef.current.getBoundingClientRect()
+    const vertical = rect.top < 190 ? 'bottom' : 'top'
+    const horizontal = rect.left + 300 > window.innerWidth - 16 ? 'right' : 'left'
+    setPlacement((prev) =>
+      prev.vertical === vertical && prev.horizontal === horizontal
+        ? prev
+        : { vertical, horizontal }
+    )
+  }, [open])
 
   useEffect(() => {
-    if (!pinned) return
+    if (!open) return
     const onDocClick = (e: MouseEvent) => {
       if (rootRef.current && !rootRef.current.contains(e.target as Node)) {
-        setPinned(false)
+        setOpen(false)
       }
     }
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setPinned(false)
+      if (e.key === 'Escape') {
+        e.preventDefault()
+        e.stopPropagation()
+        setOpen(false)
+      }
     }
     document.addEventListener('mousedown', onDocClick)
-    document.addEventListener('keydown', onKeyDown)
+    document.addEventListener('keydown', onKeyDown, true)
     return () => {
       document.removeEventListener('mousedown', onDocClick)
-      document.removeEventListener('keydown', onKeyDown)
+      document.removeEventListener('keydown', onKeyDown, true)
     }
-  }, [pinned])
+  }, [open])
 
   return (
-    <span
-      ref={rootRef}
-      className="help-tip"
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
-    >
+    <span ref={rootRef} className="help-tip">
       <button
         type="button"
         className={`help-tip-btn ${open ? 'active' : ''}`}
@@ -44,13 +57,16 @@ export function HelpTip({ label, children }: HelpTipProps) {
         onClick={(e) => {
           e.preventDefault()
           e.stopPropagation()
-          setPinned((prev) => !prev)
+          setOpen((prev) => !prev)
         }}
       >
         ?
       </button>
       {open && (
-        <span className="help-tip-popover" role="tooltip">
+        <span
+          className={`help-tip-popover help-tip-popover--${placement.vertical} help-tip-popover--${placement.horizontal}`}
+          role="tooltip"
+        >
           {children}
         </span>
       )}

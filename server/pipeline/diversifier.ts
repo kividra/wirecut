@@ -332,11 +332,17 @@ export function diversifyClusters(
     }
 
     // Content-Mix Quota Check (never overrides slot #1):
-    // When a topic defines a primaryKind (e.g. 'paper' at 65%) and secondary enabledKinds,
+    // When viewing a single topic (or a single-topic pool) that defines a primaryKind and secondary enabledKinds,
     // reserve remaining slots round-robin across enabled secondary kinds that pass the p25 floor,
-    // and ensure primary papers never drop below their target majority share.
+    // while keeping multi-topic streams free to interleave across all enabled topics.
     let preferredQuotaIndices: Set<number> | null = null
+    const distinctTopicsCount = new Set(
+      candidates.map((c) => c.primaryTopicId).filter(Boolean)
+    ).size
+    const allowHardContentMixLock =
+      Boolean(opts.skipTopicDiversity) || distinctTopicsCount <= 1
     if (
+      allowHardContentMixLock &&
       step >= 1 &&
       topicContentMixes &&
       topicContentMixes.size > 0

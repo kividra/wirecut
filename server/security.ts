@@ -264,11 +264,22 @@ export function parseCookieHeader(
 export function extractClientIp(headers: {
   xForwardedFor?: string | null
   xRealIp?: string | null
+  remoteAddress?: string | null
+  trustProxy?: boolean
 }): string {
-  const xff = headers.xForwardedFor?.split(',')[0]?.trim()
-  if (xff) return xff
-  const realIp = headers.xRealIp?.trim()
-  if (realIp) return realIp
+  const trustProxy =
+    headers.trustProxy ?? process.env.WIRECUT_TRUST_PROXY === 'true'
+  if (trustProxy) {
+    const parts = (headers.xForwardedFor ?? '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+    if (parts.length > 0) return parts[parts.length - 1]
+    const realIp = headers.xRealIp?.trim()
+    if (realIp) return realIp
+  }
+  const remote = headers.remoteAddress?.trim()
+  if (remote) return remote
   return 'local'
 }
 

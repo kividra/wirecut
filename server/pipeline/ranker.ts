@@ -490,6 +490,7 @@ export async function recomputeAllClusterScores(
     )
   }
 
+  let hasRemainingUnembedded = false
   try {
     const cachedTopics = appDb.getEmbeddingsMap('topic', activeModelId)
     const missingTopicEntries: Array<{
@@ -614,7 +615,8 @@ export async function recomputeAllClusterScores(
     }
 
     // Cluster embeddings (cached by content hash; newest-first incremental chunks of 128)
-    const cachedClusters = appDb.getEmbeddingsMap('cluster', activeModelId)
+    const queriedClusterModelId = activeModelId
+    const cachedClusters = appDb.getEmbeddingsMap('cluster', queriedClusterModelId)
     const missingClusters: Array<{
       id: string
       text: string
@@ -660,6 +662,14 @@ export async function recomputeAllClusterScores(
         }))
       )
       batch.forEach((m, idx) => clusterVectors.set(m.id, res.vectors[idx]))
+      // Only continue embedding in the background when vectors were persisted under the same
+      // model ID that future passes query (prevents spinning if a remote provider fell back locally).
+      if (
+        missingClusters.length > EMBED_INCREMENTAL_BATCH &&
+        res.modelId === queriedClusterModelId
+      ) {
+        hasRemainingUnembedded = true
+      }
     }
   } catch (err) {
     console.warn(
@@ -1035,10 +1045,18 @@ export async function recomputeAllClusterScores(
     }
   }
 
-  // Compute corpus statistics for Distribution-Calibrated Normalization (#1)
-  const semanticStats = computeSeriesStats(drafts.map((d) => d.rawSemantic))
+  // Compute corpus statistics for Distribution-Calibrated Normalization (#1).
+  // When embeddings are active, restrict cosine stats to embedded drafts so
+  // unembedded BM25-fallback rows (which sit on a different scale) never distort mean/std.
+  const restrictSemanticStatsToEmbedded = hasSemantic && clusterVectors.size > 0
+  const semanticStatDrafts = restrictSemanticStatsToEmbedded
+    ? drafts.filter((d) => clusterVectors.has(d.id))
+    : drafts
+  const semanticStats = computeSeriesStats(
+    semanticStatDrafts.map((d) => d.rawSemantic)
+  )
   const topicSemanticBuckets = new Map<string, number[]>()
-  for (const d of drafts) {
+  for (const d of semanticStatDrafts) {
     if (!d.bestTopic) continue
     const arr = topicSemanticBuckets.get(d.bestTopic.id) ?? []
     arr.push(d.rawSemantic)
@@ -1172,10 +1190,14 @@ export async function recomputeAllClusterScores(
     const activeSemStats = hasTopicSpread ? tStatsEntry!.stats : semanticStats
     // Smooth variance floor prevents near-identical cosine batches (std ~ 0.004)
     // from amplifying tiny phrasing wobble into extreme z-scores without an abrupt zero cliff.
-    const semanticZ = zNormalize(d.rawSemantic, {
-      mean: activeSemStats.mean,
-      std: Math.max(activeSemStats.std, SEMANTIC_STD_FLOOR),
-    })
+    const isUnembeddedFallback =
+      restrictSemanticStatsToEmbedded && !clusterVectors.has(d.id)
+    const semanticZ = isUnembeddedFallback
+      ? 0
+      : zNormalize(d.rawSemantic, {
+          mean: activeSemStats.mean,
+          std: Math.max(activeSemStats.std, SEMANTIC_STD_FLOOR),
+        })
     const antiZ = zNormalize(d.antiSim, {
       mean: antiStats.mean,
       std: Math.max(antiStats.std, SEMANTIC_STD_FLOOR),
@@ -1367,6 +1389,7 @@ export async function recomputeAllClusterScores(
       : DEFAULT_SCORE_STD
 
   // Pass 7b: Apply spread-aware Layer A UCB1 bonus to ungated unvoted stories & persist
+  let skippedForLiveMutation = false
   appDb.transaction(() => {
     // Re-read live enabled topic IDs inside the write transaction so a topic deleted
     // or paused while async embeddings were running never violates the FK constraint.
@@ -1376,8 +1399,8 @@ export async function recomputeAllClusterScores(
         .filter((t) => t.enabled)
         .map((t) => t.id)
     )
-    const liveFeedbackStmt = appDb.db.prepare(
-      'SELECT feedback FROM clusters WHERE id = ?'
+    const liveStateStmt = appDb.db.prepare(
+      'SELECT feedback, saved_at FROM clusters WHERE id = ?'
     )
     const updateStmt = appDb.db.prepare(
       `UPDATE clusters
@@ -1386,10 +1409,15 @@ export async function recomputeAllClusterScores(
     )
 
     for (const { d, isGated, learnedScore } of evaluated) {
-      const liveRow = liveFeedbackStmt.get(d.id) as
-        | { feedback: number }
+      const liveRow = liveStateStmt.get(d.id) as
+        | { feedback: number; saved_at: string | null }
         | undefined
-      if (!liveRow || Number(liveRow.feedback ?? 0) !== d.feedback) {
+      if (!liveRow) continue
+      if (
+        Number(liveRow.feedback ?? 0) !== d.feedback ||
+        Boolean(liveRow.saved_at) !== d.saved
+      ) {
+        skippedForLiveMutation = true
         continue
       }
 
@@ -1455,7 +1483,9 @@ export async function recomputeAllClusterScores(
       const topicStillLive = Boolean(
         d.bestTopic && liveEnabledTopicIds.has(d.bestTopic.id)
       )
-      const finalTopicId = isGated === 0 && topicStillLive ? d.bestTopic!.id : null
+      // Preserve primary_topic_id even when gated so "Show Filtered" on Topic tabs and
+      // gated-story upvote rescue remain attached to the topic.
+      const finalTopicId = topicStillLive ? d.bestTopic!.id : null
       const finalGated =
         isGated === 0 && d.bestTopic && !topicStillLive && d.feedback !== 1 && !d.saved
           ? 1
@@ -1471,6 +1501,13 @@ export async function recomputeAllClusterScores(
       )
     }
   })
+
+  if (hasRemainingUnembedded || skippedForLiveMutation) {
+    const continuationTimer = setTimeout(() => {
+      void scheduleRecomputeClusterScores(appDb).catch(() => null)
+    }, 100)
+    continuationTimer.unref()
+  }
 
   return rows.length
 }

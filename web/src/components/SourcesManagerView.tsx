@@ -17,6 +17,7 @@ import type {
   DiscoveredFeedCandidate,
   Source,
   SourceStatus,
+  StagedSummary,
   Topic,
 } from '@shared/types.ts'
 import { api } from '../api.ts'
@@ -25,7 +26,10 @@ import { formatRelativeTime } from '../utils.ts'
 interface SourcesManagerViewProps {
   sources: Source[]
   topics: Topic[]
-  onSourcesChanged: (sources: Source[]) => void
+  onSourcesChanged: (
+    sources: Source[],
+    meta?: { syncing?: boolean; stagedSummary?: StagedSummary }
+  ) => void
   onOpenScout?: () => void
 }
 
@@ -44,7 +48,11 @@ export function SourcesManagerView({
   const [discoverError, setDiscoverError] = useState<string | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const [importingOpml, setImportingOpml] = useState(false)
-  const [opmlStatusMsg, setOpmlStatusMsg] = useState<string | null>(null)
+  const [opmlStatus, setOpmlStatus] = useState<{
+    kind: 'ok' | 'err'
+    text: string
+  } | null>(null)
+  const [busySourceIds, setBusySourceIds] = useState<Record<string, boolean>>({})
   const opmlInputRef = useRef<HTMLInputElement | null>(null)
 
   const [manualConnector, setManualConnector] =
@@ -55,12 +63,13 @@ export function SourcesManagerView({
   const [addingSource, setAddingSource] = useState(false)
 
   const handleAutoDiscoverNow = async () => {
+    if (autoDiscovering) return
     setAutoDiscovering(true)
     setAutoDiscoverMsg(null)
     setActionError(null)
     try {
       const res = await api.runAutoDiscovery()
-      onSourcesChanged(res.sources)
+      onSourcesChanged(res.sources, { stagedSummary: res.stagedSummary })
       setAutoDiscoverMsg(
         res.addedCount > 0
           ? `Discovered ${res.addedCount} new semantically verified source${
@@ -79,7 +88,7 @@ export function SourcesManagerView({
 
   const handleDiscover = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!discoverUrl.trim()) return
+    if (discovering || !discoverUrl.trim()) return
     setDiscovering(true)
     setDiscoverError(null)
     setDiscovered([])
@@ -102,6 +111,7 @@ export function SourcesManagerView({
   }
 
   const handleSubscribeCandidate = async (c: DiscoveredFeedCandidate) => {
+    if (addingSource) return
     setAddingSource(true)
     setActionError(null)
     try {
@@ -112,7 +122,7 @@ export function SourcesManagerView({
         siteUrl: c.siteUrl,
         status: 'pinned',
       })
-      onSourcesChanged(res.sources)
+      onSourcesChanged(res.sources, { syncing: true })
       setDiscovered((prev) =>
         prev.filter((item) => item.urlOrQuery !== c.urlOrQuery)
       )
@@ -128,7 +138,7 @@ export function SourcesManagerView({
 
   const handleAddProtocolQuery = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!manualName.trim() || !manualQuery.trim()) return
+    if (addingSource || !manualName.trim() || !manualQuery.trim()) return
     setAddingSource(true)
     setActionError(null)
     try {
@@ -139,7 +149,7 @@ export function SourcesManagerView({
         topicId: manualTopicId || null,
         status: 'trial',
       })
-      onSourcesChanged(res.sources)
+      onSourcesChanged(res.sources, { syncing: true })
       setManualName('')
       setManualQuery('')
     } catch (err) {
@@ -152,6 +162,8 @@ export function SourcesManagerView({
   }
 
   const handleStatusChange = async (id: string, status: SourceStatus) => {
+    if (busySourceIds[id]) return
+    setBusySourceIds((prev) => ({ ...prev, [id]: true }))
     setActionError(null)
     try {
       const res = await api.setSourceStatus(id, status)
@@ -160,10 +172,18 @@ export function SourcesManagerView({
       setActionError(
         err instanceof Error ? err.message : 'Could not update source'
       )
+    } finally {
+      setBusySourceIds((prev) => {
+        const next = { ...prev }
+        delete next[id]
+        return next
+      })
     }
   }
 
   const handleDeleteSource = async (id: string) => {
+    if (busySourceIds[id]) return
+    setBusySourceIds((prev) => ({ ...prev, [id]: true }))
     setActionError(null)
     try {
       const res = await api.deleteSource(id)
@@ -172,6 +192,12 @@ export function SourcesManagerView({
       setActionError(
         err instanceof Error ? err.message : 'Could not delete source'
       )
+    } finally {
+      setBusySourceIds((prev) => {
+        const next = { ...prev }
+        delete next[id]
+        return next
+      })
     }
   }
 
@@ -194,13 +220,13 @@ export function SourcesManagerView({
   ) => {
     const file = e.target.files?.[0]
     e.target.value = ''
-    if (!file) return
+    if (!file || importingOpml) return
     setImportingOpml(true)
-    setOpmlStatusMsg(null)
+    setOpmlStatus(null)
     try {
       const xml = await file.text()
       const res = await api.importOpml(xml)
-      onSourcesChanged(res.sources)
+      onSourcesChanged(res.sources, { syncing: res.syncing })
       const parts = [
         `Imported ${res.imported} feed${res.imported === 1 ? '' : 's'}`,
       ]
@@ -213,11 +239,12 @@ export function SourcesManagerView({
       if (res.syncing) {
         parts.push('fetching stories in background…')
       }
-      setOpmlStatusMsg(parts.join(' · '))
+      setOpmlStatus({ kind: 'ok', text: parts.join(' · ') })
     } catch (err) {
-      setOpmlStatusMsg(
-        err instanceof Error ? err.message : 'OPML import failed'
-      )
+      setOpmlStatus({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'OPML import failed',
+      })
     } finally {
       setImportingOpml(false)
     }
@@ -278,17 +305,22 @@ export function SourcesManagerView({
         </div>
       </div>
 
-      {opmlStatusMsg && (
+      {opmlStatus && (
         <div
           className="panel-card"
           style={{
             padding: '10px 14px',
             marginBottom: 14,
             fontSize: '0.82rem',
-            color: 'var(--ink-secondary)',
+            borderColor:
+              opmlStatus.kind === 'err' ? 'var(--signal-danger)' : undefined,
+            color:
+              opmlStatus.kind === 'err'
+                ? 'var(--signal-danger)'
+                : 'var(--ink-secondary)',
           }}
         >
-          {opmlStatusMsg}
+          {opmlStatus.text}
         </div>
       )}
 
@@ -460,6 +492,7 @@ export function SourcesManagerView({
                         color: 'var(--ink-muted)',
                         overflow: 'hidden',
                         textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
                       }}
                     >
                       {cand.connectorType} · {cand.urlOrQuery}
@@ -576,6 +609,7 @@ export function SourcesManagerView({
               key={key}
               type="button"
               className={`filter-chip ${statusFilter === key ? 'active' : ''}`}
+              aria-pressed={statusFilter === key}
               onClick={() => setStatusFilter(key)}
             >
               {label}
@@ -585,11 +619,25 @@ export function SourcesManagerView({
       </div>
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+        {visibleSources.length === 0 && (
+          <div className="panel-card" style={{ textAlign: 'center', padding: '24px 18px' }}>
+            <div style={{ fontWeight: 600, marginBottom: 4 }}>
+              No {statusFilter === 'all' ? '' : `${statusFilter} `}sources
+            </div>
+            <p className="section-subcopy" style={{ margin: 0 }}>
+              {statusFilter === 'all'
+                ? 'Paste a URL, import OPML, or click Scout Profound Sources to add feeds.'
+                : 'Switch status tabs above or scout new feeds to populate this bucket.'}
+            </p>
+          </div>
+        )}
+
         {visibleSources.map((s) => {
           const scopedTopic = s.topicId
             ? topics.find((t) => t.id === s.topicId)
             : null
           const trustPct = Math.round(s.trustScore * 100)
+          const isBusy = Boolean(busySourceIds[s.id])
           return (
             <article key={s.id} className="panel-card source-card">
               <div className="source-card-header">
@@ -667,6 +715,7 @@ export function SourcesManagerView({
                     <button
                       type="button"
                       className="btn btn-sm"
+                      disabled={isBusy}
                       title="Pin source permanently"
                       onClick={() => void handleStatusChange(s.id, 'pinned')}
                     >
@@ -680,6 +729,7 @@ export function SourcesManagerView({
                     <button
                       type="button"
                       className="btn btn-sm"
+                      disabled={isBusy}
                       onClick={() => void handleStatusChange(s.id, 'trial')}
                       title="Put source on Trial"
                     >
@@ -691,6 +741,7 @@ export function SourcesManagerView({
                     <button
                       type="button"
                       className="icon-btn"
+                      disabled={isBusy}
                       title="Mute source"
                       aria-label={`Mute ${s.name}`}
                       onClick={() => void handleStatusChange(s.id, 'muted')}
@@ -701,6 +752,7 @@ export function SourcesManagerView({
                   <button
                     type="button"
                     className="icon-btn danger"
+                    disabled={isBusy}
                     title="Delete source"
                     aria-label={`Delete ${s.name}`}
                     onClick={() => void handleDeleteSource(s.id)}

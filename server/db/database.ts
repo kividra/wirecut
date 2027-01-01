@@ -41,6 +41,7 @@ import { DEFAULT_CROSS_ENCODER_MODEL } from '../embeddings/crossEncoder.ts'
 import {
   DEFAULT_LOCAL_EMBEDDING_MODEL,
   deserializeVector,
+  getLocalFallbackEmbeddingModelId,
   serializeVector,
 } from '../embeddings/provider.ts'
 import {
@@ -504,7 +505,7 @@ export class AppDatabase {
       )
       const linked = this.db
         .prepare(
-          "SELECT id, connector_type, url_or_query, status, stats_json, discovery_reason FROM sources WHERE topic_id = ? AND status NOT IN ('pinned', 'muted')"
+          "SELECT id, connector_type, url_or_query, status, stats_json, discovery_reason FROM sources WHERE topic_id = ? AND status NOT IN ('pinned', 'muted') AND scout_meta_json IS NULL"
         )
         .all(topic.id) as Array<{
         id: string
@@ -1218,14 +1219,15 @@ export class AppDatabase {
     const existingKeywords: string[] = existing
       ? JSON.parse(String(existing.keywords_json ?? '[]'))
       : []
+    const keywordSeed = cleanDesc ? `${finalName}, ${cleanDesc}` : finalName
     const keywords =
       input.keywords !== undefined
         ? input.keywords.length > 0
           ? input.keywords
-          : extractKeywordsFromText(`${finalName} ${cleanDesc}`)
+          : extractKeywordsFromText(keywordSeed)
         : existing && existingKeywords.length > 0
           ? existingKeywords
-          : extractKeywordsFromText(`${finalName} ${cleanDesc}`)
+          : extractKeywordsFromText(keywordSeed)
 
     const nextColor =
       input.color !== undefined
@@ -1575,6 +1577,14 @@ export class AppDatabase {
           : null
         : undefined
 
+    const verifiedTopicId = (candidateId: string | null | undefined): string | null => {
+      if (!candidateId) return null
+      const exists = this.db
+        .prepare('SELECT 1 FROM topics WHERE id = ?')
+        .get(candidateId)
+      return exists ? candidateId : null
+    }
+
     if (existing) {
       const id = String(existing.id)
       const nextStaged =
@@ -1585,9 +1595,9 @@ export class AppDatabase {
           : Number(existing.staged ?? 0)
       const nextTopicId =
         input.topicId !== undefined
-          ? input.topicId
+          ? verifiedTopicId(input.topicId)
           : existing.topic_id
-          ? String(existing.topic_id)
+          ? verifiedTopicId(String(existing.topic_id))
           : null
       const nextScoutMetaJson =
         scoutMetaJson !== undefined
@@ -1652,7 +1662,7 @@ export class AppDatabase {
         input.name,
         input.urlOrQuery,
         input.siteUrl,
-        input.topicId ?? null,
+        verifiedTopicId(input.topicId),
         status,
         trustScore,
         input.discoveryReason ?? null,
@@ -1806,10 +1816,9 @@ export class AppDatabase {
       where.push('c.staged = 0')
     }
 
-    const ftsQuery =
-      opts.searchQuery && opts.searchQuery.trim().length > 0
-        ? buildSafeFtsMatchQuery(opts.searchQuery)
-        : ''
+    const rawSearch = opts.searchQuery?.trim() ?? ''
+    const ftsQuery = rawSearch.length > 0 ? buildSafeFtsMatchQuery(rawSearch) : ''
+    const useSubstringSearch = rawSearch.length > 0 && !ftsQuery
 
     if (
       !opts.includeGated &&
@@ -1864,14 +1873,17 @@ export class AppDatabase {
       params.push(opts.sourceId)
     }
 
-    // Exclude clusters whose ONLY sources are muted
-    where.push(
-      `EXISTS (
-        SELECT 1 FROM items i
-        JOIN sources s ON s.id = i.source_id
-        WHERE i.cluster_id = c.id AND s.status != 'muted'
-      )`
-    )
+    // Exclude clusters whose ONLY sources are muted (except explicitly saved bookmarks or ID lookups)
+    const includeMutedSources = Boolean(opts.savedOnly || opts.clusterIds)
+    if (!includeMutedSources) {
+      where.push(
+        `EXISTS (
+          SELECT 1 FROM items i
+          JOIN sources s ON s.id = i.source_id
+          WHERE i.cluster_id = c.id AND s.status != 'muted'
+        )`
+      )
+    }
 
     let joinFts = ''
     let orderClause = 'c.final_score DESC, c.published_at DESC'
@@ -1881,6 +1893,13 @@ export class AppDatabase {
       where.push('clusters_fts MATCH ?')
       params.push(ftsQuery)
       orderClause = 'bm25(clusters_fts) ASC, c.final_score DESC'
+    } else if (useSubstringSearch) {
+      // Fallback for symbol-heavy or ultra-short queries (e.g. "C++", "C#", "R")
+      const likeTerm = `%${rawSearch.toLowerCase()}%`
+      where.push(
+        '(LOWER(c.representative_title) LIKE ? OR LOWER(c.snippet) LIKE ?)'
+      )
+      params.push(likeTerm, likeTerm)
     }
 
     const limit = opts.limit ?? DEFAULT_CLUSTER_QUERY_LIMIT
@@ -1916,7 +1935,7 @@ export class AppDatabase {
       ])
     )
     const { sourcesByCluster, signalBadgesByCluster, contentKindByCluster } =
-      this.loadClusterBadges(clusterIds, clusterMetaById)
+      this.loadClusterBadges(clusterIds, clusterMetaById, includeMutedSources)
     const activeLensByTopicId = new Map<string, ResolvedReaderLens>()
     for (const topic of this.listTopics()) {
       activeLensByTopicId.set(topic.id, compileTopicIntent(topic).effectiveLens)
@@ -1963,7 +1982,7 @@ export class AppDatabase {
       ],
     ])
     const { sourcesByCluster, signalBadgesByCluster, contentKindByCluster } =
-      this.loadClusterBadges([id], clusterMetaById)
+      this.loadClusterBadges([id], clusterMetaById, Boolean(row.saved_at))
     const topicId = row.primary_topic_id ? String(row.primary_topic_id) : null
     const topic = topicId
       ? this.listTopics().find((t) => t.id === topicId)
@@ -1980,7 +1999,8 @@ export class AppDatabase {
 
   private loadClusterBadges(
     clusterIds: string[],
-    clusterMetaById: Map<string, { title: string; canonicalUrl: string }>
+    clusterMetaById: Map<string, { title: string; canonicalUrl: string }>,
+    includeMuted = false
   ): {
     sourcesByCluster: Map<string, ClusterSourceBadge[]>
     signalBadgesByCluster: Map<string, SignalBadge[]>
@@ -1994,6 +2014,7 @@ export class AppDatabase {
     }
 
     const placeholders = clusterIds.map(() => '?').join(', ')
+    const mutedClause = includeMuted ? '' : " AND s.status != 'muted'"
     const rows = this.db
       .prepare(
         `SELECT
@@ -2010,7 +2031,7 @@ export class AppDatabase {
           s.status AS source_status
          FROM items i
          JOIN sources s ON s.id = i.source_id
-         WHERE i.cluster_id IN (${placeholders}) AND s.status != 'muted'
+         WHERE i.cluster_id IN (${placeholders})${mutedClause}
          ORDER BY i.score_points DESC, i.published_at ASC`
       )
       .all(...clusterIds) as Record<string, unknown>[]
@@ -2159,8 +2180,11 @@ export class AppDatabase {
       const isNowSaved = Boolean(savedAt)
       const saveChanged = isNowSaved !== wasSaved
 
-      for (const badge of current.sources) {
-        const source = this.getSourceById(badge.sourceId)
+      const uniqueSourceIds = Array.from(
+        new Set(current.sources.map((badge) => badge.sourceId))
+      )
+      for (const sourceId of uniqueSourceIds) {
+        const source = this.getSourceById(sourceId)
         if (!source) continue
 
         const stats: SourceStats = { ...source.stats }
@@ -2335,35 +2359,41 @@ export class AppDatabase {
   }
 
   public saveCachedArticle(article: CleanArticleResponse): void {
-    this.db
-      .prepare(
-        `INSERT INTO articles_cache (
-          cluster_id, url, title, byline, site_name, clean_html,
-          excerpt, word_count, extraction_fallback, discussions_json, extracted_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(cluster_id) DO UPDATE SET
-          clean_html = excluded.clean_html,
-          byline = excluded.byline,
-          site_name = excluded.site_name,
-          excerpt = excluded.excerpt,
-          word_count = excluded.word_count,
-          extraction_fallback = excluded.extraction_fallback,
-          discussions_json = excluded.discussions_json,
-          extracted_at = excluded.extracted_at`
-      )
-      .run(
-        article.clusterId,
-        article.url,
-        article.title,
-        article.byline,
-        article.siteName,
-        article.cleanHtml,
-        article.excerpt,
-        article.wordCount,
-        article.extractionFallback ? 1 : 0,
-        JSON.stringify(article.discussions),
-        article.extractedAt
-      )
+    this.transaction(() => {
+      const exists = this.db
+        .prepare('SELECT 1 FROM clusters WHERE id = ?')
+        .get(article.clusterId)
+      if (!exists) return
+      this.db
+        .prepare(
+          `INSERT INTO articles_cache (
+            cluster_id, url, title, byline, site_name, clean_html,
+            excerpt, word_count, extraction_fallback, discussions_json, extracted_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(cluster_id) DO UPDATE SET
+            clean_html = excluded.clean_html,
+            byline = excluded.byline,
+            site_name = excluded.site_name,
+            excerpt = excluded.excerpt,
+            word_count = excluded.word_count,
+            extraction_fallback = excluded.extraction_fallback,
+            discussions_json = excluded.discussions_json,
+            extracted_at = excluded.extracted_at`
+        )
+        .run(
+          article.clusterId,
+          article.url,
+          article.title,
+          article.byline,
+          article.siteName,
+          article.cleanHtml,
+          article.excerpt,
+          article.wordCount,
+          article.extractionFallback ? 1 : 0,
+          JSON.stringify(article.discussions),
+          article.extractedAt
+        )
+    })
   }
 
   public saveBriefing(input: {
@@ -2503,6 +2533,29 @@ export class AppDatabase {
     for (const r of rows) {
       map.set(String(r.entity_id), deserializeVector(r.vector_blob))
     }
+
+    // If a remote embedding provider fell back to local ONNX embeddings, look up missing IDs under the local model
+    const localFallbackId = getLocalFallbackEmbeddingModelId()
+    if (modelId !== localFallbackId && map.size < clusterIds.length) {
+      const missingIds = clusterIds.filter((id) => !map.has(id))
+      if (missingIds.length > 0) {
+        const fbPlaceholders = missingIds.map(() => '?').join(', ')
+        const fbRows = this.db
+          .prepare(
+            `SELECT entity_id, vector_blob
+             FROM embeddings
+             WHERE entity_type = 'cluster' AND model_id = ? AND entity_id IN (${fbPlaceholders})`
+          )
+          .all(localFallbackId, ...missingIds) as Array<{
+          entity_id: string
+          vector_blob: Uint8Array
+        }>
+        for (const r of fbRows) {
+          map.set(String(r.entity_id), deserializeVector(r.vector_blob))
+        }
+      }
+    }
+
     return map
   }
 
@@ -2870,21 +2923,56 @@ export const STOP_WORDS = new Set([
   'using',
 ])
 
-export function extractKeywordsFromText(text: string): string[] {
-  const tokens = text
-    .toLowerCase()
-    .replace(/[^a-z0-9+#.\-\s]/g, ' ')
-    .split(/\s+/)
-    .map((t) => t.replace(/^[.-]+|[.-]+$/g, ''))
-    .filter((t) => t.length >= EXTRACT_KEYWORD_MIN_CHARS && !STOP_WORDS.has(t))
+const KEYWORD_PHRASE_MAX_WORDS = 3
 
-  return Array.from(new Set(tokens)).slice(0, EXTRACT_KEYWORD_MAX_COUNT)
+export function extractKeywordsFromText(text: string): string[] {
+  const results: string[] = []
+  const segments = text.includes(',') || text.includes(';') || text.includes('\n')
+    ? text.split(/[,;\n]+/)
+    : [text]
+
+  for (const segment of segments) {
+    const cleanedSegment = segment
+      .toLowerCase()
+      .replace(/[^a-z0-9+#.\-\s]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+    if (!cleanedSegment) continue
+    const words = cleanedSegment
+      .split(/\s+/)
+      .map((t) => t.replace(/^[.-]+|[.-]+$/g, ''))
+      .filter(Boolean)
+
+    if (
+      segments.length > 1 &&
+      words.length >= 1 &&
+      words.length <= KEYWORD_PHRASE_MAX_WORDS
+    ) {
+      const phrase = words.join(' ')
+      if (
+        phrase.length >= EXTRACT_KEYWORD_MIN_CHARS &&
+        !STOP_WORDS.has(phrase) &&
+        words.some((w) => !STOP_WORDS.has(w))
+      ) {
+        results.push(phrase)
+        continue
+      }
+    }
+
+    for (const token of words) {
+      if (token.length >= EXTRACT_KEYWORD_MIN_CHARS && !STOP_WORDS.has(token)) {
+        results.push(token)
+      }
+    }
+  }
+
+  return Array.from(new Set(results)).slice(0, EXTRACT_KEYWORD_MAX_COUNT)
 }
 
 export function buildSafeFtsMatchQuery(raw: string): string {
   const tokens = raw
     .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
     .split(/\s+/)
     .filter((t) => t.length >= MIN_LEXICAL_TERM_CHARS)
     .slice(0, FTS_MAX_TOKENS)

@@ -20,6 +20,8 @@ interface ReaderDrawerProps {
   cluster: StoryCluster
   article: CleanArticleResponse | null
   loading: boolean
+  error?: string | null
+  disableEscape?: boolean
   topicColor?: string | null
   onClose: () => void
   onRefreshExtract: () => void
@@ -33,12 +35,15 @@ export function ReaderDrawer({
   cluster,
   article,
   loading,
+  error = null,
+  disableEscape = false,
   topicColor,
   onClose,
   onRefreshExtract,
   onInteract,
 }: ReaderDrawerProps) {
   useEffect(() => {
+    if (disableEscape) return
     const handler = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         e.preventDefault()
@@ -47,7 +52,7 @@ export function ReaderDrawer({
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [onClose])
+  }, [disableEscape, onClose])
 
   const isUpvoted = cluster.feedback === 1
   const isSaved = Boolean(cluster.savedAt)
@@ -57,11 +62,13 @@ export function ReaderDrawer({
       <aside
         id="clean-reader-drawer"
         className="reader-drawer"
+        role="dialog"
+        aria-modal="true"
         aria-label="Clean Article Reader"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="reader-toolbar">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <div className="reader-toolbar-left">
             <button
               type="button"
               id="reader-close-btn"
@@ -74,7 +81,7 @@ export function ReaderDrawer({
             </button>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <div className="reader-toolbar-actions">
             <button
               type="button"
               className={`btn btn-sm ${isUpvoted ? 'btn-primary' : ''}`}
@@ -115,6 +122,7 @@ export function ReaderDrawer({
               onClick={onRefreshExtract}
               disabled={loading}
               title="Re-fetch clean article & comments"
+              aria-label="Re-fetch clean article and comments"
             >
               <RefreshCw size={13} className={loading ? 'spin' : ''} />
             </button>
@@ -138,12 +146,8 @@ export function ReaderDrawer({
             const p = getTopicPalette(cluster.primaryTopicName, topicColor)
             return (
               <span
-                className="story-topic-pill"
-                style={{
-                  color: p.fg,
-                  backgroundColor: p.bg,
-                  borderColor: p.border,
-                }}
+                className="story-topic-pill story-topic-pill--tinted"
+                style={{ '--topic-color': p.dot } as React.CSSProperties}
               >
                 <span className="topic-dot" style={{ backgroundColor: p.dot }} />
                 <span>{cluster.primaryTopicName}</span>
@@ -156,16 +160,18 @@ export function ReaderDrawer({
           </h1>
 
           <div className="reader-byline">
-            <span>{article?.siteName || getHostname(cluster.canonicalUrl)}</span>
-            {(article?.byline || cluster.author) && (
-              <span>by {article?.byline || cluster.author}</span>
-            )}
-            <span>{formatRelativeTime(cluster.publishedAt)}</span>
-            {article && !article.extractionFallback && (
-              <span>
-                {article.readingTimeMinutes} min read ({article.wordCount} words)
-              </span>
-            )}
+            {[
+              article?.siteName || getHostname(cluster.canonicalUrl),
+              article?.byline || cluster.author
+                ? `by ${article?.byline || cluster.author}`
+                : null,
+              formatRelativeTime(cluster.publishedAt),
+              article && !article.extractionFallback
+                ? `${article.readingTimeMinutes} min read (${article.wordCount} words)`
+                : null,
+            ]
+              .filter(Boolean)
+              .join(' · ')}
           </div>
 
           {cluster.sources.length > 0 && (
@@ -191,6 +197,41 @@ export function ReaderDrawer({
           {loading ? (
             <div style={{ padding: '36px 0', color: 'var(--ink-muted)' }}>
               Extracting distraction-free article &amp; community threads…
+            </div>
+          ) : error && !article ? (
+            <div
+              className="panel-card"
+              style={{
+                padding: '16px 18px',
+                borderColor: 'var(--signal-danger)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 10,
+              }}
+            >
+              <div style={{ fontSize: '0.86rem', color: 'var(--signal-danger)' }}>
+                {error}
+              </div>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={onRefreshExtract}
+                >
+                  <RefreshCw size={13} />
+                  <span>Retry Extraction</span>
+                </button>
+                <a
+                  href={cluster.canonicalUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="btn btn-primary btn-sm"
+                  style={{ textDecoration: 'none' }}
+                >
+                  <span>Open Original Page</span>
+                  <ExternalLink size={13} />
+                </a>
+              </div>
             </div>
           ) : article ? (
             <>

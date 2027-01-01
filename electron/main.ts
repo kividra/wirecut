@@ -291,18 +291,27 @@ if (gotSingleInstanceLock) {
   })
 
   app.on('window-all-closed', () => {
-    if (process.platform !== 'darwin') {
+    if (!isQuitting && process.platform !== 'darwin') {
       app.quit()
     }
   })
 
   app.on('before-quit', (event) => {
-    if (isQuitting || !runningServer) return
+    if (!runningServer) {
+      // If we are still waiting on an in-flight server.close(), block premature exit
+      if (isQuitting) event.preventDefault()
+      return
+    }
     event.preventDefault()
     isQuitting = true
     const serverToClose = runningServer
     runningServer = null
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.destroy()
+      mainWindow = null
+    }
     void serverToClose.close().finally(() => {
+      isQuitting = false
       app.quit()
     })
   })

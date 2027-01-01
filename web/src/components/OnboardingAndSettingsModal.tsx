@@ -202,8 +202,9 @@ export function OnboardingModal({
     <div className="modal-backdrop">
       <div
         id="onboarding-modal"
-        className="modal-sheet"
+        className="modal-sheet modal-sheet--onboarding"
         role="dialog"
+        aria-modal="true"
         aria-labelledby="onboarding-heading"
       >
         <div className="field-label" style={{ marginBottom: 6 }}>
@@ -286,13 +287,7 @@ export function OnboardingModal({
             <span className="field-label">
               Optional: Add another specific interest
             </span>
-            <div
-              style={{
-                display: 'grid',
-                gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1.25fr) auto',
-                gap: 8,
-              }}
-            >
+            <div className="onboarding-custom-grid">
               <input
                 className="text-input"
                 placeholder="e.g. Zig & Compilers"
@@ -345,14 +340,7 @@ export function OnboardingModal({
             </div>
           )}
 
-          <div
-            style={{
-              display: 'flex',
-              justifyContent: 'flex-end',
-              gap: 10,
-              marginTop: 6,
-            }}
-          >
+          <div className="onboarding-footer-sticky">
             <button
               id="onboarding-complete-btn"
               type="submit"
@@ -376,6 +364,8 @@ interface SettingsModalProps {
   feedToken?: string | null
   onClose: () => void
   onSave: (patch: Partial<UserProfile>) => Promise<void>
+  onProfileSynced?: (profile: UserProfile) => void
+  onRankingModelReset?: () => void
 }
 
 export function SettingsModal({
@@ -383,6 +373,8 @@ export function SettingsModal({
   feedToken,
   onClose,
   onSave,
+  onProfileSynced,
+  onRankingModelReset,
 }: SettingsModalProps) {
   const [embProvider, setEmbProvider] = useState<EmbeddingProviderType>(
     profile.embeddingConfig?.provider || 'local'
@@ -433,8 +425,11 @@ export function SettingsModal({
     profile.llmConfig?.webSearchEnabled !== false
   )
 
-  const [syncMinutes, setSyncMinutes] = useState(
-    profile.briefingSchedule?.syncIntervalMinutes || SYNC_INTERVAL_MINUTES.default
+  const [syncMinutesText, setSyncMinutesText] = useState(
+    String(
+      profile.briefingSchedule?.syncIntervalMinutes ||
+        SYNC_INTERVAL_MINUTES.default
+    )
   )
   const [diversityMode, setDiversityMode] = useState<DiversityMode>(
     profile.uiPrefs?.diversityMode || 'balanced'
@@ -452,6 +447,12 @@ export function SettingsModal({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        if (e.defaultPrevented) return
+        const tag = (e.target as HTMLElement | null)?.tagName?.toLowerCase()
+        if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+          ;(e.target as HTMLElement).blur()
+          return
+        }
         e.preventDefault()
         onClose()
       }
@@ -470,11 +471,13 @@ export function SettingsModal({
   }, [])
 
   const handleResetRankingModel = async () => {
+    if (resettingModel) return
     setResettingModel(true)
     setSaveError(null)
     try {
       const res = await api.resetRankingModel()
       setRankingModel(res.rankingModel)
+      onRankingModelReset?.()
     } catch (err) {
       setSaveError(
         err instanceof Error ? err.message : 'Could not reset ranking model'
@@ -543,6 +546,7 @@ export function SettingsModal({
       setSavedModels(nextSaved)
       setEmbModel(res.model)
       setCustomModelInput('')
+      onProfileSynced?.(res.profile)
       setVerifyFeedback({
         kind: 'ok',
         text: `Verified ${res.model} (${res.dims}d, ${res.dtype}) — saved as an alternative option.`,
@@ -571,6 +575,7 @@ export function SettingsModal({
       setSavedCEModels(nextSaved)
       setCrossEncoderModel(res.model)
       setCustomCEInput('')
+      onProfileSynced?.(res.profile)
       setCeVerifyFeedback({
         kind: 'ok',
         text: `Verified ${res.model} (${res.dtype}) — saved as an alternative reranker.`,
@@ -590,9 +595,11 @@ export function SettingsModal({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (saving) return
     setSaving(true)
     setSaveError(null)
     try {
+      const parsedMinutes = Number(syncMinutesText.trim())
       await onSave({
         llmConfig: {
           provider: llmProvider,
@@ -617,7 +624,9 @@ export function SettingsModal({
             SYNC_INTERVAL_MINUTES.min,
             Math.min(
               SYNC_INTERVAL_MINUTES.max,
-              Number(syncMinutes) || SYNC_INTERVAL_MINUTES.default
+              Number.isFinite(parsedMinutes) && parsedMinutes > 0
+                ? parsedMinutes
+                : SYNC_INTERVAL_MINUTES.default
             )
           ),
         },
@@ -1059,73 +1068,71 @@ export function SettingsModal({
               </HelpTip>
             </span>
             <div className="form-grid">
-              <div className="settings-split-grid">
-                <div>
-                  <label htmlFor="emb-provider-select" className="field-label">
-                    Embedding Provider
-                  </label>
+              <div>
+                <label htmlFor="emb-provider-select" className="field-label">
+                  Embedding Provider
+                </label>
+                <select
+                  id="emb-provider-select"
+                  className="select-input"
+                  value={
+                    embProvider === 'cheaperinference' ||
+                    embProvider === 'gemini' ||
+                    embProvider === 'openai'
+                      ? 'openrouter'
+                      : embProvider
+                  }
+                  onChange={(e) =>
+                    handleEmbProviderSelect(
+                      e.target.value as EmbeddingProviderType
+                    )
+                  }
+                >
+                  <option value="local">Local ONNX (Zero Key)</option>
+                  <option value="openrouter">
+                    OpenRouter / OpenAI-Compatible API
+                  </option>
+                  <option value="ollama">Local Ollama Embeddings</option>
+                </select>
+              </div>
+              <div>
+                <label htmlFor="emb-model-input" className="field-label">
+                  Embedding Model
+                </label>
+                {embProvider === 'local' ? (
                   <select
-                    id="emb-provider-select"
+                    id="emb-model-input"
                     className="select-input"
-                    value={
-                      embProvider === 'cheaperinference' ||
-                      embProvider === 'gemini' ||
-                      embProvider === 'openai'
-                        ? 'openrouter'
-                        : embProvider
-                    }
-                    onChange={(e) =>
-                      handleEmbProviderSelect(
-                        e.target.value as EmbeddingProviderType
-                      )
-                    }
+                    value={embModel}
+                    onChange={(e) => setEmbModel(e.target.value)}
                   >
-                    <option value="local">Local ONNX (Zero Key)</option>
-                    <option value="openrouter">
-                      OpenRouter / OpenAI-Compatible API
+                    <option value={DEFAULT_LOCAL_EMBEDDING_MODEL}>
+                      {DEFAULT_LOCAL_EMBEDDING_MODEL} (Default)
                     </option>
-                    <option value="ollama">Local Ollama Embeddings</option>
+                    {Array.from(
+                      new Set([
+                        ...savedModels,
+                        ...(embModel && embModel !== DEFAULT_LOCAL_EMBEDDING_MODEL
+                          ? [embModel]
+                          : []),
+                      ])
+                    )
+                      .filter((m) => m !== DEFAULT_LOCAL_EMBEDDING_MODEL)
+                      .map((m) => (
+                        <option key={m} value={m}>
+                          {m} (Verified)
+                        </option>
+                      ))}
                   </select>
-                </div>
-                <div>
-                  <label htmlFor="emb-model-input" className="field-label">
-                    Embedding Model
-                  </label>
-                  {embProvider === 'local' ? (
-                    <select
-                      id="emb-model-input"
-                      className="select-input"
-                      value={embModel}
-                      onChange={(e) => setEmbModel(e.target.value)}
-                    >
-                      <option value={DEFAULT_LOCAL_EMBEDDING_MODEL}>
-                        {DEFAULT_LOCAL_EMBEDDING_MODEL} (Default)
-                      </option>
-                      {Array.from(
-                        new Set([
-                          ...savedModels,
-                          ...(embModel && embModel !== DEFAULT_LOCAL_EMBEDDING_MODEL
-                            ? [embModel]
-                            : []),
-                        ])
-                      )
-                        .filter((m) => m !== DEFAULT_LOCAL_EMBEDDING_MODEL)
-                        .map((m) => (
-                          <option key={m} value={m}>
-                            {m} (Verified)
-                          </option>
-                        ))}
-                    </select>
-                  ) : (
-                    <input
-                      id="emb-model-input"
-                      className="text-input"
-                      placeholder="e.g., gemini-embedding-2 or qwen3-embedding-8b"
-                      value={embModel}
-                      onChange={(e) => setEmbModel(e.target.value)}
-                    />
-                  )}
-                </div>
+                ) : (
+                  <input
+                    id="emb-model-input"
+                    className="text-input"
+                    placeholder="e.g., gemini-embedding-2 or qwen3-embedding-8b"
+                    value={embModel}
+                    onChange={(e) => setEmbModel(e.target.value)}
+                  />
+                )}
               </div>
 
               <div
@@ -1367,8 +1374,8 @@ export function SettingsModal({
               min={SYNC_INTERVAL_MINUTES.min}
               max={SYNC_INTERVAL_MINUTES.max}
               className="text-input"
-              value={syncMinutes}
-              onChange={(e) => setSyncMinutes(Number(e.target.value))}
+              value={syncMinutesText}
+              onChange={(e) => setSyncMinutesText(e.target.value)}
             />
           </div>
 

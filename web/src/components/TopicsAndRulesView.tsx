@@ -1,5 +1,5 @@
 import { Check, Globe, Palette, Plus, ShieldAlert, SlidersHorizontal, Sparkles, Trash2 } from 'lucide-react'
-import { useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
   CONTENT_MIX_PRIMARY_SHARE,
   TOAST_DURATION_MS,
@@ -140,8 +140,31 @@ export function TopicsAndRulesView({
   const mutedCsv = mutedDraft ?? profile.mutedTerms.join(', ')
   const [savingRules, setSavingRules] = useState(false)
   const [busyTopicIds, setBusyTopicIds] = useState<Record<string, boolean>>({})
+  const [primaryShareDraftByTopic, setPrimaryShareDraftByTopic] = useState<
+    Record<string, number>
+  >({})
   const [savedBanner, setSavedBanner] = useState<string | null>(null)
   const [errorBanner, setErrorBanner] = useState<string | null>(null)
+  const bannerTimerRef = useRef<number | null>(null)
+
+  const flashSavedBanner = useCallback((msg: string) => {
+    if (bannerTimerRef.current !== null) {
+      window.clearTimeout(bannerTimerRef.current)
+    }
+    setSavedBanner(msg)
+    bannerTimerRef.current = window.setTimeout(() => {
+      setSavedBanner(null)
+      bannerTimerRef.current = null
+    }, TOAST_DURATION_MS)
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (bannerTimerRef.current !== null) {
+        window.clearTimeout(bannerTimerRef.current)
+      }
+    }
+  }, [])
 
   const handleToggleTopic = async (t: Topic) => {
     if (busyTopicIds[t.id]) return
@@ -186,10 +209,9 @@ export function TopicsAndRulesView({
         lens: nextLens,
         enabled: t.enabled,
       })
-      setSavedBanner(
+      flashSavedBanner(
         `Switched “${t.name}” to ${READER_LENS_META[nextLens].label} lens — sources & ranking updated.`
       )
-      setTimeout(() => setSavedBanner(null), TOAST_DURATION_MS)
     } catch (err) {
       setErrorBanner(
         err instanceof Error ? err.message : 'Could not update topic lens'
@@ -218,21 +240,44 @@ export function TopicsAndRulesView({
         contentMix: nextMix,
         enabled: t.enabled,
       })
-      setSavedBanner(
+      flashSavedBanner(
         `Updated Content Mix for “${t.name}” — feed slots & filters applied immediately.`
       )
-      setTimeout(() => setSavedBanner(null), TOAST_DURATION_MS)
     } catch (err) {
       setErrorBanner(
         err instanceof Error ? err.message : 'Could not update content mix'
       )
     } finally {
+      setPrimaryShareDraftByTopic((prev) => {
+        if (!(t.id in prev)) return prev
+        const next = { ...prev }
+        delete next[t.id]
+        return next
+      })
       setBusyTopicIds((prev) => {
         const next = { ...prev }
         delete next[t.id]
         return next
       })
     }
+  }
+
+  const commitPrimaryShareDraft = (t: Topic, resolvedMix: TopicContentMix) => {
+    const draftPct = primaryShareDraftByTopic[t.id]
+    if (draftPct === undefined) return
+    const currentPct = Math.round(resolvedMix.primaryShare * 100)
+    if (draftPct === currentPct) {
+      setPrimaryShareDraftByTopic((prev) => {
+        const next = { ...prev }
+        delete next[t.id]
+        return next
+      })
+      return
+    }
+    void handleUpdateContentMix(t, {
+      ...resolvedMix,
+      primaryShare: draftPct / 100,
+    })
   }
 
   const handleDeleteTopic = async (t: Topic) => {
@@ -257,6 +302,7 @@ export function TopicsAndRulesView({
 
   const handleAddTopic = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (savingTopic) return
     const trimmedName = name.trim()
     if (trimmedName.length < TOPIC_NAME_MIN_LENGTH) {
       setErrorBanner(
@@ -286,12 +332,11 @@ export function TopicsAndRulesView({
         CURATED_TOPIC_SWATCHES[(topics.length + 1) % CURATED_TOPIC_SWATCHES.length]
           .hex
       )
-      setSavedBanner(
+      flashSavedBanner(
         existingMatch
           ? `Updated existing topic “${existingMatch.name}” — feeds & ranking refreshed.`
           : 'Topic added — matching clean feeds & search streams updated.'
       )
-      setTimeout(() => setSavedBanner(null), TOAST_DURATION_MS)
     } catch (err) {
       setErrorBanner(
         err instanceof Error ? err.message : 'Could not add topic'
@@ -303,6 +348,7 @@ export function TopicsAndRulesView({
 
   const handleSaveNoiseRules = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (savingRules) return
     setSavingRules(true)
     setErrorBanner(null)
     try {
@@ -313,8 +359,7 @@ export function TopicsAndRulesView({
       await onSaveAntiInterests(antiText, terms)
       setAntiDraft(null)
       setMutedDraft(null)
-      setSavedBanner('Anti-interest & mute rules updated and scores recomputed.')
-      setTimeout(() => setSavedBanner(null), TOAST_DURATION_MS)
+      flashSavedBanner('Anti-interest & mute rules updated and scores recomputed.')
     } catch (err) {
       setErrorBanner(
         err instanceof Error ? err.message : 'Could not save mute rules'
@@ -475,14 +520,26 @@ export function TopicsAndRulesView({
           <h2 className="section-heading">Your Topics ({topics.length})</h2>
         </div>
 
+        {topics.length === 0 && (
+          <div className="panel-card" style={{ textAlign: 'center', padding: '24px 18px' }}>
+            <div style={{ fontWeight: 600, marginBottom: 4 }}>No interest topics yet</div>
+            <p className="section-subcopy" style={{ margin: 0 }}>
+              Add your first topic above or use &ldquo;Build with AI&rdquo; to craft a focused profile.
+            </p>
+          </div>
+        )}
+
         {topics.map((t) => {
           const activeHex = getTopicHex(t.name, t.color)
           const pickerOpen = editingColorTopicId === t.id
           const mixOpen = editingMixTopicId === t.id
           const currentLens: ReaderLens = t.lens ?? 'auto'
           const resolvedMix = normalizeContentMix(t.contentMix)
-          const primaryPct = Math.round(resolvedMix.primaryShare * 100)
+          const primaryPct =
+            primaryShareDraftByTopic[t.id] ??
+            Math.round(resolvedMix.primaryShare * 100)
           const secondaryPct = 100 - primaryPct
+          const isBusy = Boolean(busyTopicIds[t.id])
           return (
             <article
               key={t.id}
@@ -510,15 +567,15 @@ export function TopicsAndRulesView({
                   <button
                     type="button"
                     className="btn btn-sm"
-                    disabled={Boolean(busyTopicIds[t.id])}
+                    disabled={isBusy}
                     onClick={() => void handleToggleTopic(t)}
                   >
-                    {t.enabled ? 'Pause' : 'Enable'}
+                    {isBusy ? 'Updating…' : t.enabled ? 'Pause' : 'Enable'}
                   </button>
                   <button
                     type="button"
                     className="icon-btn danger"
-                    disabled={Boolean(busyTopicIds[t.id])}
+                    disabled={isBusy}
                     onClick={() => void handleDeleteTopic(t)}
                     title="Delete topic"
                     aria-label={`Delete ${t.name}`}
@@ -547,7 +604,7 @@ export function TopicsAndRulesView({
                   className="lens-select-inline"
                   aria-label={`Signal lens for ${t.name}`}
                   value={currentLens}
-                  disabled={Boolean(busyTopicIds[t.id])}
+                  disabled={isBusy}
                   title={`${READER_LENS_META[currentLens].label} lens — Prioritizes: ${READER_LENS_META[currentLens].prioritizes} Discounts: ${READER_LENS_META[currentLens].discounts}`}
                   onChange={(e) =>
                     void handleChangeLens(t, e.target.value as ReaderLens)
@@ -565,8 +622,13 @@ export function TopicsAndRulesView({
                     <button
                       type="button"
                       className="btn btn-ghost btn-sm"
+                      disabled={!t.enabled}
                       onClick={() => onScoutTopic(t.id)}
-                      title="Use live web search (LLM API) to scout profound primary blogs, labs, critics, and feeds for this topic"
+                      title={
+                        t.enabled
+                          ? 'Use live web search (LLM API) to scout profound primary blogs, labs, critics, and feeds for this topic'
+                          : 'Enable this topic first to scout sources for it'
+                      }
                     >
                       <Globe size={14} />
                       <span>Scout</span>
@@ -626,7 +688,7 @@ export function TopicsAndRulesView({
                         className="lens-select-inline"
                         aria-label={`Primary content type for ${t.name}`}
                         value={resolvedMix.primaryKind ?? 'none'}
-                        disabled={Boolean(busyTopicIds[t.id])}
+                        disabled={isBusy}
                         onChange={(e) => {
                           const val = e.target.value
                           const nextPrimary =
@@ -672,12 +734,22 @@ export function TopicsAndRulesView({
                           max={CONTENT_MIX_PRIMARY_SHARE.max * 100}
                           step={CONTENT_MIX_PRIMARY_SHARE.stepPercent}
                           value={primaryPct}
-                          disabled={Boolean(busyTopicIds[t.id])}
-                          onChange={(e) =>
-                            void handleUpdateContentMix(t, {
-                              ...resolvedMix,
-                              primaryShare: Number(e.target.value) / 100,
-                            })
+                          aria-label={`Primary share percentage for ${t.name}`}
+                          onChange={(e) => {
+                            const val = Number(e.target.value)
+                            setPrimaryShareDraftByTopic((prev) => ({
+                              ...prev,
+                              [t.id]: val,
+                            }))
+                          }}
+                          onPointerUp={() =>
+                            commitPrimaryShareDraft(t, resolvedMix)
+                          }
+                          onKeyUp={() =>
+                            commitPrimaryShareDraft(t, resolvedMix)
+                          }
+                          onBlur={() =>
+                            commitPrimaryShareDraft(t, resolvedMix)
                           }
                           style={{ width: 110 }}
                         />
@@ -698,7 +770,7 @@ export function TopicsAndRulesView({
                             isEnabled ? 'enabled' : ''
                           } ${isPrimary ? 'primary' : ''}`}
                           disabled={
-                            Boolean(busyTopicIds[t.id]) ||
+                            isBusy ||
                             (isEnabled && resolvedMix.enabledKinds.length === 1)
                           }
                           title={`${meta.label}: ${meta.description}${

@@ -196,15 +196,11 @@ export async function fetchHackerNewsSource(
         .split(/\s+OR\s+/i)
         .map((s) => s.trim())
         .filter(Boolean)
-      const firstWords = parts[0]?.split(/\s+/).filter(Boolean) ?? []
       const optionalList = parts.flatMap((p) =>
         p.replace(/"/g, '').split(/\s+/).filter(Boolean)
       )
       const cleanQuery = parts.join(' ')
-      const optionalParam =
-        firstWords.length > 1
-          ? optionalList.slice(1).join(',')
-          : optionalList.join(',')
+      const optionalParam = optionalList.join(',')
       endpoint = `https://hn.algolia.com/api/v1/search?query=${encodeURIComponent(
         cleanQuery
       )}&optionalWords=${encodeURIComponent(
@@ -342,8 +338,17 @@ export async function fetchRedditSource(
 
       const permalink = `https://www.reddit.com${String(post.permalink ?? '')}`
       const isSelf = Boolean(post.is_self)
-      const externalUrl =
-        !isSelf && post.url ? String(post.url) : permalink
+      let externalUrl = permalink
+      if (!isSelf && post.url) {
+        try {
+          const resolved = new URL(String(post.url), 'https://www.reddit.com')
+          if (resolved.protocol === 'http:' || resolved.protocol === 'https:') {
+            externalUrl = resolved.toString()
+          }
+        } catch {
+          externalUrl = permalink
+        }
+      }
 
       items.push({
         externalId: `t3_${id}`,
@@ -580,6 +585,51 @@ export function extractVenueFromText(
   }
 }
 
+const KNOWN_DOTLESS_ARXIV_ARCHIVES = new Set([
+  'quant-ph',
+  'hep-th',
+  'hep-ph',
+  'hep-ex',
+  'hep-lat',
+  'gr-qc',
+  'nucl-th',
+  'nucl-ex',
+  'math-ph',
+  'astro-ph',
+  'cond-mat',
+  'nlin',
+  'physics',
+  'math',
+  'cs',
+  'stat',
+  'econ',
+  'eess',
+  'q-bio',
+  'q-fin',
+])
+
+const DOTTED_ARXIV_CAT_RE = /^[a-z-]+\.[A-Za-z-]+$/
+
+export function isPureArxivCategoryList(rawQuery: string): boolean {
+  const q = rawQuery.trim()
+  if (!q) return false
+  if (/\b(?:AND|OR|NOT)\b/.test(q)) return false
+  if (/\b(?:ti|abs|au|all|co|jr|rn):/i.test(q)) return false
+  const parts = q
+    .split(',')
+    .map((p) => p.trim())
+    .filter(Boolean)
+  if (parts.length === 0) return false
+  return parts.every((part) => {
+    const hasCatPrefix = /^cat:/i.test(part)
+    const token = part.replace(/^cat:/i, '').trim()
+    if (!token) return false
+    if (DOTTED_ARXIV_CAT_RE.test(token)) return true
+    if (KNOWN_DOTLESS_ARXIV_ARCHIVES.has(token.toLowerCase())) return true
+    return hasCatPrefix && /^[a-z-]+$/i.test(token)
+  })
+}
+
 // 6. ArXiv General Scientific Preprints (Category RSS feeds & structured search across any discipline)
 export async function fetchArxivSource(
   source: Source
@@ -595,15 +645,14 @@ export async function fetchArxivSource(
     return { items: [] }
   }
 
-  // 6a. Pure dotted category list fast CDN shortcut (e.g. cs.DC,cs.DB)
-  const isPureCategoryList =
-    /^(?:cat:)?[a-z-]+\.[A-Z]{2}(?:\s*,\s*(?:cat:)?[a-z-]+\.[A-Z]{2})*$/.test(q)
+  // 6a. Pure category/archive list fast CDN shortcut (e.g. cs.DC,cs.DB, quant-ph, physics.soc-ph)
+  const isPureCategoryList = isPureArxivCategoryList(q)
 
   if (isPureCategoryList) {
-    const catMatches = Array.from(
-      q.matchAll(/\b([a-z-]+\.[A-Z]{2})\b/g),
-      (m) => m[1]
-    )
+    const catMatches = q
+      .split(',')
+      .map((part) => part.trim().replace(/^cat:/i, '').trim())
+      .filter(Boolean)
     const combined: RawFetchedItem[] = []
     const catResults = await Promise.allSettled(
       catMatches.slice(0, MAX_ARXIV_CATEGORIES).map(async (cat) => {

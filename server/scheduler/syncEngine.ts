@@ -8,8 +8,8 @@ import { generateBriefingEdition } from '../llm/adapter.ts'
 import { ingestSourceItems } from '../pipeline/clusterer.ts'
 import { runAutonomousDiscovery } from '../pipeline/discovery.ts'
 import {
-  recomputeAllClusterScores,
   runCrossEncoderBackgroundPass,
+  scheduleRecomputeClusterScores,
 } from '../pipeline/ranker.ts'
 import { backfillMissingSnippets } from '../reader/extractor.ts'
 
@@ -37,6 +37,11 @@ export class SyncEngine {
   private lastScheduledSlot: string | null = null
   private lastHeartbeatMs = 0
   private lastDiscoveryMs = 0
+  private pendingFullSync = false
+  private pendingStaged = true
+  private pendingForceBriefing = false
+  private pendingRunDiscovery = false
+  private readonly pendingSourceIds = new Set<string>()
 
   constructor(appDb: AppDatabase) {
     this.appDb = appDb
@@ -71,7 +76,7 @@ export class SyncEngine {
         })
       } else {
         // Ensure existing clusters are semantically scored on boot, then run Cross-Encoder in background
-        void recomputeAllClusterScores(this.appDb)
+        void scheduleRecomputeClusterScores(this.appDb)
           .then(() =>
             runCrossEncoderBackgroundPass(this.appDb, CROSS_ENCODER_BG_MAX_PAIRS)
           )
@@ -83,7 +88,9 @@ export class SyncEngine {
 
     // Fast background loop while app is open
     this.timer = setInterval(() => {
-      void this.tick()
+      void this.tick().catch((err) => {
+        console.error('[Wirecut] Background scheduler tick error:', err)
+      })
     }, SCHEDULER_TICK_MS)
   }
 
@@ -92,6 +99,8 @@ export class SyncEngine {
       clearInterval(this.timer)
       this.timer = null
     }
+    this.pendingFullSync = false
+    this.pendingSourceIds.clear()
   }
 
   private async tick(): Promise<void> {
@@ -99,47 +108,56 @@ export class SyncEngine {
     // Only run background collection & discovery while the application UI is actively open
     if (!this.isUserSessionActive()) return
 
-    const profile = this.appDb.getProfile()
-    if (!profile.onboardingCompleted) return
-    const intervalMin = Math.max(
-      SYNC_INTERVAL_MINUTES.min,
-      profile.briefingSchedule?.syncIntervalMinutes ||
-        SYNC_INTERVAL_MINUTES.default
-    )
-    const lastSyncMs = profile.lastSyncAt
-      ? new Date(profile.lastSyncAt).getTime()
-      : 0
+    try {
+      const profile = this.appDb.getProfile()
+      if (!profile.onboardingCompleted) return
+      const intervalMin = Math.max(
+        SYNC_INTERVAL_MINUTES.min,
+        profile.briefingSchedule?.syncIntervalMinutes ||
+          SYNC_INTERVAL_MINUTES.default
+      )
+      const lastSyncMs = profile.lastSyncAt
+        ? new Date(profile.lastSyncAt).getTime()
+        : 0
 
-    const now = new Date()
-    const localDate = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(
-      2,
-      '0'
-    )}-${String(now.getDate()).padStart(2, '0')}`
-    const hhmm = `${String(now.getHours()).padStart(2, '0')}:${String(
-      now.getMinutes()
-    ).padStart(2, '0')}`
-    const slotKey = `${localDate}-${hhmm}`
-    const shouldGenerateScheduledBriefing =
-      (profile.briefingSchedule?.briefingTimes ?? []).includes(hhmm) &&
-      this.lastScheduledSlot !== slotKey
+      const now = new Date()
+      const localDate = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(
+        2,
+        '0'
+      )}-${String(now.getDate()).padStart(2, '0')}`
+      const hhmm = `${String(now.getHours()).padStart(2, '0')}:${String(
+        now.getMinutes()
+      ).padStart(2, '0')}`
+      const slotKey = `${localDate}-${hhmm}`
+      const shouldGenerateScheduledBriefing =
+        (profile.briefingSchedule?.briefingTimes ?? []).includes(hhmm) &&
+        this.lastScheduledSlot !== slotKey
 
-    if (shouldGenerateScheduledBriefing) {
-      this.lastScheduledSlot = slotKey
-      await this.runSync({
-        staged: true,
-        runDiscovery: true,
-        forceBriefing: true,
-      })
-      return
-    }
+      if (shouldGenerateScheduledBriefing) {
+        this.lastScheduledSlot = slotKey
+        await this.runSync({
+          staged: true,
+          runDiscovery: true,
+          forceBriefing: true,
+        })
+        return
+      }
 
-    if (Date.now() - lastSyncMs >= intervalMin * 60 * 1000) {
-      await this.runSync({
-        staged: true,
-        runDiscovery: true,
-      })
-    } else if (Date.now() - this.lastDiscoveryMs >= DISCOVERY_TRICKLE_INTERVAL_MS) {
-      await this.runBackgroundDiscoveryPass()
+      if (Date.now() - lastSyncMs >= intervalMin * 60 * 1000) {
+        await this.runSync({
+          staged: true,
+          runDiscovery: true,
+        })
+      } else if (
+        Date.now() - this.lastDiscoveryMs >= DISCOVERY_TRICKLE_INTERVAL_MS
+      ) {
+        await this.runBackgroundDiscoveryPass()
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      if (!msg.includes('database is not open')) {
+        console.error('[Wirecut] Scheduler tick failed:', err)
+      }
     }
   }
 
@@ -153,12 +171,42 @@ export class SyncEngine {
       })
       if (disc.addedSources.length > 0) {
         await this.fetchSourcesList(disc.addedSources, true)
-        await recomputeAllClusterScores(this.appDb)
+        await scheduleRecomputeClusterScores(this.appDb)
       }
       return disc.addedSources.length
     } finally {
       this.appDb.syncInProgress = false
+      this.drainPendingSync()
     }
+  }
+
+  private drainPendingSync(): void {
+    if (this.appDb.syncInProgress) return
+    if (!this.pendingFullSync && this.pendingSourceIds.size === 0) return
+
+    const runFull = this.pendingFullSync
+    const ids = Array.from(this.pendingSourceIds)
+    const staged = this.pendingStaged
+    const forceBriefing = this.pendingForceBriefing
+    const runDiscovery = this.pendingRunDiscovery
+
+    this.pendingFullSync = false
+    this.pendingStaged = true
+    this.pendingForceBriefing = false
+    this.pendingRunDiscovery = false
+    this.pendingSourceIds.clear()
+
+    void this.runSync({
+      sourceIds: runFull ? undefined : ids,
+      staged,
+      forceBriefing,
+      runDiscovery,
+    }).catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err)
+      if (!msg.includes('database is not open')) {
+        console.error('[Wirecut] Queued follow-up sync error:', err)
+      }
+    })
   }
 
   private async fetchSourcesList(
@@ -221,6 +269,15 @@ export class SyncEngine {
     } = {}
   ): Promise<SyncRunSummary> {
     if (this.appDb.syncInProgress) {
+      // Queue follow-up sync so user-added sources, scout applies, and manual syncs never silently no-op
+      if (opts.sourceIds && opts.sourceIds.length > 0) {
+        for (const id of opts.sourceIds) this.pendingSourceIds.add(id)
+      } else {
+        this.pendingFullSync = true
+      }
+      if (opts.staged === false) this.pendingStaged = false
+      if (opts.forceBriefing) this.pendingForceBriefing = true
+      if (opts.runDiscovery) this.pendingRunDiscovery = true
       return {
         sourcesChecked: 0,
         sourcesSucceeded: 0,
@@ -243,7 +300,7 @@ export class SyncEngine {
         : allFetchable
 
       const firstPass = await this.fetchSourcesList(sources, staged)
-      let clustersRanked = await recomputeAllClusterScores(this.appDb)
+      let clustersRanked = await scheduleRecomputeClusterScores(this.appDb)
 
       let discoveredSources = 0
       if (opts.runDiscovery) {
@@ -259,7 +316,7 @@ export class SyncEngine {
           )
           firstPass.sourcesSucceeded += secondPass.sourcesSucceeded
           firstPass.newItems += secondPass.newItems
-          clustersRanked = await recomputeAllClusterScores(this.appDb)
+          clustersRanked = await scheduleRecomputeClusterScores(this.appDb)
         }
       }
 
@@ -268,7 +325,7 @@ export class SyncEngine {
         SNIPPET_BACKFILL_BATCH
       ).catch(() => 0)
       if (backfilled > 0) {
-        clustersRanked = await recomputeAllClusterScores(this.appDb)
+        clustersRanked = await scheduleRecomputeClusterScores(this.appDb)
       }
 
       this.appDb.updateProfile({ lastSyncAt: new Date().toISOString() })
@@ -282,7 +339,10 @@ export class SyncEngine {
           COLD_START_CE_TOTAL_CAP
         ).catch(() => null)
       }
-      void runCrossEncoderBackgroundPass(this.appDb, CROSS_ENCODER_BG_MAX_PAIRS)
+      void runCrossEncoderBackgroundPass(
+        this.appDb,
+        CROSS_ENCODER_BG_MAX_PAIRS
+      ).catch(() => null)
 
       let briefingGenerated = false
       const hasBriefing = Boolean(this.appDb.getLatestBriefing())
@@ -290,7 +350,7 @@ export class SyncEngine {
         opts.forceBriefing ||
         (!staged && opts.generateBriefingIfEmpty && !hasBriefing && clustersRanked > 0)
       ) {
-        await generateBriefingEdition(this.appDb)
+        await generateBriefingEdition(this.appDb, { includeStaged: staged })
         briefingGenerated = true
       }
 
@@ -305,6 +365,7 @@ export class SyncEngine {
       }
     } finally {
       this.appDb.syncInProgress = false
+      this.drainPendingSync()
     }
   }
 }

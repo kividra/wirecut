@@ -84,10 +84,16 @@ function readText(val: unknown): string {
 }
 
 function resolveUrlMaybe(href: string, baseUrl: string): string {
+  const trimmed = href.trim()
+  if (!trimmed) return ''
   try {
-    return new URL(href, baseUrl).toString()
+    const resolved = new URL(trimmed, baseUrl)
+    if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') {
+      return ''
+    }
+    return resolved.toString()
   } catch {
-    return href
+    return ''
   }
 }
 

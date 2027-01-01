@@ -35,12 +35,20 @@ export function LlmModelSelector({
     statusNote: string | null
   } | null>(null)
   const [loading, setLoading] = useState(false)
+  const [autoFetchDoneProvider, setAutoFetchDoneProvider] =
+    useState<LlmProviderType | null>(null)
   const reqSeqRef = useRef(0)
 
   const activeFetched = fetched?.provider === provider ? fetched : null
   const models = useMemo(() => activeFetched?.models ?? [], [activeFetched])
   const source = activeFetched?.source ?? 'preset'
   const statusNote = activeFetched?.statusNote ?? null
+  const isBusy =
+    loading ||
+    (autoFetch &&
+      provider !== 'none' &&
+      activeFetched === null &&
+      autoFetchDoneProvider !== provider)
 
   const fetchLiveModels = useCallback(async () => {
     if (provider === 'none') return
@@ -107,6 +115,11 @@ export function LlmModelSelector({
       .catch(() => {
         // Non-fatal: user can always type any model ID directly
       })
+      .finally(() => {
+        if (!cancelled && seq === reqSeqRef.current) {
+          setAutoFetchDoneProvider(provider)
+        }
+      })
     return () => {
       cancelled = true
     }
@@ -144,20 +157,20 @@ export function LlmModelSelector({
               id={`${idPrefix}-fetch-btn`}
               type="button"
               className="btn btn-ghost btn-sm"
-              disabled={disabled || loading}
+              disabled={disabled || isBusy}
               onClick={() => void fetchLiveModels()}
               title="Query your provider API for live available models"
               style={{ padding: '2px 8px', fontSize: '0.73rem' }}
             >
-              <RefreshCw size={11} className={loading ? 'spin' : undefined} />
-              <span>{loading ? 'Loading…' : 'Fetch Models'}</span>
+              <RefreshCw size={11} className={isBusy ? 'spin' : undefined} />
+              <span>{isBusy ? 'Loading…' : 'Fetch Models'}</span>
             </button>
           )}
         </div>
       </div>
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-        {models.length > 1 && (
+        {models.length > 0 && (
           <select
             id={`${idPrefix}-select`}
             className="select-input"
