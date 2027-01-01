@@ -4,7 +4,11 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import {
   ADAPTIVE_GATE_Z,
+  BRIEFING_ITEMS,
+  DEFAULT_LLM_MODELS,
   IMPRESSION_BATCH_MAX,
+  IMPRESSION_FATIGUE_MIN_VIEWS,
+  POSITIVE_TASTE_HISTORY_LIMIT,
   READING_WPM,
   SOURCE_TRUST,
   SYNC_INTERVAL_MINUTES,
@@ -52,6 +56,58 @@ import {
   STARTER_TOPICS,
 } from './catalog.ts'
 
+const SQLITE_BUSY_TIMEOUT_MS = 5000
+const LEGACY_GATE_MIGRATION = {
+  minOldCosine: 0.2,
+  maxOldCosine: 0.6,
+  defaultOldCosine: 0.34,
+  cosineToZScale: 5,
+  defaultEps: 1e-4,
+} as const
+const CATALOG_PROVISIONING = {
+  facetOverlapWeight: 3,
+  narrowResearchCap: 5,
+  minLinkedBeforeFallback: 2,
+  fallbackMaxTerms: 3,
+} as const
+const DEFAULT_IMPRESSION_COOLDOWN_MINUTES = 10
+const DEFAULT_CLUSTER_QUERY_LIMIT = 60
+const DEFAULT_PROBED_DOMAIN_TTL_DAYS = 7
+const MS_PER_DAY = 24 * 3600 * 1000
+const MS_PER_MINUTE = 60 * 1000
+const SCORE_PRECISION_DECIMALS = 4
+const FINAL_SCORE_DECIMALS = 2
+const SOURCE_LIFECYCLE = {
+  zeroEngagementMinItems: 25,
+  zeroEngagementDecayStep: 0.04,
+  zeroEngagementTrustFloor: 0.15,
+  errorStreakDecayLimit: 4,
+  errorDecayTrustCap: 0.2,
+  promotionMinPositiveSignals: 2,
+  minActiveTrust: 0.05,
+  maxTrust: 1.0,
+} as const
+const TRUST_DELTA = {
+  open: 0.015,
+  save: 0.06,
+  upvote: 0.08,
+  downvote: 0.12,
+} as const
+const TOPIC_WEIGHT_DELTA = {
+  upvote: 0.04,
+  downvote: 0.03,
+} as const
+const SCOUT_FEEDBACK_LIMITS = {
+  positiveScan: 40,
+  positiveMax: 15,
+  negativeMax: 10,
+  titleMaxChars: 140,
+} as const
+const EXTRACT_KEYWORD_MIN_CHARS = 3
+const EXTRACT_KEYWORD_MAX_COUNT = 14
+const FTS_TOKEN_MIN_CHARS = 2
+const FTS_MAX_TOKENS = 10
+
 export class AppDatabase {
   public readonly db: DatabaseSync
   public syncInProgress = false
@@ -77,7 +133,7 @@ export class AppDatabase {
       PRAGMA journal_mode = WAL;
       PRAGMA foreign_keys = ON;
       PRAGMA synchronous = NORMAL;
-      PRAGMA busy_timeout = 5000;
+      PRAGMA busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS};
     `)
     this.migrate()
     this.transaction(() => {
@@ -127,7 +183,7 @@ export class AppDatabase {
         name TEXT NOT NULL,
         description TEXT NOT NULL,
         keywords_json TEXT NOT NULL DEFAULT '[]',
-        weight REAL NOT NULL DEFAULT 1.0,
+        weight REAL NOT NULL DEFAULT ${TOPIC_WEIGHT.default},
         enabled INTEGER NOT NULL DEFAULT 1,
         created_at TEXT NOT NULL
       );
@@ -269,7 +325,11 @@ export class AppDatabase {
     `)
 
     this.ensureColumn('profile', 'embedding_config_json', "TEXT NOT NULL DEFAULT '{}'")
-    this.ensureColumn('topics', 'adaptive_threshold', 'REAL NOT NULL DEFAULT 0')
+    this.ensureColumn(
+      'topics',
+      'adaptive_threshold',
+      `REAL NOT NULL DEFAULT ${ADAPTIVE_GATE_Z.default}`
+    )
     this.ensureColumn('topics', 'color', 'TEXT')
     this.ensureColumn('topics', 'lens', "TEXT NOT NULL DEFAULT 'auto'")
     this.ensureColumn('topics', 'content_mix_json', 'TEXT')
@@ -301,17 +361,26 @@ export class AppDatabase {
     this.transaction(() => {
       for (const r of rows) {
         const old = Number(r.adaptive_threshold)
-        // Map legacy MiniLM cosine thresholds [0.20, 0.60] (default 0.34) into z-offset [-1.5, 1.5]
+        // Map legacy MiniLM cosine thresholds into z-offset [ADAPTIVE_GATE_Z.min, ADAPTIVE_GATE_Z.max]
         let nextZ: number = ADAPTIVE_GATE_Z.default
-        if (Number.isFinite(old) && old >= 0.2 && old <= 0.6) {
+        if (
+          Number.isFinite(old) &&
+          old >= LEGACY_GATE_MIGRATION.minOldCosine &&
+          old <= LEGACY_GATE_MIGRATION.maxOldCosine
+        ) {
           nextZ =
-            Math.abs(old - 0.34) < 1e-4
-              ? 0
+            Math.abs(old - LEGACY_GATE_MIGRATION.defaultOldCosine) <
+            LEGACY_GATE_MIGRATION.defaultEps
+              ? ADAPTIVE_GATE_Z.default
               : Number(
                   Math.max(
                     ADAPTIVE_GATE_Z.min,
-                    Math.min(ADAPTIVE_GATE_Z.max, (old - 0.34) * 5)
-                  ).toFixed(4)
+                    Math.min(
+                      ADAPTIVE_GATE_Z.max,
+                      (old - LEGACY_GATE_MIGRATION.defaultOldCosine) *
+                        LEGACY_GATE_MIGRATION.cosineToZScale
+                    )
+                  ).toFixed(SCORE_PRECISION_DECIMALS)
                 )
         }
         upd.run(nextZ, r.id)
@@ -384,7 +453,7 @@ export class AppDatabase {
   /**
    * Idempotent upgrade migration for existing user databases:
    * - Ensures every enabled narrow research topic has its compiled facet-targeted
-   *   ArXiv, Hugging Face Daily Papers, and HN paper-discussion sources provisioned.
+   *   ArXiv and HN topic-discussion sources provisioned.
    * - Mutes legacy unpinned, unengaged broad firehose catalog sources attached to
    *   narrow research topics so they stop drowning out focused research papers.
    */
@@ -539,7 +608,7 @@ export class AppDatabase {
           JSON.stringify({
             syncIntervalMinutes: SYNC_INTERVAL_MINUTES.default,
             briefingTimes: ['08:00', '18:00'],
-            maxBriefingItems: 12,
+            maxBriefingItems: BRIEFING_ITEMS.default,
           }),
           JSON.stringify(envProvider),
           JSON.stringify({
@@ -593,34 +662,34 @@ export class AppDatabase {
       return {
         provider: 'gemini',
         apiKey: process.env.GEMINI_API_KEY,
-        model: process.env.GEMINI_MODEL ?? 'gemini-flash-latest',
+        model: process.env.GEMINI_MODEL ?? DEFAULT_LLM_MODELS.gemini,
       }
     }
     if (process.env.OPENAI_API_KEY) {
       return {
         provider: 'openai',
         apiKey: process.env.OPENAI_API_KEY,
-        model: process.env.OPENAI_MODEL ?? 'gpt-4o-mini',
+        model: process.env.OPENAI_MODEL ?? DEFAULT_LLM_MODELS.openai,
       }
     }
     if (process.env.ANTHROPIC_API_KEY) {
       return {
         provider: 'anthropic',
         apiKey: process.env.ANTHROPIC_API_KEY,
-        model: process.env.ANTHROPIC_MODEL ?? 'claude-3-5-haiku-latest',
+        model: process.env.ANTHROPIC_MODEL ?? DEFAULT_LLM_MODELS.anthropic,
       }
     }
     if (process.env.OPENROUTER_API_KEY) {
       return {
         provider: 'openrouter',
         apiKey: process.env.OPENROUTER_API_KEY,
-        model: process.env.OPENROUTER_MODEL ?? 'google/gemini-2.5-flash',
+        model: process.env.OPENROUTER_MODEL ?? DEFAULT_LLM_MODELS.openrouter,
       }
     }
     return {
       provider: 'none',
       apiKey: '',
-      model: 'gemini-flash-latest',
+      model: DEFAULT_LLM_MODELS.gemini,
       baseUrl: '',
     }
   }
@@ -688,7 +757,7 @@ export class AppDatabase {
       return this.getSourceById(id)
     }
 
-    // 1. Provision high-precision compiled sources per topic (ArXiv facet queries, HF Daily Papers, HN discussions)
+    // 1. Provision high-precision compiled sources per topic (ArXiv facet queries, HN topic discussions)
     for (const topic of activeTopics) {
       const compiled = compiledByTopic.get(topic.id)!
       for (const spec of compiled.synthesizedSources) {
@@ -752,7 +821,7 @@ export class AppDatabase {
         }
 
         const score =
-          facetOverlap * 3 +
+          facetOverlap * CATALOG_PROVISIONING.facetOverlapWeight +
           broadOverlap +
           (compiled.intent === 'research' && entry.research ? 1 : 0)
 
@@ -780,7 +849,7 @@ export class AppDatabase {
     for (const candidate of catalogCandidates) {
       if (candidate.narrowResearch) {
         const count = narrowCatalogCounts.get(candidate.bestTopic.id) ?? 0
-        if (count >= 5) continue
+        if (count >= CATALOG_PROVISIONING.narrowResearchCap) continue
         narrowCatalogCounts.set(candidate.bestTopic.id, count + 1)
       }
 
@@ -799,7 +868,7 @@ export class AppDatabase {
       if (added) created.push(added)
     }
 
-    // 3. Fallback HN Algolia search query for topics that still have fewer than 2 linked sources
+    // 3. Fallback HN Algolia search query for topics with fewer than minLinkedBeforeFallback sources
     for (const topic of activeTopics) {
       const linkedCount = (
         this.db
@@ -807,7 +876,7 @@ export class AppDatabase {
           .get(topic.id) as { c: number }
       ).c
 
-      if (linkedCount < 2) {
+      if (linkedCount < CATALOG_PROVISIONING.minLinkedBeforeFallback) {
         const hasTopicHn = this.db
           .prepare(
             "SELECT id FROM sources WHERE topic_id = ? AND connector_type = 'hackernews' LIMIT 1"
@@ -819,11 +888,13 @@ export class AppDatabase {
         const topTerms =
           compiled.facets.length > 0
             ? compiled.facets
-                .slice(0, 3)
+                .slice(0, CATALOG_PROVISIONING.fallbackMaxTerms)
                 .map((f) => f.canonical)
                 .join(' OR ')
             : topic.keywords.length > 0
-            ? topic.keywords.slice(0, 3).join(' OR ')
+            ? topic.keywords
+                .slice(0, CATALOG_PROVISIONING.fallbackMaxTerms)
+                .join(' OR ')
             : topic.name
         const query = `search:${topTerms}`
         const added = insertSourceIfNew({
@@ -897,7 +968,7 @@ export class AppDatabase {
    */
   public recordImpressions(
     clusterIds: string[],
-    cooldownMinutes = 10
+    cooldownMinutes = DEFAULT_IMPRESSION_COOLDOWN_MINUTES
   ): { incremented: number; fatigued: number } {
     const unique = Array.from(
       new Set(clusterIds.map((id) => id.trim()).filter(Boolean))
@@ -907,7 +978,7 @@ export class AppDatabase {
     const nowMs = Date.now()
     const nowIso = new Date(nowMs).toISOString()
     const cutoffIso = new Date(
-      nowMs - Math.max(0, cooldownMinutes) * 60 * 1000
+      nowMs - Math.max(0, cooldownMinutes) * MS_PER_MINUTE
     ).toISOString()
 
     let incremented = 0
@@ -946,7 +1017,7 @@ export class AppDatabase {
         const nextCount = Number(row.impressions_count ?? 0) + 1
         updateStmt.run(nextCount, nowIso, id)
         incremented += 1
-        if (nextCount >= 2) fatigued += 1
+        if (nextCount >= IMPRESSION_FATIGUE_MIN_VIEWS) fatigued += 1
       }
     })
 
@@ -982,7 +1053,9 @@ export class AppDatabase {
    * Returns explicit positive feedback entries (upvoted or saved) with topic ID
    * and interaction timestamp for recency-weighted multi-interest taste clustering.
    */
-  public getPositiveFeedbackEntries(limit = 200): Array<{
+  public getPositiveFeedbackEntries(
+    limit = POSITIVE_TASTE_HISTORY_LIMIT
+  ): Array<{
     id: string
     primaryTopicId: string | null
     interactionAt: string | null
@@ -1206,7 +1279,7 @@ export class AppDatabase {
             cleanName,
             cleanDesc,
             JSON.stringify(keywords),
-            input.weight ?? 1.0,
+            input.weight ?? TOPIC_WEIGHT.default,
             nextColor,
             nextLens,
             nextContentMixJson,
@@ -1648,22 +1721,28 @@ export class AppDatabase {
       // Gentle auto-decay on trial sources that repeatedly produce zero engagement
       if (
         status === 'trial' &&
-        stats.itemsFetched >= 25 &&
+        stats.itemsFetched >= SOURCE_LIFECYCLE.zeroEngagementMinItems &&
         stats.upvotes === 0 &&
         stats.saves === 0 &&
         stats.opens === 0
       ) {
-        trust = Math.max(0.15, trust - 0.04)
-        if (trust < 0.25) {
+        trust = Math.max(
+          SOURCE_LIFECYCLE.zeroEngagementTrustFloor,
+          trust - SOURCE_LIFECYCLE.zeroEngagementDecayStep
+        )
+        if (trust < SOURCE_TRUST.decayCutoff) {
           status = 'decayed'
         }
       }
     } else {
       errorStreak += 1
       stats.lastError = result.error ?? 'Fetch failed'
-      if (status === 'trial' && errorStreak >= 4) {
+      if (
+        status === 'trial' &&
+        errorStreak >= SOURCE_LIFECYCLE.errorStreakDecayLimit
+      ) {
         status = 'decayed'
-        trust = Math.min(trust, 0.2)
+        trust = Math.min(trust, SOURCE_LIFECYCLE.errorDecayTrustCap)
       }
     }
 
@@ -1685,7 +1764,7 @@ export class AppDatabase {
         new Date().toISOString(),
         errorStreak,
         status,
-        Number(trust.toFixed(4)),
+        Number(trust.toFixed(SCORE_PRECISION_DECIMALS)),
         JSON.stringify(stats),
         id
       )
@@ -1797,7 +1876,7 @@ export class AppDatabase {
       orderClause = 'bm25(clusters_fts) ASC, c.final_score DESC'
     }
 
-    const limit = opts.limit ?? 60
+    const limit = opts.limit ?? DEFAULT_CLUSTER_QUERY_LIMIT
     const offset = opts.offset ?? 0
 
     const sql = `
@@ -2023,7 +2102,7 @@ export class AppDatabase {
         if (prevFeedback === -1 && nextFeedback === 0) {
           // Immediately restore learned tier1_score & visibility when undoing a downvote
           const restoredFinal = Number(
-            Math.max(0, current.tier1Score).toFixed(2)
+            Math.max(0, current.tier1Score).toFixed(FINAL_SCORE_DECIMALS)
           )
           this.db
             .prepare(
@@ -2082,41 +2161,41 @@ export class AppDatabase {
 
         if (action.markRead && !current.readAt) {
           stats.opens += 1
-          trustDelta += 0.015
+          trustDelta += TRUST_DELTA.open
         }
 
         if (saveChanged) {
           if (isNowSaved) {
             stats.saves += 1
-            trustDelta += 0.06
+            trustDelta += TRUST_DELTA.save
           } else {
             stats.saves = Math.max(0, stats.saves - 1)
-            trustDelta -= 0.06
+            trustDelta -= TRUST_DELTA.save
           }
         }
 
         if (nextFeedback !== prevFeedback) {
           if (prevFeedback === 1) {
             stats.upvotes = Math.max(0, stats.upvotes - 1)
-            trustDelta -= 0.08
+            trustDelta -= TRUST_DELTA.upvote
           } else if (prevFeedback === -1) {
             stats.downvotes = Math.max(0, stats.downvotes - 1)
-            trustDelta += 0.12
+            trustDelta += TRUST_DELTA.downvote
           }
 
           if (nextFeedback === 1) {
             stats.upvotes += 1
-            trustDelta += 0.08
+            trustDelta += TRUST_DELTA.upvote
           } else if (nextFeedback === -1) {
             stats.downvotes += 1
-            trustDelta -= 0.12
+            trustDelta -= TRUST_DELTA.downvote
           }
         }
 
         if (trustDelta !== 0 || (action.markRead && !current.readAt) || saveChanged || feedbackChanged) {
           const nextTrust = Math.max(
-            0.05,
-            Math.min(1.0, source.trustScore + trustDelta)
+            SOURCE_LIFECYCLE.minActiveTrust,
+            Math.min(SOURCE_LIFECYCLE.maxTrust, source.trustScore + trustDelta)
           )
           let nextStatus = source.status
 
@@ -2124,12 +2203,13 @@ export class AppDatabase {
           if (
             source.status === 'trial' &&
             nextTrust >= SOURCE_TRUST.active &&
-            stats.upvotes + stats.saves >= 2
+            stats.upvotes + stats.saves >=
+              SOURCE_LIFECYCLE.promotionMinPositiveSignals
           ) {
             nextStatus = 'active'
           }
           // Auto-decay disliked trial sources
-          if (source.status === 'trial' && nextTrust < 0.25) {
+          if (source.status === 'trial' && nextTrust < SOURCE_TRUST.decayCutoff) {
             nextStatus = 'decayed'
           }
           // Restore auto-decayed source back to trial when a downvote is undone
@@ -2137,7 +2217,7 @@ export class AppDatabase {
             prevFeedback === -1 &&
             nextFeedback === 0 &&
             source.status === 'decayed' &&
-            nextTrust >= 0.25
+            nextTrust >= SOURCE_TRUST.decayCutoff
           ) {
             nextStatus = 'trial'
           }
@@ -2149,7 +2229,7 @@ export class AppDatabase {
                WHERE id = ?`
             )
             .run(
-              Number(nextTrust.toFixed(4)),
+              Number(nextTrust.toFixed(SCORE_PRECISION_DECIMALS)),
               nextStatus,
               JSON.stringify(stats),
               source.id
@@ -2174,19 +2254,19 @@ export class AppDatabase {
           if (nextFeedback !== prevFeedback) {
             // Undo previous vote effect first so toggling doesn't drift infinitely
             if (prevFeedback === 1) {
-              topicWeightDelta -= 0.04
+              topicWeightDelta -= TOPIC_WEIGHT_DELTA.upvote
               nextGate += ADAPTIVE_GATE_Z.step
             } else if (prevFeedback === -1) {
-              topicWeightDelta += 0.03
+              topicWeightDelta += TOPIC_WEIGHT_DELTA.downvote
               nextGate -= ADAPTIVE_GATE_Z.step
             }
 
             if (nextFeedback === 1) {
-              topicWeightDelta += 0.04
+              topicWeightDelta += TOPIC_WEIGHT_DELTA.upvote
               // User liked a story in this topic -> gently relax z-offset gate
               nextGate -= ADAPTIVE_GATE_Z.step
             } else if (nextFeedback === -1) {
-              topicWeightDelta -= 0.03
+              topicWeightDelta -= TOPIC_WEIGHT_DELTA.downvote
               // User rejected a story -> gently tighten z-offset gate
               nextGate += ADAPTIVE_GATE_Z.step
             }
@@ -2200,7 +2280,7 @@ export class AppDatabase {
             Math.max(
               ADAPTIVE_GATE_Z.min,
               Math.min(ADAPTIVE_GATE_Z.max, nextGate)
-            ).toFixed(4)
+            ).toFixed(SCORE_PRECISION_DECIMALS)
           )
 
           this.db
@@ -2564,10 +2644,10 @@ export class AppDatabase {
     return before
   }
 
-  public getRecentlyProbedDomains(ttlDays = 7): Set<string> {
-    const cutoff = new Date(
-      Date.now() - ttlDays * 24 * 3600 * 1000
-    ).toISOString()
+  public getRecentlyProbedDomains(
+    ttlDays = DEFAULT_PROBED_DOMAIN_TTL_DAYS
+  ): Set<string> {
+    const cutoff = new Date(Date.now() - ttlDays * MS_PER_DAY).toISOString()
     const rows = this.db
       .prepare('SELECT host FROM probed_domains WHERE probed_at >= ?')
       .all(cutoff) as Array<{ host: string }>
@@ -2605,9 +2685,9 @@ export class AppDatabase {
          LEFT JOIN topics t ON t.id = c.primary_topic_id
          WHERE c.feedback = 1 OR c.saved_at IS NOT NULL
          ORDER BY COALESCE(c.feedback_at, c.saved_at, c.published_at) DESC
-         LIMIT 40`
+         LIMIT ?`
       )
-      .all() as Array<{
+      .all(SCOUT_FEEDBACK_LIMITS.positiveScan) as Array<{
       representative_title: string
       canonical_url: string
       primary_topic_id: string | null
@@ -2627,11 +2707,16 @@ export class AppDatabase {
         ]
       : posRows
 
-    const positive = prioritizedPos.slice(0, 15).map((r) => ({
-      title: String(r.representative_title).slice(0, 140),
-      domain: extractDomain(String(r.canonical_url ?? '')),
-      topicName: r.topic_name ? String(r.topic_name) : null,
-    }))
+    const positive = prioritizedPos
+      .slice(0, SCOUT_FEEDBACK_LIMITS.positiveMax)
+      .map((r) => ({
+        title: String(r.representative_title).slice(
+          0,
+          SCOUT_FEEDBACK_LIMITS.titleMaxChars
+        ),
+        domain: extractDomain(String(r.canonical_url ?? '')),
+        topicName: r.topic_name ? String(r.topic_name) : null,
+      }))
 
     const negRows = this.db
       .prepare(
@@ -2639,15 +2724,18 @@ export class AppDatabase {
          FROM clusters
          WHERE feedback = -1
          ORDER BY COALESCE(feedback_at, published_at) DESC
-         LIMIT 10`
+         LIMIT ?`
       )
-      .all() as Array<{
+      .all(SCOUT_FEEDBACK_LIMITS.negativeMax) as Array<{
       representative_title: string
       canonical_url: string
     }>
 
     const negative = negRows.map((r) => ({
-      title: String(r.representative_title).slice(0, 140),
+      title: String(r.representative_title).slice(
+        0,
+        SCOUT_FEEDBACK_LIMITS.titleMaxChars
+      ),
       domain: extractDomain(String(r.canonical_url ?? '')),
     }))
 
@@ -2781,9 +2869,9 @@ export function extractKeywordsFromText(text: string): string[] {
     .replace(/[^a-z0-9+#.\-\s]/g, ' ')
     .split(/\s+/)
     .map((t) => t.replace(/^[.-]+|[.-]+$/g, ''))
-    .filter((t) => t.length >= 3 && !STOP_WORDS.has(t))
+    .filter((t) => t.length >= EXTRACT_KEYWORD_MIN_CHARS && !STOP_WORDS.has(t))
 
-  return Array.from(new Set(tokens)).slice(0, 14)
+  return Array.from(new Set(tokens)).slice(0, EXTRACT_KEYWORD_MAX_COUNT)
 }
 
 export function buildSafeFtsMatchQuery(raw: string): string {
@@ -2791,8 +2879,8 @@ export function buildSafeFtsMatchQuery(raw: string): string {
     .toLowerCase()
     .replace(/[^a-z0-9\s]/g, ' ')
     .split(/\s+/)
-    .filter((t) => t.length >= 2)
-    .slice(0, 10)
+    .filter((t) => t.length >= FTS_TOKEN_MIN_CHARS)
+    .slice(0, FTS_MAX_TOKENS)
 
   if (tokens.length === 0) return ''
   return tokens.map((t) => `${t}*`).join(' OR ')

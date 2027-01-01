@@ -1,5 +1,12 @@
 import { XMLParser } from 'fast-xml-parser'
 import { parseHTML } from 'linkedom'
+import {
+  MAX_CURATED_AGE_DAYS,
+  MAX_FEED_AGE_DAYS,
+  SNIPPET_MAX_CHARS,
+  SNIPPET_MIN_CHARS,
+  TITLE_MAX_CHARS,
+} from '../../shared/constants.ts'
 import type { DiscoveredFeedCandidate, Source } from '../../shared/types.ts'
 import {
   cleanHttpFetch,
@@ -9,28 +16,41 @@ import {
   stripHtmlToSnippet,
 } from './types.ts'
 
+const MAX_ITEMS_PER_FEED = 40
+const FEED_TITLE_MAX_CHARS = 140
+const LEAD_PARAGRAPH_MAX_COUNT = 2
+const LOW_CADENCE_FALLBACK_ITEMS = 4
+const MS_PER_DAY = 24 * 3600 * 1000
+const MAX_RSS_RECENT_MS = MAX_FEED_AGE_DAYS * MS_PER_DAY
+const MAX_RSS_FALLBACK_MS = MAX_CURATED_AGE_DAYS * MS_PER_DAY
+const SUBSTACK_FEED_TIMEOUT_MS = 8000
+const DISCOVER_PAGE_TIMEOUT_MS = 10000
+const DISCOVER_PROBE_TIMEOUT_MS = 7000
+const DISCOVER_MAX_PROBES = 6
+const TEASER_MAX_CHARS = Math.floor(SNIPPET_MAX_CHARS / 3)
+
 const LEAD_BOILERPLATE_RE =
   /^(?:message from the editor|subscribe|sign up|get started|share this|sponsored|advertisement|upgrade to paid|support us|follow us|join our|read more at|check out our|view in browser|read in browser|view online|forward to a friend|unsubscribe|thanks for reading|estimated reading time)/i
 
 function extractRichLeadFromHtml(
   html: string,
   title: string,
-  maxLen = 360
+  maxLen = SNIPPET_MAX_CHARS
 ): string {
-  if (!html || html.length < 80) return ''
+  if (!html || html.length < SNIPPET_MIN_CHARS) return ''
   try {
     const { document } = parseHTML(`<div>${html}</div>`)
     const paragraphs = Array.from(document.querySelectorAll('p, li'))
-      .map((el) => stripHtmlToSnippet(el.textContent ?? '', 340))
+      .map((el) => stripHtmlToSnippet(el.textContent ?? '', maxLen))
       .filter((t) => {
-        if (t.length < 48) return false
+        if (t.length < SNIPPET_MIN_CHARS) return false
         if (LEAD_BOILERPLATE_RE.test(t)) return false
         if (t.toLowerCase() === title.toLowerCase()) return false
         return true
       })
 
     if (paragraphs.length === 0) return ''
-    const lead = paragraphs.slice(0, 2).join(' ')
+    const lead = paragraphs.slice(0, LEAD_PARAGRAPH_MAX_COUNT).join(' ')
     return lead.length <= maxLen
       ? lead
       : `${lead.slice(0, maxLen - 1).trimEnd()}…`
@@ -89,13 +109,16 @@ export function parseFeedPayload(
     const cleanSummary = stripHtmlToSnippet(rawSummary)
     const normTitle = title.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
     const normSum = cleanSummary.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
+    const repeatsTitle =
+      normTitle.length > 0 &&
+      (normSum === normTitle ||
+        (normSum.includes(normTitle) &&
+          normSum.length - normTitle.length < SNIPPET_MIN_CHARS))
     const looksLikeTitleOrTeaser =
-      cleanSummary.length < 95 ||
-      normSum === normTitle ||
-      (normTitle.length > 12 && normSum.includes(normTitle) && cleanSummary.length < title.length + 45)
-    if (looksLikeTitleOrTeaser && fullHtml.length > 160) {
+      cleanSummary.length < TEASER_MAX_CHARS || repeatsTitle
+    if (looksLikeTitleOrTeaser && fullHtml.length > cleanSummary.length) {
       const richLead = extractRichLeadFromHtml(fullHtml, title)
-      if (richLead.length > cleanSummary.length + 25) {
+      if (richLead.length > cleanSummary.length) {
         return richLead
       }
     }
@@ -117,14 +140,14 @@ export function parseFeedPayload(
     ) {
       const rawItems = asArray(json.items as Record<string, unknown>[])
       const items: RawFetchedItem[] = []
-      for (const entry of rawItems.slice(0, 40)) {
+      for (const entry of rawItems.slice(0, MAX_ITEMS_PER_FEED)) {
         const url = resolveUrlMaybe(
           String(entry.url ?? entry.external_url ?? ''),
           feedUrl
         )
         const title = stripHtmlToSnippet(
           entry.title ?? entry.summary ?? entry.content_text ?? '',
-          200
+          TITLE_MAX_CHARS
         )
         if (!url || !title) continue
         const authorObj =
@@ -160,7 +183,7 @@ export function parseFeedPayload(
   // Atom 1.0
   if (parsed.feed && typeof parsed.feed === 'object') {
     const feed = parsed.feed as Record<string, unknown>
-    const feedTitle = stripHtmlToSnippet(readText(feed.title), 140)
+    const feedTitle = stripHtmlToSnippet(readText(feed.title), FEED_TITLE_MAX_CHARS)
     const feedLinks = asArray(feed.link as Record<string, unknown>[])
     const altSite =
       feedLinks.find(
@@ -170,7 +193,7 @@ export function parseFeedPayload(
     const entries = asArray(feed.entry as Record<string, unknown>[])
     const items: RawFetchedItem[] = []
 
-    for (const entry of entries.slice(0, 40)) {
+    for (const entry of entries.slice(0, MAX_ITEMS_PER_FEED)) {
       const links = asArray(entry.link as (Record<string, unknown> | string)[])
       let href = ''
       for (const l of links) {
@@ -188,7 +211,7 @@ export function parseFeedPayload(
         }
       }
       const url = resolveUrlMaybe(href || readText(entry.id), feedUrl)
-      const title = stripHtmlToSnippet(readText(entry.title), 220)
+      const title = stripHtmlToSnippet(readText(entry.title), TITLE_MAX_CHARS)
       if (!url || !title) continue
 
       const externalId = readText(entry.id) || url
@@ -229,14 +252,17 @@ export function parseFeedPayload(
       string,
       unknown
     >
-    const feedTitle = stripHtmlToSnippet(readText(channel.title), 140)
+    const feedTitle = stripHtmlToSnippet(
+      readText(channel.title),
+      FEED_TITLE_MAX_CHARS
+    )
     const siteLink = readText(channel.link) || feedUrl
     const rawItems = asArray(
       (channel.item ?? rssRoot.item) as Record<string, unknown>[]
     )
     const items: RawFetchedItem[] = []
 
-    for (const item of rawItems.slice(0, 40)) {
+    for (const item of rawItems.slice(0, MAX_ITEMS_PER_FEED)) {
       let linkText = ''
       for (const linkNode of asArray(item.link)) {
         const candidate =
@@ -253,7 +279,7 @@ export function parseFeedPayload(
         linkText = readText(item.guid)
       }
       const url = resolveUrlMaybe(linkText, feedUrl)
-      const title = stripHtmlToSnippet(readText(item.title), 220)
+      const title = stripHtmlToSnippet(readText(item.title), TITLE_MAX_CHARS)
       if (!url || !title) continue
 
       const externalId = readText(item.guid) || url
@@ -287,9 +313,6 @@ export function parseFeedPayload(
 
   throw new Error('Unrecognized RSS/Atom/JSON feed structure')
 }
-
-const MAX_RSS_RECENT_MS = 60 * 24 * 3600 * 1000
-const MAX_RSS_FALLBACK_MS = 180 * 24 * 3600 * 1000
 
 const BOILERPLATE_FEED_STUB_RE =
   /^(?:issue information|cover image|front cover|back cover|inside (?:front |back )?cover|table of contents|editorial board|masthead|list of reviewers|acknowledgment of reviewers|index to volume\b.*|author index|subject index|erratum|corrigendum|welcome,\s+[A-Z][\w'-]+(?:\s+[A-Z][\w'-]+){0,3}!?|congratulations,\s+[A-Z][\w'-]+(?:\s+[A-Z][\w'-]+){0,3}!?)$/i
@@ -328,7 +351,7 @@ export async function fetchRssSource(
 
   let filteredItems = recentItems
   if (filteredItems.length === 0) {
-    // Low-cadence independent blogs: keep up to 4 substantive posts within 6 months
+    // Low-cadence independent blogs: keep a few substantive posts within the fallback window
     filteredItems = substantiveItems
       .filter((it) => {
         const t = new Date(it.publishedAt).getTime()
@@ -338,7 +361,7 @@ export async function fetchRssSource(
         (a, b) =>
           new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime()
       )
-      .slice(0, 4)
+      .slice(0, LOW_CADENCE_FALLBACK_ITEMS)
   }
 
   return {
@@ -464,7 +487,9 @@ export async function discoverFeedsFromUrl(
   if (parsedUrl.hostname.endsWith('.substack.com') && !parsedUrl.pathname.endsWith('/feed')) {
     const feedUrl = `${parsedUrl.origin}/feed`
     try {
-      const subRes = await cleanHttpFetch(feedUrl, { timeoutMs: 8000 })
+      const subRes = await cleanHttpFetch(feedUrl, {
+        timeoutMs: SUBSTACK_FEED_TIMEOUT_MS,
+      })
       if (subRes.ok) {
         const subText = await subRes.text()
         const parsed = parseFeedPayload(subText, feedUrl)
@@ -486,7 +511,9 @@ export async function discoverFeedsFromUrl(
   }
 
   // Fetch the URL and see if it is directly a feed or an HTML page with <link rel="alternate">
-  const res = await cleanHttpFetch(parsedUrl.toString(), { timeoutMs: 10000 })
+  const res = await cleanHttpFetch(parsedUrl.toString(), {
+    timeoutMs: DISCOVER_PAGE_TIMEOUT_MS,
+  })
   if (!res.ok) {
     throw new Error(`Could not reach ${parsedUrl.hostname} (HTTP ${res.status})`)
   }
@@ -556,10 +583,12 @@ export async function discoverFeedsFromUrl(
   const verified: DiscoveredFeedCandidate[] = []
   await Promise.all(
     Array.from(candidateUrls)
-      .slice(0, 6)
+      .slice(0, DISCOVER_MAX_PROBES)
       .map(async (feedUrl) => {
         try {
-          const probe = await cleanHttpFetch(feedUrl, { timeoutMs: 7000 })
+          const probe = await cleanHttpFetch(feedUrl, {
+            timeoutMs: DISCOVER_PROBE_TIMEOUT_MS,
+          })
           if (!probe.ok) return
           const text = await probe.text()
           const parsed = parseFeedPayload(text, feedUrl)

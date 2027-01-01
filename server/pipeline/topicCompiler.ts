@@ -1,4 +1,4 @@
-import { SOURCE_TRUST } from '../../shared/constants.ts'
+import { HN_TOPIC_MIN_POINTS, SOURCE_TRUST } from '../../shared/constants.ts'
 import { normalizeContentMix } from '../../shared/metrics.ts'
 import type {
   ConnectorType,
@@ -6,6 +6,16 @@ import type {
   Topic,
   TopicContentMix,
 } from '../../shared/types.ts'
+
+const MAX_ARXIV_CATEGORIES = 3
+const FACET_MIN_CHARS = 2
+const FACET_MAX_CHARS = 64
+const MAX_KEYWORD_FACETS = 5
+const MAX_DESC_FACET_WORDS = 4
+const MAX_TOTAL_FACETS = 6
+const MAX_FACET_QUERY_TERMS = 2
+const MAX_SYNTH_ARXIV_FACETS = 3
+const MAX_SYNTH_HN_FACETS = 2
 
 export type TopicDomainContext =
   | 'ai_ml'
@@ -217,7 +227,10 @@ function selectArxivCategories(
     if (/\b(robot|robotics|embodied)\b/i.test(fullText)) {
       specific.push('cs.RO')
     }
-    return [...specific, 'cs.LG', 'cs.AI', 'cs.CL'].slice(0, 3)
+    return [...specific, 'cs.LG', 'cs.AI', 'cs.CL'].slice(
+      0,
+      MAX_ARXIV_CATEGORIES
+    )
   }
   if (domain === 'systems') {
     if (/\b(compiler|language|type\s+system|wasm|jit)\b/i.test(fullText)) {
@@ -276,15 +289,15 @@ function extractRawFocusFacets(topic: Topic): string[] {
       const clean = cleanFacetCandidate(kw)
       const low = clean.toLowerCase()
       if (
-        clean.length >= 2 &&
-        clean.length <= 64 &&
+        clean.length >= FACET_MIN_CHARS &&
+        clean.length <= FACET_MAX_CHARS &&
         !GENERIC_FACET_WORDS.has(low) &&
         !titleWords.has(low) &&
         low !== nameLower
       ) {
         candidates.push(clean)
       }
-      if (candidates.length >= 5) break
+      if (candidates.length >= MAX_KEYWORD_FACETS) break
     }
   }
 
@@ -293,11 +306,13 @@ function extractRawFocusFacets(topic: Topic): string[] {
     const chunks = desc
       .split(/[,;\n/|]+|\s+(?:and|&)\s+/i)
       .map(cleanFacetCandidate)
-      .filter((c) => c.length >= 2 && c.length <= 64)
+      .filter(
+        (c) => c.length >= FACET_MIN_CHARS && c.length <= FACET_MAX_CHARS
+      )
 
     for (const chunk of chunks) {
       const words = chunk.split(/\s+/)
-      if (words.length <= 4) {
+      if (words.length <= MAX_DESC_FACET_WORDS) {
         candidates.push(chunk)
       }
     }
@@ -314,7 +329,7 @@ function extractRawFocusFacets(topic: Topic): string[] {
     unique.push(c)
   }
 
-  return unique.slice(0, 6)
+  return unique.slice(0, MAX_TOTAL_FACETS)
 }
 
 function expandFacet(
@@ -370,7 +385,7 @@ function expandFacet(
     raw,
     canonical: deduped[0] ?? raw.trim(),
     expandedTerms: deduped,
-    queryText: `${topicName}: ${deduped.slice(0, 2).join(', ')}`,
+    queryText: `${topicName}: ${deduped.slice(0, MAX_FACET_QUERY_TERMS).join(', ')}`,
   }
 }
 
@@ -386,7 +401,7 @@ function buildArxivFacetQuery(
   categories: string[]
 ): string {
   const termClauses = facet.expandedTerms
-    .slice(0, 2)
+    .slice(0, MAX_FACET_QUERY_TERMS)
     .map(escapeArxivTitleClause)
     .filter(Boolean)
   if (termClauses.length === 0) return ''
@@ -416,7 +431,7 @@ function buildHnTopicFacetQuery(facet: CompiledFacet): string {
 
   addClause(facet.canonical)
   for (const t of facet.expandedTerms) {
-    if (clauses.length >= 2) break
+    if (clauses.length >= MAX_FACET_QUERY_TERMS) break
     const normalized =
       t.toLowerCase() === 'self-improving ai' ? 'self-improving' : t
     addClause(normalized)
@@ -507,7 +522,7 @@ export function compileTopicIntent(topic: Topic): CompiledTopicIntent {
     // 1. General title-scoped ArXiv stream across any academic/scientific discipline when papers are enabled
     if (contentMix.enabledKinds.includes('paper')) {
       if (facets.length > 0) {
-        for (const facet of facets.slice(0, 3)) {
+        for (const facet of facets.slice(0, MAX_SYNTH_ARXIV_FACETS)) {
           const arxivQuery = buildArxivFacetQuery(facet, arxivCategories)
           if (!arxivQuery) continue
           const label =
@@ -540,7 +555,7 @@ export function compileTopicIntent(topic: Topic): CompiledTopicIntent {
     }
 
     // 2. High-signal exact-title HN discussions per focus facet (works across any technical/scientific domain)
-    for (const facet of facets.slice(0, 2)) {
+    for (const facet of facets.slice(0, MAX_SYNTH_HN_FACETS)) {
       const hnQuery = buildHnTopicFacetQuery(facet)
       if (!hnQuery) continue
       const label =
@@ -554,12 +569,12 @@ export function compileTopicIntent(topic: Topic): CompiledTopicIntent {
         siteUrl: `https://hn.algolia.com/?q=${encodeURIComponent(facet.canonical)}`,
         status: 'active',
         trustScore: SOURCE_TRUST.active,
-        discoveryReason: `High-signal HN discussions (>=25 pts) for "${facet.canonical}"`,
+        discoveryReason: `High-signal HN discussions (>=${HN_TOPIC_MIN_POINTS} pts) for "${facet.canonical}"`,
       })
     }
   } else if (facets.length > 0) {
     // Non-academic topic with specific focus facets -> synthesize targeted HN search streams
-    for (const facet of facets.slice(0, 2)) {
+    for (const facet of facets.slice(0, MAX_SYNTH_HN_FACETS)) {
       const hnQuery = buildHnFacetQuery(facet, domain, intent)
       if (!hnQuery) continue
       synthesizedSources.push({

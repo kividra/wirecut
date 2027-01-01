@@ -18,12 +18,16 @@ export interface FetchSourceResponse {
   items: RawFetchedItem[]
 }
 
+import { SNIPPET_MAX_CHARS } from '../../shared/constants.ts'
 import { assertSafeOutboundUrl } from '../security.ts'
 
 export const CLEAN_USER_AGENT =
   'Wirecut/1.0 (+https://github.com/kividra/wirecut; Local-First Feed Reader)'
 
 const MAX_REDIRECT_HOPS = 5
+const DEFAULT_HTTP_TIMEOUT_MS = 12000
+const MAX_UNICODE_CODE_POINT = 0x10ffff
+const MAX_FUTURE_SKEW_MS = 24 * 60 * 60 * 1000
 
 export async function cleanHttpFetch(
   url: string,
@@ -48,7 +52,7 @@ export async function cleanHttpFetch(
     headers['If-Modified-Since'] = opts.lastModified
   }
 
-  const timeoutMs = opts.timeoutMs ?? 12000
+  const timeoutMs = opts.timeoutMs ?? DEFAULT_HTTP_TIMEOUT_MS
   let currentUrl = (await assertSafeOutboundUrl(url)).toString()
 
   for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
@@ -81,7 +85,9 @@ export async function cleanHttpFetch(
 }
 
 function safeFromCodePoint(cp: number, fallback: string): string {
-  if (!Number.isInteger(cp) || cp < 0 || cp > 0x10ffff) return fallback
+  if (!Number.isInteger(cp) || cp < 0 || cp > MAX_UNICODE_CODE_POINT) {
+    return fallback
+  }
   try {
     return String.fromCodePoint(cp)
   } catch {
@@ -89,7 +95,10 @@ function safeFromCodePoint(cp: number, fallback: string): string {
   }
 }
 
-export function stripHtmlToSnippet(htmlOrText: unknown, maxLen = 320): string {
+export function stripHtmlToSnippet(
+  htmlOrText: unknown,
+  maxLen = SNIPPET_MAX_CHARS
+): string {
   if (!htmlOrText) return ''
   const raw = String(htmlOrText)
     .replace(/<script[\s\S]*?<\/script>/gi, ' ')
@@ -119,8 +128,8 @@ export function safeIsoDate(input: unknown): string {
   if (!input) return new Date().toISOString()
   const parsed = new Date(String(input))
   if (Number.isNaN(parsed.getTime())) return new Date().toISOString()
-  // Guard against future timestamps > 24h ahead
-  const maxAllowed = Date.now() + 24 * 60 * 60 * 1000
+  // Guard against future timestamps beyond the allowed clock skew
+  const maxAllowed = Date.now() + MAX_FUTURE_SKEW_MS
   if (parsed.getTime() > maxAllowed) return new Date().toISOString()
   return parsed.toISOString()
 }

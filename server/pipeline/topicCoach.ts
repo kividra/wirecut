@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import {
   TOPIC_COACH_MAX_TOPICS,
+  TOPIC_NAME_MIN_LENGTH,
   TOPIC_WEIGHT,
 } from '../../shared/constants.ts'
 import type {
@@ -12,31 +13,75 @@ import type {
 import type { AppDatabase } from '../db/database.ts'
 import { callLlmWithWebSearch, isLlmConfigured } from '../llm/adapter.ts'
 
+const COACH_LIMITS = {
+  topicNameMax: 120,
+  descriptionMin: 10,
+  descriptionMax: 500,
+  keywordMaxChars: 60,
+  keywordsTargetMin: 3,
+  keywordsTargetMax: 6,
+  keywordsMaxCount: 8,
+  rationaleMaxChars: 300,
+  replyMaxChars: 1800,
+  questionMaxChars: 260,
+  questionsTargetMin: 2,
+  questionsTargetMax: 3,
+  questionsMaxCount: 4,
+  antiInterestMaxChars: 120,
+  antiInterestsTargetMin: 3,
+  antiInterestsTargetMax: 6,
+  antiInterestsMaxCount: 10,
+  steeringHintMaxChars: 360,
+  transcriptMaxMessages: 16,
+} as const
+
+const COACH_LLM_TIMEOUT_MS = 45000
+const COACH_LLM_MAX_TOKENS = 8192
+
 const RawDraftTopicSchema = z.object({
-  name: z.string().trim().min(2).max(120),
-  description: z.string().trim().min(10).max(500),
-  keywords: z.array(z.string().trim().min(1).max(60)).min(1).max(8).default([]),
+  name: z
+    .string()
+    .trim()
+    .min(TOPIC_NAME_MIN_LENGTH)
+    .max(COACH_LIMITS.topicNameMax),
+  description: z
+    .string()
+    .trim()
+    .min(COACH_LIMITS.descriptionMin)
+    .max(COACH_LIMITS.descriptionMax),
+  keywords: z
+    .array(z.string().trim().min(1).max(COACH_LIMITS.keywordMaxChars))
+    .min(1)
+    .max(COACH_LIMITS.keywordsMaxCount)
+    .default([]),
   lens: z.enum(['auto', 'researcher', 'engineer', 'balanced']).default('balanced'),
   weight: z
     .number()
     .min(TOPIC_WEIGHT.min)
     .max(TOPIC_WEIGHT.max)
     .default(TOPIC_WEIGHT.default),
-  rationale: z.string().trim().max(300).optional(),
+  rationale: z.string().trim().max(COACH_LIMITS.rationaleMaxChars).optional(),
 })
 
 const RawCoachPayloadSchema = z.object({
-  reply: z.string().trim().min(1).max(1800),
-  questions: z.array(z.string().trim().min(1).max(260)).max(4).default([]),
+  reply: z.string().trim().min(1).max(COACH_LIMITS.replyMaxChars),
+  questions: z
+    .array(z.string().trim().min(1).max(COACH_LIMITS.questionMaxChars))
+    .max(COACH_LIMITS.questionsMaxCount)
+    .default([]),
   readyToSave: z.boolean().default(false),
   draft: z
     .object({
       topics: z.array(RawDraftTopicSchema).max(TOPIC_COACH_MAX_TOPICS).default([]),
       suggestedAntiInterests: z
-        .array(z.string().trim().min(1).max(120))
-        .max(10)
+        .array(z.string().trim().min(1).max(COACH_LIMITS.antiInterestMaxChars))
+        .max(COACH_LIMITS.antiInterestsMaxCount)
         .default([]),
-      scoutSteeringHint: z.string().trim().max(360).optional(),
+      scoutSteeringHint: z
+        .string()
+        .trim()
+        .max(COACH_LIMITS.steeringHintMaxChars)
+        .optional(),
     })
     .nullable()
     .optional(),
@@ -95,13 +140,13 @@ function parseCoachResponse(text: string): {
     const rec = parsedObj as Record<string, unknown>
     const reply =
       typeof rec.reply === 'string' && rec.reply.trim()
-        ? rec.reply.trim().slice(0, 1800)
+        ? rec.reply.trim().slice(0, COACH_LIMITS.replyMaxChars)
         : 'Here is a refined draft topic profile based on your goals.'
     const questions = Array.isArray(rec.questions)
       ? rec.questions
           .filter((q): q is string => typeof q === 'string' && q.trim().length > 0)
-          .map((q) => q.trim().slice(0, 260))
-          .slice(0, 4)
+          .map((q) => q.trim().slice(0, COACH_LIMITS.questionMaxChars))
+          .slice(0, COACH_LIMITS.questionsMaxCount)
       : []
 
     let draft: TopicCoachDraft | null = null
@@ -112,15 +157,25 @@ function parseCoachResponse(text: string): {
         .map((item) => {
           if (!item || typeof item !== 'object') return null
           const t = item as Record<string, unknown>
-          const name = typeof t.name === 'string' ? t.name.trim().slice(0, 120) : ''
+          const name =
+            typeof t.name === 'string'
+              ? t.name.trim().slice(0, COACH_LIMITS.topicNameMax)
+              : ''
           const description =
-            typeof t.description === 'string' ? t.description.trim().slice(0, 500) : ''
-          if (name.length < 2 || description.length < 10) return null
+            typeof t.description === 'string'
+              ? t.description.trim().slice(0, COACH_LIMITS.descriptionMax)
+              : ''
+          if (
+            name.length < TOPIC_NAME_MIN_LENGTH ||
+            description.length < COACH_LIMITS.descriptionMin
+          ) {
+            return null
+          }
           const keywords = Array.isArray(t.keywords)
             ? t.keywords
                 .filter((k): k is string => typeof k === 'string' && k.trim().length > 0)
-                .map((k) => k.trim().slice(0, 60))
-                .slice(0, 8)
+                .map((k) => k.trim().slice(0, COACH_LIMITS.keywordMaxChars))
+                .slice(0, COACH_LIMITS.keywordsMaxCount)
             : []
           const weightNum = typeof t.weight === 'number' && Number.isFinite(t.weight)
             ? Math.max(TOPIC_WEIGHT.min, Math.min(TOPIC_WEIGHT.max, t.weight))
@@ -133,7 +188,7 @@ function parseCoachResponse(text: string): {
             weight: weightNum,
             rationale:
               typeof t.rationale === 'string' && t.rationale.trim()
-                ? t.rationale.trim().slice(0, 300)
+                ? t.rationale.trim().slice(0, COACH_LIMITS.rationaleMaxChars)
                 : undefined,
           }
         })
@@ -144,12 +199,14 @@ function parseCoachResponse(text: string): {
         const suggestedAntiInterests = Array.isArray(d.suggestedAntiInterests)
           ? d.suggestedAntiInterests
               .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
-              .map((s) => s.trim().slice(0, 120))
-              .slice(0, 10)
+              .map((s) => s.trim().slice(0, COACH_LIMITS.antiInterestMaxChars))
+              .slice(0, COACH_LIMITS.antiInterestsMaxCount)
           : []
         const scoutSteeringHint =
           typeof d.scoutSteeringHint === 'string' && d.scoutSteeringHint.trim()
-            ? d.scoutSteeringHint.trim().slice(0, 360)
+            ? d.scoutSteeringHint
+                .trim()
+                .slice(0, COACH_LIMITS.steeringHintMaxChars)
             : undefined
         draft = { topics, suggestedAntiInterests, scoutSteeringHint }
       }
@@ -165,7 +222,9 @@ function parseCoachResponse(text: string): {
 
   // Plain-text fallback so the conversation never crashes on non-JSON replies
   return {
-    reply: text.trim().slice(0, 1800) || 'Tell me what subjects or questions you want to follow.',
+    reply:
+      text.trim().slice(0, COACH_LIMITS.replyMaxChars) ||
+      'Tell me what subjects or questions you want to follow.',
     questions: [],
     draft: null,
     readyToSave: false,
@@ -185,17 +244,17 @@ Your job is to collaborate briefly with the reader to turn a rough interest into
 How Wirecut uses a Topic Profile:
 1. "name": Clear, scoped subject name (neither overly broad like "Tech" nor a single narrow headline).
 2. "description": 1-2 dense sentences naming the concrete sub-problems, methods, open questions, and intellectual angle the reader wants. Rich domain vocabulary dramatically improves semantic retrieval and Source Scout precision.
-3. "keywords": 3-6 precise technical anchor terms (avoid generic words or ambiguous acronyms without expansion, e.g., prefer "recursive self-improvement (RSI)" over bare "RSI").
+3. "keywords": ${COACH_LIMITS.keywordsTargetMin}-${COACH_LIMITS.keywordsTargetMax} precise technical anchor terms (avoid generic words or ambiguous acronyms without expansion, e.g., prefer "recursive self-improvement (RSI)" over bare "RSI").
 4. "lens":
    - "researcher": prioritizes primary literature, formal venues, deep theory, and empirical critique.
    - "engineer": prioritizes first-hand practitioner writeups, systems trade-offs, postmortems, and open-source releases.
    - "balanced": blends deep essays, empirical reporting, and informed commentary.
-5. "suggestedAntiInterests": 3-6 concrete recurring noise/slop patterns in that field (e.g., vendor PR, hype listicles, clickbait).
+5. "suggestedAntiInterests": ${COACH_LIMITS.antiInterestsTargetMin}-${COACH_LIMITS.antiInterestsTargetMax} concrete recurring noise/slop patterns in that field (e.g., vendor PR, hype listicles, clickbait).
 6. "scoutSteeringHint": 1 concise sentence telling Source Scout what primary voices, skeptics, or blindspots to prioritize.
 
 Conversation rules:
 - Be concise, direct, and intellectually sharp — never sycophantic.
-- If the user's request is broad or ambiguous (e.g., "AI" or "finance"), ask 2-3 high-leverage clarifying questions (subfields/open questions, altitude/lens, what noise they hate) AND optionally include an initial editable draft only if enough signal exists; otherwise set "draft": null until they answer.
+- If the user's request is broad or ambiguous (e.g., "AI" or "finance"), ask ${COACH_LIMITS.questionsTargetMin}-${COACH_LIMITS.questionsTargetMax} high-leverage clarifying questions (subfields/open questions, altitude/lens, what noise they hate) AND optionally include an initial editable draft only if enough signal exists; otherwise set "draft": null until they answer.
 - If the user already gave concrete subtopics/angle OR answered your clarifying questions OR asked to draft now, return a strong complete "draft" (1 to ${TOPIC_COACH_MAX_TOPICS} topics if their interests clearly span distinct fields) and set "readyToSave": true.
 - On follow-up turns, update the draft directly to incorporate their edits/refinements.
 - Avoid duplicating existing topics unless the user asks to refine one.
@@ -212,7 +271,7 @@ Respond ONLY with valid JSON matching:
         "description": "Dense 1-2 sentence scope of sub-problems, methods, and open questions.",
         "keywords": ["anchor term 1", "anchor term 2", "anchor term 3"],
         "lens": "researcher" | "engineer" | "balanced",
-        "weight": 1.0,
+        "weight": ${TOPIC_WEIGHT.default},
         "rationale": "1-sentence explanation of why this scope works well for Source Scout & ranking."
       }
     ],
@@ -233,7 +292,7 @@ Set "draft": null when you still need the user's answers before proposing topics
       : '(none yet)'
 
   const transcript = req.messages
-    .slice(-16)
+    .slice(-COACH_LIMITS.transcriptMaxMessages)
     .map((m) => `${m.role === 'user' ? 'READER' : 'ARCHITECT'}: ${m.content.trim()}`)
     .join('\n\n')
 
@@ -291,8 +350,8 @@ export async function runTopicCoach(
   })
   const callLlm = deps?.callLlm ?? callLlmWithWebSearch
   const res = await callLlm(effectiveCfg, prompts.system, prompts.user, {
-    timeoutMs: 45000,
-    maxTokens: 8192,
+    timeoutMs: COACH_LLM_TIMEOUT_MS,
+    maxTokens: COACH_LLM_MAX_TOKENS,
   })
 
   const parsed = parseCoachResponse(res.text)

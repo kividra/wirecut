@@ -1,3 +1,7 @@
+import {
+  CROSS_ENCODER_BG_MAX_PAIRS,
+  SYNC_INTERVAL_MINUTES,
+} from '../../shared/constants.ts'
 import { fetchFromConnector } from '../connectors/community.ts'
 import type { AppDatabase } from '../db/database.ts'
 import { generateBriefingEdition } from '../llm/adapter.ts'
@@ -8,6 +12,14 @@ import {
   runCrossEncoderBackgroundPass,
 } from '../pipeline/ranker.ts'
 import { backfillMissingSnippets } from '../reader/extractor.ts'
+
+const ACTIVE_SESSION_WINDOW_MS = 3 * 60 * 1000
+const SCHEDULER_TICK_MS = 20 * 1000
+const DISCOVERY_TRICKLE_INTERVAL_MS = 15 * 60 * 1000
+const SOURCE_FETCH_CONCURRENCY = 6
+const SNIPPET_BACKFILL_BATCH = 16
+const COLD_START_CE_PAIRS_PER_TOPIC = 5
+const COLD_START_CE_TOTAL_CAP = 12
 
 export interface SyncRunSummary {
   sourcesChecked: number
@@ -35,7 +47,7 @@ export class SyncEngine {
   }
 
   public isUserSessionActive(): boolean {
-    return Date.now() - this.lastHeartbeatMs < 3 * 60 * 1000
+    return Date.now() - this.lastHeartbeatMs < ACTIVE_SESSION_WINDOW_MS
   }
 
   public startBackgroundLoop(): void {
@@ -60,17 +72,19 @@ export class SyncEngine {
       } else {
         // Ensure existing clusters are semantically scored on boot, then run Cross-Encoder in background
         void recomputeAllClusterScores(this.appDb)
-          .then(() => runCrossEncoderBackgroundPass(this.appDb, 40))
+          .then(() =>
+            runCrossEncoderBackgroundPass(this.appDb, CROSS_ENCODER_BG_MAX_PAIRS)
+          )
           .catch((err) => {
             console.error('[Wirecut] Boot semantic scoring error:', err)
           })
       }
     }
 
-    // Fast 20s background loop while app is open
+    // Fast background loop while app is open
     this.timer = setInterval(() => {
       void this.tick()
-    }, 20 * 1000)
+    }, SCHEDULER_TICK_MS)
   }
 
   public stop(): void {
@@ -88,8 +102,9 @@ export class SyncEngine {
     const profile = this.appDb.getProfile()
     if (!profile.onboardingCompleted) return
     const intervalMin = Math.max(
-      5,
-      profile.briefingSchedule?.syncIntervalMinutes || 30
+      SYNC_INTERVAL_MINUTES.min,
+      profile.briefingSchedule?.syncIntervalMinutes ||
+        SYNC_INTERVAL_MINUTES.default
     )
     const lastSyncMs = profile.lastSyncAt
       ? new Date(profile.lastSyncAt).getTime()
@@ -119,8 +134,7 @@ export class SyncEngine {
         staged: true,
         runDiscovery: true,
       })
-    } else if (Date.now() - this.lastDiscoveryMs >= 15 * 60 * 1000) {
-      // Lightweight discovery trickle throttled to at most once every 15 minutes while app is open
+    } else if (Date.now() - this.lastDiscoveryMs >= DISCOVERY_TRICKLE_INTERVAL_MS) {
       await this.runBackgroundDiscoveryPass()
     }
   }
@@ -132,8 +146,6 @@ export class SyncEngine {
       this.lastDiscoveryMs = Date.now()
       const disc = await runAutonomousDiscovery(this.appDb, {
         staged: true,
-        maxNew: 3,
-        maxDomainsToProbe: 4,
       })
       if (disc.addedSources.length > 0) {
         await this.fetchSourcesList(disc.addedSources, true)
@@ -152,9 +164,8 @@ export class SyncEngine {
     let sourcesSucceeded = 0
     let newItems = 0
 
-    const concurrency = 6
-    for (let i = 0; i < sources.length; i += concurrency) {
-      const slice = sources.slice(i, i + concurrency)
+    for (let i = 0; i < sources.length; i += SOURCE_FETCH_CONCURRENCY) {
+      const slice = sources.slice(i, i + SOURCE_FETCH_CONCURRENCY)
       await Promise.all(
         slice.map(async (source) => {
           const t0 = Date.now()
@@ -235,7 +246,6 @@ export class SyncEngine {
         this.lastDiscoveryMs = Date.now()
         const disc = await runAutonomousDiscovery(this.appDb, {
           staged,
-          maxNew: 3,
         })
         discoveredSources = disc.addedSources.length
         if (disc.addedSources.length > 0) {
@@ -249,9 +259,10 @@ export class SyncEngine {
         }
       }
 
-      const backfilled = await backfillMissingSnippets(this.appDb, 16).catch(
-        () => 0
-      )
+      const backfilled = await backfillMissingSnippets(
+        this.appDb,
+        SNIPPET_BACKFILL_BATCH
+      ).catch(() => 0)
       if (backfilled > 0) {
         clustersRanked = await recomputeAllClusterScores(this.appDb)
       }
@@ -261,9 +272,13 @@ export class SyncEngine {
       // cold-start clickbait/drama headlines are demoted before the first screen renders,
       // then continue deeper candidates in the background.
       if (!staged && firstPass.newItems > 0) {
-        await runCrossEncoderBackgroundPass(this.appDb, 5, 12).catch(() => null)
+        await runCrossEncoderBackgroundPass(
+          this.appDb,
+          COLD_START_CE_PAIRS_PER_TOPIC,
+          COLD_START_CE_TOTAL_CAP
+        ).catch(() => null)
       }
-      void runCrossEncoderBackgroundPass(this.appDb, 40)
+      void runCrossEncoderBackgroundPass(this.appDb, CROSS_ENCODER_BG_MAX_PAIRS)
 
       let briefingGenerated = false
       const hasBriefing = Boolean(this.appDb.getLatestBriefing())

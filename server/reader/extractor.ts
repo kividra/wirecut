@@ -1,7 +1,11 @@
 import { Readability } from '@mozilla/readability'
 import { parseHTML } from 'linkedom'
 import sanitizeHtml from 'sanitize-html'
-import { READING_WPM, SNIPPET_MIN_CHARS } from '../../shared/constants.ts'
+import {
+  READING_WPM,
+  SNIPPET_MAX_CHARS,
+  SNIPPET_MIN_CHARS,
+} from '../../shared/constants.ts'
 import type {
   CleanArticleResponse,
   ClusterSourceBadge,
@@ -10,6 +14,23 @@ import type {
 } from '../../shared/types.ts'
 import { cleanHttpFetch, stripHtmlToSnippet } from '../connectors/types.ts'
 import type { AppDatabase } from '../db/database.ts'
+
+const ARXIV_META_ABSTRACT_MIN_CHARS = 80
+const MIN_ARTICLE_WORD_COUNT = 45
+const FALLBACK_MIN_WORD_COUNT = 20
+const ARTICLE_FETCH_TIMEOUT_MS = 10000
+const DEFAULT_BACKFILL_MAX_CLUSTERS = 8
+const BACKFILL_FETCH_TIMEOUT_MS = 4000
+const BACKFILL_HTML_MAX_CHARS = 90000
+const BACKFILL_PARAGRAPH_MIN_CHARS = 60
+const MAX_INLINE_DISCUSSIONS = 18
+const DISCUSSION_FETCH_TIMEOUT_MS = 7000
+const HN_MAX_COMMENTS = 8
+const HN_MAX_REPLIES = 3
+const LOBSTERS_MAX_COMMENTS = 8
+const REDDIT_FETCH_LIMIT = 10
+const REDDIT_FETCH_DEPTH = 2
+const REDDIT_MAX_COMMENTS = 7
 
 const ALLOWED_ARTICLE_TAGS = [
   'h1',
@@ -144,7 +165,11 @@ async function buildGenericArxivBody(
   let venueLabel: string | null = null
 
   for (const meta of rawMetas) {
-    if (!abstract && typeof meta.arxivAbstract === 'string' && meta.arxivAbstract.length > 80) {
+    if (
+      !abstract &&
+      typeof meta.arxivAbstract === 'string' &&
+      meta.arxivAbstract.length > ARXIV_META_ABSTRACT_MIN_CHARS
+    ) {
       abstract = meta.arxivAbstract
     }
     if (!venueLabel && typeof meta.venue === 'string' && meta.venue.trim()) {
@@ -169,14 +194,17 @@ async function buildGenericArxivBody(
   )
 
   const html = sanitizeCleanHtml(sections.join('\n'))
-  const wordCount = Math.max(20, abstract.split(/\s+/).filter(Boolean).length)
+  const wordCount = Math.max(
+    FALLBACK_MIN_WORD_COUNT,
+    abstract.split(/\s+/).filter(Boolean).length
+  )
 
   return {
     title,
     byline: cluster.author,
     siteName: 'arXiv',
     cleanHtml: html,
-    excerpt: abstract.slice(0, 320) || null,
+    excerpt: stripHtmlToSnippet(abstract, SNIPPET_MAX_CHARS) || null,
     wordCount,
     extractionFallback: false,
   }
@@ -224,7 +252,7 @@ async function extractArticleBody(
   try {
     const res = await cleanHttpFetch(targetUrl, {
       accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5',
-      timeoutMs: 10000,
+      timeoutMs: ARTICLE_FETCH_TIMEOUT_MS,
     })
     const contentType = (res.headers.get('content-type') ?? '').toLowerCase()
     if (!res.ok || (!contentType.includes('html') && !contentType.includes('xml'))) {
@@ -241,14 +269,14 @@ async function extractArticleBody(
     const textContent = (parsed?.textContent ?? '').trim()
     const wordCount = textContent.split(/\s+/).filter(Boolean).length
 
-    if (!parsed || !parsed.content || wordCount < 45) {
+    if (!parsed || !parsed.content || wordCount < MIN_ARTICLE_WORD_COUNT) {
       return {
         title: cluster.representativeTitle,
         byline: cluster.author,
         siteName: parsed?.siteName ?? safeHostname(targetUrl),
         cleanHtml: fallbackHtml,
         excerpt: cluster.snippet || null,
-        wordCount: Math.max(wordCount, 20),
+        wordCount: Math.max(wordCount, FALLBACK_MIN_WORD_COUNT),
         extractionFallback: true,
       }
     }
@@ -258,7 +286,9 @@ async function extractArticleBody(
       byline: parsed.byline || cluster.author,
       siteName: parsed.siteName || safeHostname(targetUrl),
       cleanHtml: sanitizeCleanHtml(parsed.content),
-      excerpt: parsed.excerpt ? stripHtmlToSnippet(parsed.excerpt, 280) : null,
+      excerpt: parsed.excerpt
+        ? stripHtmlToSnippet(parsed.excerpt, SNIPPET_MAX_CHARS)
+        : null,
       wordCount,
       extractionFallback: false,
     }
@@ -281,7 +311,7 @@ async function extractArticleBody(
  */
 export async function backfillMissingSnippets(
   appDb: AppDatabase,
-  maxClusters = 8
+  maxClusters = DEFAULT_BACKFILL_MAX_CLUSTERS
 ): Promise<number> {
   const candidates = appDb.db
     .prepare(
@@ -323,12 +353,12 @@ export async function backfillMissingSnippets(
       try {
         const res = await cleanHttpFetch(url, {
           accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5',
-          timeoutMs: 4000,
+          timeoutMs: BACKFILL_FETCH_TIMEOUT_MS,
         })
         if (!res.ok) return
         const ct = (res.headers.get('content-type') ?? '').toLowerCase()
         if (!ct.includes('html')) return
-        const html = (await res.text()).slice(0, 90000)
+        const html = (await res.text()).slice(0, BACKFILL_HTML_MAX_CHARS)
         const { document } = parseHTML(html)
         const metaDesc =
           document
@@ -341,12 +371,15 @@ export async function backfillMissingSnippets(
             .querySelector('meta[name="twitter:description"]')
             ?.getAttribute('content') ||
           ''
-        let snippet = stripHtmlToSnippet(metaDesc, 340)
-        if (snippet.length < 45) {
+        let snippet = stripHtmlToSnippet(metaDesc, SNIPPET_MAX_CHARS)
+        if (snippet.length < SNIPPET_MIN_CHARS) {
           for (const p of Array.from(document.querySelectorAll('article p, main p, p'))) {
-            const text = stripHtmlToSnippet(p.textContent ?? '', 340)
+            const text = stripHtmlToSnippet(
+              p.textContent ?? '',
+              SNIPPET_MAX_CHARS
+            )
             if (
-              text.length >= 60 &&
+              text.length >= BACKFILL_PARAGRAPH_MIN_CHARS &&
               !/^(?:cookie|subscribe|sign in|log in|javascript|we use cookies)/i.test(
                 text
               )
@@ -356,7 +389,7 @@ export async function backfillMissingSnippets(
             }
           }
         }
-        if (snippet.length >= 35) {
+        if (snippet.length >= SNIPPET_MIN_CHARS) {
           resolved.push({
             id: c.id,
             title: c.representative_title,
@@ -409,7 +442,7 @@ async function fetchInlineDiscussions(
   }
 
   const groups = await Promise.all(tasks)
-  return groups.flat().slice(0, 18)
+  return groups.flat().slice(0, MAX_INLINE_DISCUSSIONS)
 }
 
 async function fetchHnComments(commentsUrl: string): Promise<DiscussionComment[]> {
@@ -418,7 +451,7 @@ async function fetchHnComments(commentsUrl: string): Promise<DiscussionComment[]
     if (!idMatch) return []
     const res = await cleanHttpFetch(
       `https://hn.algolia.com/api/v1/items/${idMatch[1]}`,
-      { accept: 'application/json', timeoutMs: 7000 }
+      { accept: 'application/json', timeoutMs: DISCUSSION_FETCH_TIMEOUT_MS }
     )
     if (!res.ok) return []
     const data = (await res.json()) as {
@@ -447,7 +480,7 @@ async function fetchHnComments(commentsUrl: string): Promise<DiscussionComment[]
         replies:
           depth < 1
             ? children
-                .slice(0, 3)
+                .slice(0, HN_MAX_REPLIES)
                 .map((c) => mapNode(c, depth + 1))
                 .filter((x): x is DiscussionComment => Boolean(x))
             : [],
@@ -455,7 +488,7 @@ async function fetchHnComments(commentsUrl: string): Promise<DiscussionComment[]
     }
 
     return (data.children ?? [])
-      .slice(0, 8)
+      .slice(0, HN_MAX_COMMENTS)
       .map((c) => mapNode(c, 0))
       .filter((x): x is DiscussionComment => Boolean(x))
   } catch {
@@ -472,7 +505,7 @@ async function fetchLobstersComments(
       : `${commentsUrl.replace(/\/+$/, '')}.json`
     const res = await cleanHttpFetch(jsonUrl, {
       accept: 'application/json',
-      timeoutMs: 7000,
+      timeoutMs: DISCUSSION_FETCH_TIMEOUT_MS,
     })
     if (!res.ok) return []
     const data = (await res.json()) as {
@@ -481,7 +514,7 @@ async function fetchLobstersComments(
 
     return (data.comments ?? [])
       .filter((c) => Number(c.indent_level ?? 1) <= 1 && c.comment)
-      .slice(0, 8)
+      .slice(0, LOBSTERS_MAX_COMMENTS)
       .map((c) => ({
         id: `lob-c-${String(c.short_id ?? Math.random())}`,
         author: String(c.commenting_user ?? 'user'),
@@ -504,10 +537,13 @@ async function fetchRedditComments(
 ): Promise<DiscussionComment[]> {
   try {
     const cleanBase = commentsUrl.split('?')[0].replace(/\/+$/, '')
-    const res = await cleanHttpFetch(`${cleanBase}.json?limit=10&depth=2&raw_json=1`, {
-      accept: 'application/json',
-      timeoutMs: 7000,
-    })
+    const res = await cleanHttpFetch(
+      `${cleanBase}.json?limit=${REDDIT_FETCH_LIMIT}&depth=${REDDIT_FETCH_DEPTH}&raw_json=1`,
+      {
+        accept: 'application/json',
+        timeoutMs: DISCUSSION_FETCH_TIMEOUT_MS,
+      }
+    )
     if (!res.ok) return []
     const arr = (await res.json()) as Array<{
       data?: { children?: Array<{ kind?: string; data?: Record<string, unknown> }> }
@@ -515,7 +551,7 @@ async function fetchRedditComments(
     const commentListing = arr[1]?.data?.children ?? []
 
     const results: DiscussionComment[] = []
-    for (const entry of commentListing.slice(0, 7)) {
+    for (const entry of commentListing.slice(0, REDDIT_MAX_COMMENTS)) {
       if (entry.kind !== 't1' || !entry.data) continue
       const d = entry.data
       const body = String(d.body ?? '').trim()

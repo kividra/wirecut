@@ -1,4 +1,7 @@
-import { SOURCE_TRUST } from '../../shared/constants.ts'
+import {
+  MIN_LEXICAL_TERM_CHARS,
+  SOURCE_TRUST,
+} from '../../shared/constants.ts'
 import type { Source, Topic } from '../../shared/types.ts'
 import { discoverFeedsFromUrl, fetchRssSource } from '../connectors/rss.ts'
 import { CLEAN_SOURCE_CATALOG, GENERIC_BROAD_TAGS } from '../db/catalog.ts'
@@ -8,6 +11,7 @@ import {
   STOP_WORDS,
 } from '../db/database.ts'
 import {
+  CROSS_ENCODER_ACCEPT_PROB,
   DEFAULT_CROSS_ENCODER_MODEL,
   scorePairsWithCrossEncoder,
 } from '../embeddings/crossEncoder.ts'
@@ -46,6 +50,21 @@ const SKIP_LINKGRAPH_HOSTS = new Set([
   'linkedin.com',
 ])
 
+const DEFAULT_MAX_NEW_SOURCES = 3
+const DEFAULT_MAX_DOMAINS_TO_PROBE = 4
+const MAX_ACTIVE_TRIAL_SOURCES = 18
+const MIN_CURATED_SOURCES_PER_TOPIC = 3
+const CATALOG_SHORTLIST_CAP = 6
+const MIN_LINKED_SOURCES_BEFORE_HN_FALLBACK = 3
+const MIN_FALLBACK_PHRASE_CHARS = 4
+const PROBED_DOMAIN_COOLDOWN_DAYS = 7
+const ENDORSED_ARTICLE_SCAN_LIMIT = 12
+const ENDORSED_TITLE_PREVIEW_CHARS = 40
+const TOP_CLUSTERS_SCAN_LIMIT = 35
+const RSS_PROBE_SAMPLE_POSTS = 6
+const RSS_PROBE_SNIPPET_CHARS = 200
+const RSS_PROBE_TOP_MATCHES = 2
+
 export interface DiscoveryRunResult {
   addedSources: Source[]
   probedDomains: number
@@ -66,15 +85,16 @@ export async function runAutonomousDiscovery(
     return { addedSources: [], probedDomains: 0, skippedAtCap: false }
   }
 
-  const maxNew = opts.maxNew ?? 3
-  const maxDomainsToProbe = opts.maxDomainsToProbe ?? 4
+  const maxNew = opts.maxNew ?? DEFAULT_MAX_NEW_SOURCES
+  const maxDomainsToProbe =
+    opts.maxDomainsToProbe ?? DEFAULT_MAX_DOMAINS_TO_PROBE
   const staged = opts.staged ?? true
   const existingSources = appDb.listSources()
   const activeTrialCount = existingSources.filter(
     (s) => s.status === 'trial'
   ).length
 
-  if (!opts.ignoreTrialCap && activeTrialCount >= 18) {
+  if (!opts.ignoreTrialCap && activeTrialCount >= MAX_ACTIVE_TRIAL_SOURCES) {
     return { addedSources: [], probedDomains: 0, skippedAtCap: true }
   }
 
@@ -156,7 +176,7 @@ export async function runAutonomousDiscovery(
         s.topicId === t.id &&
         (s.status === 'active' || s.status === 'pinned')
     ).length
-    return curatedCount < 3
+    return curatedCount < MIN_CURATED_SOURCES_PER_TOPIC
   })
 
   const unseenCatalog = CLEAN_SOURCE_CATALOG.filter(
@@ -240,7 +260,7 @@ export async function runAutonomousDiscovery(
       }
 
       shortlist.sort((a, b) => b.sim - a.sim)
-      const topCandidates = shortlist.slice(0, 6)
+      const topCandidates = shortlist.slice(0, CATALOG_SHORTLIST_CAP)
 
       // Verify candidates without an explicit non-generic tag match via the calibrated
       // local Cross-Encoder so anisotropic bi-encoder baselines never leak unrelated tech blogs.
@@ -267,7 +287,8 @@ export async function runAutonomousDiscovery(
       }
 
       const verifiedCatalog = topCandidates.filter(
-        (c) => c.hasSpecificTag || (ceProbByCandidate.get(c) ?? 0) >= 0.5
+        (c) =>
+          c.hasSpecificTag || (ceProbByCandidate.get(c) ?? 0) >= CROSS_ENCODER_ACCEPT_PROB
       )
 
       for (const match of verifiedCatalog) {
@@ -330,13 +351,18 @@ export async function runAutonomousDiscovery(
       .listSources()
       .filter((s) => s.topicId === topic.id && s.status !== 'muted')
 
-    if (linkedForTopic.length >= 3) continue
+    if (linkedForTopic.length >= MIN_LINKED_SOURCES_BEFORE_HN_FALLBACK) {
+      continue
+    }
 
     // Fallback clean HN Algolia phrase query for broad non-compiled topics
     const cleanPhrase = topic.name.replace(/[^\w\s-]/g, '').trim()
     const hnQuery = `search:${cleanPhrase}`
     const hnKey = `hackernews::${hnQuery.toLowerCase()}`
-    if (cleanPhrase.length >= 4 && !existingKeys.has(hnKey)) {
+    if (
+      cleanPhrase.length >= MIN_FALLBACK_PHRASE_CHARS &&
+      !existingKeys.has(hnKey)
+    ) {
       const added = appDb.upsertSource({
         connectorType: 'hackernews',
         name: `HN Search: ${topic.name}`,
@@ -363,7 +389,9 @@ export async function runAutonomousDiscovery(
       topicId: string | null
       viaSource: string
     }> = []
-    const recentlyProbed = appDb.getRecentlyProbedDomains(7)
+    const recentlyProbed = appDb.getRecentlyProbedDomains(
+      PROBED_DOMAIN_COOLDOWN_DAYS
+    )
     const seenHosts = new Set<string>([...existingHosts, ...recentlyProbed])
 
     const addCandidateUrl = (
@@ -396,9 +424,9 @@ export async function runAutonomousDiscovery(
          WHERE (c.feedback = 1 OR c.saved_at IS NOT NULL)
            AND ac.extraction_fallback = 0
          ORDER BY coalesce(c.feedback_at, c.saved_at, c.published_at) DESC
-         LIMIT 12`
+         LIMIT ?`
       )
-      .all() as Array<{
+      .all(ENDORSED_ARTICLE_SCAN_LIMIT) as Array<{
       primary_topic_id: string | null
       representative_title: string
       clean_html: string
@@ -412,7 +440,10 @@ export async function runAutonomousDiscovery(
         addCandidateUrl(
           match[1],
           row.primary_topic_id,
-          `outbound link from "${row.representative_title.slice(0, 40)}"`
+          `outbound link from "${row.representative_title.slice(
+            0,
+            ENDORSED_TITLE_PREVIEW_CHARS
+          )}"`
         )
         if (candidateOrigins.length >= maxDomainsToProbe) break
       }
@@ -422,7 +453,7 @@ export async function runAutonomousDiscovery(
     const topClusters = appDb.queryClusters({
       includeStaged: true,
       hideDownvoted: true,
-      limit: 35,
+      limit: TOP_CLUSTERS_SCAN_LIMIT,
     })
 
     for (const c of topClusters) {
@@ -480,14 +511,20 @@ export async function runAutonomousDiscovery(
           }
 
           const probeRes = await fetchRssSource(probeSource)
-          const samplePosts = probeRes.items.slice(0, 6)
+          const samplePosts = probeRes.items.slice(0, RSS_PROBE_SAMPLE_POSTS)
           if (samplePosts.length === 0) {
             appDb.recordProbedDomain(cand.host, 'empty_feed')
             return
           }
 
           const { vectors: postVecs } = await embedTexts(
-            samplePosts.map((p) => `${p.title}. ${(p.snippet || '').slice(0, 200)}`),
+            samplePosts.map(
+              (p) =>
+                `${p.title}. ${(p.snippet || '').slice(
+                  0,
+                  RSS_PROBE_SNIPPET_CHARS
+                )}`
+            ),
             profile.embeddingConfig,
             profile.llmConfig
           )
@@ -512,7 +549,7 @@ export async function runAutonomousDiscovery(
           }
 
           bestPostScores.sort((a, b) => b.sim - a.sim)
-          const topSlice = bestPostScores.slice(0, 2)
+          const topSlice = bestPostScores.slice(0, RSS_PROBE_TOP_MATCHES)
           const avgTopSim =
             topSlice.length > 0
               ? topSlice.reduce((sum, x) => sum + x.sim, 0) / topSlice.length
@@ -531,19 +568,24 @@ export async function runAutonomousDiscovery(
                   const p = samplePosts[entry.idx]
                   return {
                     query: topicQuery,
-                    document: `${p.title}. ${(p.snippet || '').slice(0, 200)}`,
+                    document: `${p.title}. ${(p.snippet || '').slice(
+                      0,
+                      RSS_PROBE_SNIPPET_CHARS
+                    )}`,
                   }
                 }),
                 ceModel
               )
               passesRelevance =
-                ceProbs.length > 0 && Math.max(...ceProbs) >= 0.5
+                ceProbs.length > 0 && Math.max(...ceProbs) >= CROSS_ENCODER_ACCEPT_PROB
             } catch {
               // Scale-free lexical fallback when Cross-Encoder is unavailable
               const topicTerms = `${primaryMatchTopic.name} ${primaryMatchTopic.keywords.join(' ')}`
                 .toLowerCase()
                 .split(/[^a-z0-9]+/)
-                .filter((w) => w.length >= 2 && !STOP_WORDS.has(w))
+                .filter(
+                  (w) => w.length >= MIN_LEXICAL_TERM_CHARS && !STOP_WORDS.has(w)
+                )
               const sampleText = topSlice
                 .map((e) => {
                   const p = samplePosts[e.idx]

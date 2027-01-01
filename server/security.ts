@@ -1,6 +1,7 @@
 import crypto from 'node:crypto'
 import dns from 'node:dns/promises'
 import net from 'node:net'
+import { SESSION_TTL_SECONDS } from '../shared/constants.ts'
 
 export const SESSION_COOKIE_NAME = 'sf_session'
 
@@ -184,7 +185,9 @@ export function verifyPassword(input: string): boolean {
   return crypto.timingSafeEqual(a, b)
 }
 
-export function createSessionToken(ttlSeconds = 60 * 60 * 24 * 30): string {
+const FEED_TOKEN_HEX_LENGTH = 32
+
+export function createSessionToken(ttlSeconds = SESSION_TTL_SECONDS): string {
   const password = getConfiguredPassword()
   const exp = Math.floor(Date.now() / 1000) + ttlSeconds
   const payload = String(exp)
@@ -223,7 +226,7 @@ export function getFeedToken(): string {
     .createHmac('sha256', deriveSigningKey(password))
     .update('signalfeed-rss-feed-token-v1')
     .digest('hex')
-    .slice(0, 32)
+    .slice(0, FEED_TOKEN_HEX_LENGTH)
 }
 
 export function verifyFeedToken(token: string | undefined | null): boolean {
@@ -269,6 +272,10 @@ export function extractClientIp(headers: {
   return 'local'
 }
 
+const DEFAULT_LOGIN_MAX_FAILURES = 5
+const DEFAULT_LOGIN_WINDOW_MS = 15 * 60 * 1000
+const DEFAULT_LOGIN_MAX_TRACKED_KEYS = 5000
+
 export class LoginRateLimiter {
   private readonly maxFailures: number
   private readonly windowMs: number
@@ -280,9 +287,9 @@ export class LoginRateLimiter {
     windowMs?: number
     maxTrackedKeys?: number
   }) {
-    this.maxFailures = opts?.maxFailures ?? 5
-    this.windowMs = opts?.windowMs ?? 15 * 60 * 1000
-    this.maxTrackedKeys = opts?.maxTrackedKeys ?? 5000
+    this.maxFailures = opts?.maxFailures ?? DEFAULT_LOGIN_MAX_FAILURES
+    this.windowMs = opts?.windowMs ?? DEFAULT_LOGIN_WINDOW_MS
+    this.maxTrackedKeys = opts?.maxTrackedKeys ?? DEFAULT_LOGIN_MAX_TRACKED_KEYS
   }
 
   private prune(key: string, now: number): number[] {

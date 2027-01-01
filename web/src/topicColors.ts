@@ -29,6 +29,11 @@ export const CURATED_TOPIC_SWATCHES: ReadonlyArray<TopicSwatch> = [
   { name: 'Soft Sage', hex: '#96c29d' },
 ]
 
+const TOPIC_PILL_BG_ALPHA = 0.13
+const TOPIC_PILL_BORDER_ALPHA = 0.32
+const FNV1A_OFFSET_BASIS = 0x811c9dc5
+const FNV1A_PRIME = 0x01000193
+
 function hexToRgba(hex: string, alpha: number): string {
   const clean = hex.replace('#', '')
   const r = parseInt(clean.slice(0, 2), 16)
@@ -41,16 +46,16 @@ function buildHexPalette(hex: string): TopicPalette {
   return {
     dot: hex,
     fg: `color-mix(in srgb, ${hex} 88%, #ffffff)`,
-    bg: hexToRgba(hex, 0.13),
-    border: hexToRgba(hex, 0.32),
+    bg: hexToRgba(hex, TOPIC_PILL_BG_ALPHA),
+    border: hexToRgba(hex, TOPIC_PILL_BORDER_ALPHA),
   }
 }
 
 function fnv1aHash(str: string): number {
-  let hash = 0x811c9dc5
+  let hash = FNV1A_OFFSET_BASIS
   for (let i = 0; i < str.length; i += 1) {
     hash ^= str.charCodeAt(i)
-    hash = Math.imul(hash, 0x01000193)
+    hash = Math.imul(hash, FNV1A_PRIME)
   }
   return hash >>> 0
 }

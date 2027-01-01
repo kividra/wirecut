@@ -1,3 +1,4 @@
+import { TOPIC_WEIGHT } from '../../shared/constants.ts'
 import type { ConnectorType } from '../../shared/types.ts'
 
 export interface CatalogSourceTemplate {
@@ -41,7 +42,7 @@ export const STARTER_TOPICS: StarterTopicTemplate[] = [
       'gemini',
       'openai',
     ],
-    weight: 1.2,
+    weight: TOPIC_WEIGHT.default,
     defaultEnabled: true,
   },
   {
@@ -63,7 +64,7 @@ export const STARTER_TOPICS: StarterTopicTemplate[] = [
       'consensus',
       'postmortem',
     ],
-    weight: 1.15,
+    weight: TOPIC_WEIGHT.default,
     defaultEnabled: true,
   },
   {
@@ -81,7 +82,7 @@ export const STARTER_TOPICS: StarterTopicTemplate[] = [
       'tooling',
       'simplicity',
     ],
-    weight: 1.05,
+    weight: TOPIC_WEIGHT.default,
     defaultEnabled: true,
   },
   {
@@ -98,7 +99,7 @@ export const STARTER_TOPICS: StarterTopicTemplate[] = [
       'docker',
       'self-hosted',
     ],
-    weight: 1.0,
+    weight: TOPIC_WEIGHT.default,
     defaultEnabled: true,
   },
   {
@@ -116,7 +117,7 @@ export const STARTER_TOPICS: StarterTopicTemplate[] = [
       'biotech',
       'robotics',
     ],
-    weight: 1.0,
+    weight: TOPIC_WEIGHT.default,
     defaultEnabled: false,
   },
   {
@@ -133,7 +134,7 @@ export const STARTER_TOPICS: StarterTopicTemplate[] = [
       'cloud',
       'startup',
     ],
-    weight: 0.95,
+    weight: TOPIC_WEIGHT.default,
     defaultEnabled: false,
   },
 ]

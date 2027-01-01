@@ -10,6 +10,7 @@ import {
   X,
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
+import { API_KEY_MIN_LENGTH } from '@shared/constants.ts'
 import type {
   ScoutApplyItem,
   ScoutCandidateResult,
@@ -22,6 +23,11 @@ import type {
 } from '@shared/types.ts'
 import { api } from '../api.ts'
 import { LlmModelSelector } from './LlmModelSelector.tsx'
+
+const AUTO_MUTE_MIN_CLEAN_SOURCES = 3
+const PREVIEW_URL_MAX_CHARS = 44
+const PREVIEW_TITLES_MAX = 2
+const PREVIEW_FIREHOSES_MAX = 3
 
 const ROLE_META: Record<
   SourceEpistemicRole,
@@ -49,7 +55,7 @@ function isLlmReady(profile: UserProfile): boolean {
   const cfg = profile.llmConfig
   if (!cfg || cfg.provider === 'none') return false
   if (cfg.provider === 'ollama') return true
-  return Boolean(cfg.apiKey && cfg.apiKey.trim().length > 5)
+  return Boolean(cfg.apiKey && cfg.apiKey.trim().length >= API_KEY_MIN_LENGTH)
 }
 
 interface SourceScoutModalProps {
@@ -164,7 +170,8 @@ export function SourceScoutModal({
       setSelectedIds(initSelected)
       setScopeOverrides(initScopes)
       setMuteFirehoses(
-        res.verified.filter((c) => !c.antiInterestWarning).length >= 3 &&
+        res.verified.filter((c) => !c.antiInterestWarning).length >=
+          AUTO_MUTE_MIN_CLEAN_SOURCES &&
           res.broadFirehoses.length > 0
       )
     } catch (err) {
@@ -745,7 +752,9 @@ export function SourceScoutModal({
                                 rel="noopener noreferrer"
                                 style={{ color: 'var(--ink-secondary)' }}
                               >
-                                {c.siteUrl.replace(/^https?:\/\//, '').slice(0, 44)}{' '}
+                                {c.siteUrl
+                                  .replace(/^https?:\/\//, '')
+                                  .slice(0, PREVIEW_URL_MAX_CHARS)}{' '}
                                 ↗
                               </a>
                             </div>
@@ -759,9 +768,11 @@ export function SourceScoutModal({
                                   paddingLeft: 8,
                                 }}
                               >
-                                {c.sampleTitles.slice(0, 2).map((t, idx) => (
-                                  <div key={idx}>• {t}</div>
-                                ))}
+                                {c.sampleTitles
+                                  .slice(0, PREVIEW_TITLES_MAX)
+                                  .map((t, idx) => (
+                                    <div key={idx}>• {t}</div>
+                                  ))}
                               </div>
                             )}
 
@@ -862,11 +873,13 @@ export function SourceScoutModal({
                   Mute {result.broadFirehoses.length} broad default firehose
                   {result.broadFirehoses.length === 1 ? '' : 's'} (
                   {result.broadFirehoses
-                    .slice(0, 3)
+                    .slice(0, PREVIEW_FIREHOSES_MAX)
                     .map((f) => f.name)
                     .join(', ')}
-                  {result.broadFirehoses.length > 3 ? '…' : ''}) for cleaner
-                  primary-source signal
+                  {result.broadFirehoses.length > PREVIEW_FIREHOSES_MAX
+                    ? '…'
+                    : ''}
+                  ) for cleaner primary-source signal
                 </span>
               </label>
             )}

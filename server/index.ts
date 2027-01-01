@@ -6,10 +6,18 @@ import { Hono } from 'hono'
 import { cors } from 'hono/cors'
 import { z } from 'zod'
 import {
+  API_CREDENTIAL_MAX_LENGTH,
+  BRIEFING_ITEMS,
+  CONTENT_MIX_PRIMARY_SHARE,
+  CROSS_ENCODER_BG_MAX_PAIRS,
   DEFAULT_PORT,
   IMPRESSION_BATCH_MAX,
+  POSITIVE_TASTE_HISTORY_LIMIT,
+  SESSION_TTL_SECONDS,
   SOURCE_TRUST,
+  STREAM_LOAD_MORE_MIN_THRESHOLD,
   SYNC_INTERVAL_MINUTES,
+  TOPIC_NAME_MIN_LENGTH,
   TOPIC_WEIGHT,
 } from '../shared/constants.ts'
 import type {
@@ -68,6 +76,43 @@ import {
   verifyPassword,
   verifySessionToken,
 } from './security.ts'
+
+const MAX_ANTI_INTERESTS_CHARS = 4000
+const MAX_MUTED_TERM_CHARS = 120
+const MAX_MUTED_TERMS = 200
+const MAX_BRIEFING_TIME_CHARS = 16
+const MAX_BRIEFING_TIMES = 12
+const MAX_MODEL_NAME_CHARS = 160
+const MIN_MODEL_NAME_CHARS = 3
+const MAX_SAVED_MODELS = 30
+const MAX_COACH_MESSAGE_CHARS = 2000
+const MAX_COACH_MESSAGES = 20
+const MIN_OPML_XML_CHARS = 10
+const MAX_OPML_XML_CHARS = 1_000_000
+const MIN_DISCOVER_URL_CHARS = 2
+const MANUAL_DISCOVERY_MAX_NEW = 4
+const MAX_STEERING_NOTE_CHARS = 400
+const MAX_SCOUT_APPLY_BATCH = 30
+const MAX_SOURCE_NAME_CHARS = 160
+const MAX_SOURCE_URL_CHARS = 600
+const MAX_SCOUT_RATIONALE_CHARS = 600
+const MAX_SCOUT_META_NOTE_CHARS = 300
+const MAX_SCOUT_TOPIC_NAME_CHARS = 140
+const MAX_SCOUT_TOPIC_LIST = 20
+const MAX_ISO_TIMESTAMP_CHARS = 64
+const STREAM_DEFAULT_LIMIT = 30
+const STREAM_MAX_LIMIT = 200
+const RERANK_POOL_MULTIPLIER = 3
+const RERANK_POOL_MIN = 180
+const RERANK_POOL_MAX = 260
+const LOAD_MORE_MAX_EXCLUDES = 2000
+const LOAD_MORE_POOL_BUFFER = 120
+const LOAD_MORE_PAGE_SIZE = 25
+const LOAD_MORE_SEED_TAIL = 4
+const LOAD_MORE_CANDIDATE_CAP = 80
+const SYNDICATION_FEED_LIMIT = 30
+const STATIC_ASSET_MAX_AGE_SEC = 31536000
+const SHUTDOWN_FORCE_EXIT_MS = 4000
 
 export interface ServerAppOptions {
   staticDir?: string
@@ -194,7 +239,7 @@ export function createServerApp(
       'HttpOnly',
       'SameSite=Lax',
       'Path=/',
-      `Max-Age=${60 * 60 * 24 * 30}`,
+      `Max-Age=${SESSION_TTL_SECONDS}`,
       ...(isHttps ? ['Secure'] : []),
     ]
     c.header('Set-Cookie', cookieParts.join('; '))
@@ -275,8 +320,11 @@ export function createServerApp(
   app.put('/api/profile', async (c) => {
     const profilePatchSchema = z.object({
       onboardingCompleted: z.boolean().optional(),
-      antiInterestsText: z.string().max(4000).optional(),
-      mutedTerms: z.array(z.string().max(120)).max(200).optional(),
+      antiInterestsText: z.string().max(MAX_ANTI_INTERESTS_CHARS).optional(),
+      mutedTerms: z
+        .array(z.string().max(MAX_MUTED_TERM_CHARS))
+        .max(MAX_MUTED_TERMS)
+        .optional(),
       briefingSchedule: z
         .object({
           syncIntervalMinutes: z
@@ -284,8 +332,15 @@ export function createServerApp(
             .min(SYNC_INTERVAL_MINUTES.min)
             .max(SYNC_INTERVAL_MINUTES.max)
             .optional(),
-          briefingTimes: z.array(z.string().max(16)).max(12).optional(),
-          maxBriefingItems: z.number().min(3).max(50).optional(),
+          briefingTimes: z
+            .array(z.string().max(MAX_BRIEFING_TIME_CHARS))
+            .max(MAX_BRIEFING_TIMES)
+            .optional(),
+          maxBriefingItems: z
+            .number()
+            .min(BRIEFING_ITEMS.min)
+            .max(BRIEFING_ITEMS.max)
+            .optional(),
         })
         .optional(),
       llmConfig: z
@@ -302,9 +357,9 @@ export function createServerApp(
               'ollama',
             ])
             .optional(),
-          apiKey: z.string().max(512).optional(),
-          model: z.string().max(160).optional(),
-          baseUrl: z.string().max(512).optional(),
+          apiKey: z.string().max(API_CREDENTIAL_MAX_LENGTH).optional(),
+          model: z.string().max(MAX_MODEL_NAME_CHARS).optional(),
+          baseUrl: z.string().max(API_CREDENTIAL_MAX_LENGTH).optional(),
           webSearchEnabled: z.boolean().optional(),
         })
         .optional(),
@@ -320,13 +375,19 @@ export function createServerApp(
               'ollama',
             ])
             .optional(),
-          model: z.string().max(160).optional(),
-          apiKey: z.string().max(512).optional(),
-          baseUrl: z.string().max(512).optional(),
+          model: z.string().max(MAX_MODEL_NAME_CHARS).optional(),
+          apiKey: z.string().max(API_CREDENTIAL_MAX_LENGTH).optional(),
+          baseUrl: z.string().max(API_CREDENTIAL_MAX_LENGTH).optional(),
           textStrategy: z.enum(['concise', 'rich']).optional(),
-          savedModels: z.array(z.string().max(160)).max(30).optional(),
-          crossEncoderModel: z.string().max(160).optional(),
-          savedCrossEncoderModels: z.array(z.string().max(160)).max(30).optional(),
+          savedModels: z
+            .array(z.string().max(MAX_MODEL_NAME_CHARS))
+            .max(MAX_SAVED_MODELS)
+            .optional(),
+          crossEncoderModel: z.string().max(MAX_MODEL_NAME_CHARS).optional(),
+          savedCrossEncoderModels: z
+            .array(z.string().max(MAX_MODEL_NAME_CHARS))
+            .max(MAX_SAVED_MODELS)
+            .optional(),
         })
         .optional(),
       uiPrefs: z
@@ -370,7 +431,10 @@ export function createServerApp(
   ])
   const contentMixSchema = z.object({
     primaryKind: contentKindEnum.nullable(),
-    primaryShare: z.number().min(0.3).max(0.9),
+    primaryShare: z
+      .number()
+      .min(CONTENT_MIX_PRIMARY_SHARE.min)
+      .max(CONTENT_MIX_PRIMARY_SHARE.max),
     enabledKinds: z.array(contentKindEnum).min(1),
   })
 
@@ -382,7 +446,7 @@ export function createServerApp(
         .array(
           z.object({
             id: z.string().optional(),
-            name: z.string().min(2),
+            name: z.string().min(TOPIC_NAME_MIN_LENGTH),
             description: z.string(),
             keywords: z.array(z.string()).optional(),
             weight: z
@@ -403,7 +467,9 @@ export function createServerApp(
     if (
       payload.topics &&
       payload.topics.length > 0 &&
-      !payload.topics.some((t) => t.enabled !== false && t.name.trim().length >= 2)
+      !payload.topics.some(
+        (t) => t.enabled !== false && t.name.trim().length >= TOPIC_NAME_MIN_LENGTH
+      )
     ) {
       return c.json(
         { error: 'Select or add at least one interest topic to continue.' },
@@ -463,14 +529,14 @@ export function createServerApp(
   })
 
   app.post('/api/ranking-model/cross-encode', async (c) => {
-    void runCrossEncoderBackgroundPass(appDb, 40)
+    void runCrossEncoderBackgroundPass(appDb, CROSS_ENCODER_BG_MAX_PAIRS)
     return c.json({ started: true, rankingModel: getRankingModelState(appDb) })
   })
 
   app.post('/api/embeddings/verify', async (c) => {
     const { model, kind } = z
       .object({
-        model: z.string().min(3).max(160),
+        model: z.string().min(MIN_MODEL_NAME_CHARS).max(MAX_MODEL_NAME_CHARS),
         kind: z.enum(['bi_encoder', 'cross_encoder']).default('bi_encoder'),
       })
       .parse(await c.req.json())
@@ -549,7 +615,7 @@ export function createServerApp(
   app.post('/api/topics', async (c) => {
     const schema = z.object({
       id: z.string().optional(),
-      name: z.string().min(2),
+      name: z.string().min(TOPIC_NAME_MIN_LENGTH),
       description: z.string().default(''),
       keywords: z.array(z.string()).optional(),
       weight: z
@@ -649,12 +715,12 @@ export function createServerApp(
         .array(
           z.object({
             role: z.enum(['user', 'assistant']),
-            content: z.string().trim().min(1).max(2000),
+            content: z.string().trim().min(1).max(MAX_COACH_MESSAGE_CHARS),
           })
         )
         .min(1)
-        .max(20),
-      model: z.string().trim().max(160).optional(),
+        .max(MAX_COACH_MESSAGES),
+      model: z.string().trim().max(MAX_MODEL_NAME_CHARS).optional(),
     })
     const input = schema.parse(await c.req.json())
     try {
@@ -688,7 +754,9 @@ export function createServerApp(
 
   app.post('/api/sources/opml', async (c) => {
     const { opmlXml } = z
-      .object({ opmlXml: z.string().min(10).max(1_000_000) })
+      .object({
+        opmlXml: z.string().min(MIN_OPML_XML_CHARS).max(MAX_OPML_XML_CHARS),
+      })
       .parse(await c.req.json())
 
     const parsedFeeds = parseOpmlFeeds(opmlXml)
@@ -771,7 +839,7 @@ export function createServerApp(
 
   app.post('/api/sources/discover', async (c) => {
     const { url } = z
-      .object({ url: z.string().min(2) })
+      .object({ url: z.string().min(MIN_DISCOVER_URL_CHARS) })
       .parse(await c.req.json())
     try {
       const candidates = await discoverFeedsFromUrl(url)
@@ -794,7 +862,7 @@ export function createServerApp(
   app.post('/api/sources/discover-auto', async (c) => {
     const disc = await runAutonomousDiscovery(appDb, {
       staged: false,
-      maxNew: 4,
+      maxNew: MANUAL_DISCOVERY_MAX_NEW,
       ignoreTrialCap: true,
     })
     if (disc.addedSources.length > 0) {
@@ -827,8 +895,8 @@ export function createServerApp(
           'ollama',
         ])
         .optional(),
-      apiKey: z.string().max(400).optional(),
-      baseUrl: z.string().max(400).optional(),
+      apiKey: z.string().max(API_CREDENTIAL_MAX_LENGTH).optional(),
+      baseUrl: z.string().max(API_CREDENTIAL_MAX_LENGTH).optional(),
     })
     const input = schema.parse(await c.req.json().catch(() => ({})))
     const saved = appDb.getProfile().llmConfig
@@ -879,8 +947,8 @@ export function createServerApp(
       topicId: z.string().nullable().optional(),
       depth: z.enum(['fast', 'deep']).optional(),
       includeTasteHistory: z.boolean().optional(),
-      steeringNote: z.string().max(400).optional(),
-      model: z.string().trim().max(160).optional(),
+      steeringNote: z.string().max(MAX_STEERING_NOTE_CHARS).optional(),
+      model: z.string().trim().max(MAX_MODEL_NAME_CHARS).optional(),
     })
     const input = schema.parse(await c.req.json().catch(() => ({})))
     try {
@@ -913,9 +981,9 @@ export function createServerApp(
               'bluesky',
               'arxiv',
             ]),
-            name: z.string().min(1).max(160),
-            urlOrQuery: z.string().min(1).max(600),
-            siteUrl: z.string().max(600).default(''),
+            name: z.string().min(1).max(MAX_SOURCE_NAME_CHARS),
+            urlOrQuery: z.string().min(1).max(MAX_SOURCE_URL_CHARS),
+            siteUrl: z.string().max(MAX_SOURCE_URL_CHARS).default(''),
             topicId: z.string().nullable(),
             status: z.enum(['active', 'trial', 'pinned']).default('active'),
             scoutMeta: z.object({
@@ -925,18 +993,21 @@ export function createServerApp(
                 'skeptic_contrarian',
                 'artifact_stream',
               ]),
-              rationale: z.string().max(600),
-              blindspotCovered: z.string().max(300),
-              knownBias: z.string().max(300),
+              rationale: z.string().max(MAX_SCOUT_RATIONALE_CHARS),
+              blindspotCovered: z.string().max(MAX_SCOUT_META_NOTE_CHARS),
+              knownBias: z.string().max(MAX_SCOUT_META_NOTE_CHARS),
               verifiedPostsPerMonth: z.number().nullable().optional(),
               verifiedAvgWords: z.number().nullable().optional(),
-              scoutedForTopics: z.array(z.string().max(140)).max(20).optional(),
-              scoutedAt: z.string().max(64),
+              scoutedForTopics: z
+                .array(z.string().max(MAX_SCOUT_TOPIC_NAME_CHARS))
+                .max(MAX_SCOUT_TOPIC_LIST)
+                .optional(),
+              scoutedAt: z.string().max(MAX_ISO_TIMESTAMP_CHARS),
             }),
           })
         )
-        .max(30),
-      muteSourceIds: z.array(z.string()).max(30).optional(),
+        .max(MAX_SCOUT_APPLY_BATCH),
+      muteSourceIds: z.array(z.string()).max(MAX_SCOUT_APPLY_BATCH).optional(),
     })
 
     const input = schema.parse(await c.req.json())
@@ -1115,7 +1186,7 @@ export function createServerApp(
     const modelId = getEmbeddingModelId(effCfg)
     const positiveEntries =
       !skipExploration && explorationMode !== 'off'
-        ? appDb.getPositiveFeedbackEntries(120)
+        ? appDb.getPositiveFeedbackEntries(POSITIVE_TASTE_HISTORY_LIMIT)
         : []
     const vectors = appDb.getEmbeddingsForClusterIds(
       [...clusterIds, ...positiveEntries.map((e) => e.id)],
@@ -1171,8 +1242,8 @@ export function createServerApp(
         : undefined
     const rawLimit = Number(c.req.query('limit'))
     const limit = Number.isFinite(rawLimit)
-      ? Math.max(1, Math.min(200, Math.floor(rawLimit)))
-      : 30
+      ? Math.max(1, Math.min(STREAM_MAX_LIMIT, Math.floor(rawLimit)))
+      : STREAM_DEFAULT_LIMIT
     const rawOffset = Number(c.req.query('offset'))
     const offset = Number.isFinite(rawOffset)
       ? Math.max(0, Math.floor(rawOffset))
@@ -1192,7 +1263,10 @@ export function createServerApp(
 
     const fetchLimit =
       shouldRerank || contentKind
-        ? Math.min(260, Math.max(limit * 3, 180))
+        ? Math.min(
+            RERANK_POOL_MAX,
+            Math.max(limit * RERANK_POOL_MULTIPLIER, RERANK_POOL_MIN)
+          )
         : limit
 
     let clusters = appDb.queryClusters({
@@ -1306,7 +1380,7 @@ export function createServerApp(
       unreadOnly: z.boolean().optional(),
       showGated: z.boolean().optional(),
       q: z.string().optional(),
-      excludeIds: z.array(z.string()).max(2000).optional(),
+      excludeIds: z.array(z.string()).max(LOAD_MORE_MAX_EXCLUDES).optional(),
     })
     const body = loadMoreSchema.parse(await c.req.json().catch(() => ({})))
 
@@ -1336,7 +1410,7 @@ export function createServerApp(
         unreadOnly: Boolean(body.unreadOnly),
         includeGated: Boolean(body.showGated),
         searchQuery: body.q || undefined,
-        limit: excludeSet.size + 120,
+        limit: excludeSet.size + LOAD_MORE_POOL_BUFFER,
         offset: 0,
       })
       const remaining = pool.filter(
@@ -1345,10 +1419,10 @@ export function createServerApp(
           (!body.contentKind || item.contentKind === body.contentKind)
       )
       if (!shouldRerank || remaining.length <= 1) {
-        return remaining.slice(0, 25)
+        return remaining.slice(0, LOAD_MORE_PAGE_SIZE)
       }
 
-      const tailIds = excludeList.slice(-4)
+      const tailIds = excludeList.slice(-LOAD_MORE_SEED_TAIL)
       const seedWindow =
         tailIds.length > 0
           ? appDb.queryClusters({
@@ -1359,7 +1433,7 @@ export function createServerApp(
             })
           : []
 
-      const candidates = remaining.slice(0, 80)
+      const candidates = remaining.slice(0, LOAD_MORE_CANDIDATE_CAP)
       const { vectors, positiveCentroids, sourceInteractionCounts } =
         buildStreamRerankContext(
           profile,
@@ -1369,7 +1443,7 @@ export function createServerApp(
         )
 
       return diversifyClusters(candidates, vectors, {
-        limit: 25,
+        limit: LOAD_MORE_PAGE_SIZE,
         mode: diversityMode,
         explorationMode,
         skipTopicDiversity: Boolean(body.topicId),
@@ -1395,7 +1469,11 @@ export function createServerApp(
         body.connectorType === 'arxiv')
 
     let deepFetched = 0
-    if (supportsDeepArchive && nextClusters.length < 10 && !body.q) {
+    if (
+      supportsDeepArchive &&
+      nextClusters.length < STREAM_LOAD_MORE_MIN_THRESHOLD &&
+      !body.q
+    ) {
       const deep = await digDeeperForStream(appDb, {
         topicId: body.topicId || undefined,
       })
@@ -1541,7 +1619,7 @@ export function createServerApp(
     }
     const clusters = appDb.queryClusters({
       hideDownvoted: true,
-      limit: 30,
+      limit: SYNDICATION_FEED_LIMIT,
     })
     const origin = new URL(c.req.url).origin
     const xml = buildCuratedRssXml(clusters, origin)
@@ -1602,7 +1680,9 @@ export function createServerApp(
           return c.body(buf, 200, {
             'Content-Type': contentType,
             ...(normalized.startsWith('assets/')
-              ? { 'Cache-Control': 'public, max-age=31536000, immutable' }
+              ? {
+                  'Cache-Control': `public, max-age=${STATIC_ASSET_MAX_AGE_SEC}, immutable`,
+                }
               : {}),
           })
         }
@@ -1667,7 +1747,7 @@ export async function startWirecutServer(opts: {
                 // ignore
               }
               resClose()
-            }, 4000)
+            }, SHUTDOWN_FORCE_EXIT_MS)
             forceTimer.unref()
             server.close(() => {
               clearTimeout(forceTimer)

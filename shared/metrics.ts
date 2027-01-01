@@ -1,3 +1,4 @@
+import { CONTENT_MIX_PRIMARY_SHARE } from './constants.ts'
 import type {
   ContentKind,
   RankingFeatureKey,
@@ -293,11 +294,11 @@ const VALID_CONTENT_KIND_SET = new Set<string>(ALL_CONTENT_KINDS)
 export function defaultContentMixForLens(
   _lens: ResolvedReaderLens
 ): TopicContentMix {
-  // Domain-agnostic default: let relevance, velocity, novelty, and personal taste rank naturally
+  // Domain-agnostic default: let relevance, novelty, and personal taste rank naturally
   // across all content types without forcing any hardcoded paper/release quota.
   return {
     primaryKind: null,
-    primaryShare: 0.5,
+    primaryShare: CONTENT_MIX_PRIMARY_SHARE.default,
     enabledKinds: [...ALL_CONTENT_KINDS],
   }
 }
@@ -336,7 +337,12 @@ export function normalizeContentMix(
 
   const shareNum = Number(raw.primaryShare)
   const primaryShare = Number.isFinite(shareNum)
-    ? Number(Math.max(0.3, Math.min(0.9, shareNum)).toFixed(2))
+    ? Number(
+        Math.max(
+          CONTENT_MIX_PRIMARY_SHARE.min,
+          Math.min(CONTENT_MIX_PRIMARY_SHARE.max, shareNum)
+        ).toFixed(2)
+      )
     : defaults.primaryShare
 
   return {

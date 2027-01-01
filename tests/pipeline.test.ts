@@ -3414,4 +3414,125 @@ describe('Wirecut Core Pipeline & API', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true })
     }
   })
+
+  it('keeps Cross-Encoder cache keys and staleness horizons identical between background pass and ranker for scouted aggregators', async () => {
+    const appDb = new AppDatabase(':memory:')
+    for (const t of appDb.listTopics()) appDb.deleteTopic(t.id)
+
+    const topic = appDb.upsertTopic({
+      name: 'AI & LLM Research',
+      description: 'Generalization theory and recursive self-improvement in language models.',
+      keywords: ['Generalization', 'RSI'],
+      lens: 'researcher',
+      enabled: true,
+    })
+
+    // Pinned & scouted aggregator source (NOT rss/bluesky): must NOT be treated as has_curated_source,
+    // and must share the same 180-day research/scouted staleness window in both passes.
+    const scoutedHn = appDb.upsertSource({
+      connectorType: 'hackernews',
+      name: 'Scouted HN Generalization Stream',
+      urlOrQuery: 'hn-topic:generalization',
+      siteUrl: 'https://news.ycombinator.com',
+      topicId: topic.id,
+      status: 'pinned',
+      scoutMeta: {
+        epistemicRole: 'research_frontier',
+        rationale: 'Targeted HN discussions on generalization theory',
+        blindspotCovered: 'Empirical critiques',
+        knownBias: 'Practitioner skew',
+        scoutedAt: new Date().toISOString(),
+      },
+    })
+
+    const daysAgoIso = (days: number) =>
+      new Date(Date.now() - days * 24 * 3600 * 1000).toISOString()
+
+    ingestSourceItems(appDb, scoutedHn, [
+      {
+        externalId: 'hn-ce-fresh',
+        url: 'https://example.org/generalization-grokking-2026',
+        title: 'Out-of-distribution generalization and grokking bounds in deep transformers',
+        snippet:
+          'Theoretical and empirical study of generalization bounds and phase transitions in neural networks.',
+        publishedAt: daysAgoIso(3),
+        scorePoints: 180,
+        commentCount: 64,
+      },
+      {
+        externalId: 'hn-ce-120d',
+        url: 'https://example.org/rsi-verification-120d',
+        title: 'Recursive self-improvement stability under formal verifier feedback',
+        snippet:
+          'Analysis of iterative self-improvement loops and generalization drift across verifier generations.',
+        publishedAt: daysAgoIso(120),
+        scorePoints: 210,
+        commentCount: 72,
+      },
+      {
+        externalId: 'hn-ce-anchor',
+        url: 'https://example.org/generalization-scaling-anchor',
+        title: 'Empirical scaling laws for compositional generalization in neural networks',
+        snippet:
+          'Systematic evaluation of out-of-distribution generalization across transformer architectures.',
+        publishedAt: daysAgoIso(10),
+        scorePoints: 140,
+        commentCount: 42,
+      },
+      {
+        externalId: 'hn-ce-anchor-2',
+        url: 'https://example.org/rsi-benchmark-anchor',
+        title: 'Evaluating recursive self-improvement on formal theorem proving benchmarks',
+        snippet:
+          'Controlled experiments measuring self-improvement gains and generalization limits in proof synthesis.',
+        publishedAt: daysAgoIso(20),
+        scorePoints: 130,
+        commentCount: 38,
+      },
+    ])
+
+    await recomputeAllClusterScores(appDb)
+    const firstPass = await runCrossEncoderBackgroundPass(appDb, 20)
+    expect(firstPass.scoredPairs).toBe(4)
+
+    const allClusters = appDb.queryClusters({ includeGated: true })
+    expect(allClusters).toHaveLength(4)
+
+    // Second pass must hit cache for all four items (0 newly scored pairs)
+    const secondPass = await runCrossEncoderBackgroundPass(appDb, 20)
+    expect(secondPass.scoredPairs).toBe(0)
+
+    // Prove recomputeAllClusterScores computes the EXACT same content_hash as runCrossEncoderBackgroundPass:
+    // holding the other two clusters at 0.50 and flipping each target's cached prob from 0.05 -> 0.95
+    // on the existing hash row must directly shift its tier1_score.
+    const freshCluster = allClusters.find((c) =>
+      c.canonicalUrl.includes('generalization-grokking-2026')
+    )!
+    const agedCluster = allClusters.find((c) =>
+      c.canonicalUrl.includes('rsi-verification-120d')
+    )!
+
+    const measureWithProb = async (clusterId: string, prob: number) => {
+      appDb.db
+        .prepare('UPDATE cross_encoder_scores SET prob = ? WHERE topic_id = ?')
+        .run(0.5, topic.id)
+      appDb.db
+        .prepare(
+          'UPDATE cross_encoder_scores SET prob = ? WHERE topic_id = ? AND cluster_id = ?'
+        )
+        .run(prob, topic.id, clusterId)
+      await recomputeAllClusterScores(appDb)
+      return appDb.getClusterById(clusterId)!.tier1Score
+    }
+
+    const freshLow = await measureWithProb(freshCluster.id, 0.05)
+    const freshHigh = await measureWithProb(freshCluster.id, 0.95)
+    const agedLow = await measureWithProb(agedCluster.id, 0.05)
+    const agedHigh = await measureWithProb(agedCluster.id, 0.95)
+
+    expect(freshHigh).toBeGreaterThan(freshLow)
+    expect(agedHigh).toBeGreaterThan(agedLow)
+    appDb.db.close()
+  })
 })
+

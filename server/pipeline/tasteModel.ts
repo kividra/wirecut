@@ -26,9 +26,18 @@ export interface MultiInterestTasteProfile {
   clusterCount: number
 }
 
+const MS_PER_DAY = 86400000
 const DEFAULT_HALF_LIFE_DAYS = 14
 const DEFAULT_RECENCY_FLOOR = 0.15
+const UNKNOWN_TIMESTAMP_WEIGHT = 0.5
 const RELATIVE_DISPERSION_THRESHOLD = 0.65 // Accept K -> K+1 only if dispersion drops >= 35%
+const DEFAULT_MAX_CLUSTERS = 3
+const MIN_SAMPLES_FOR_SPLIT = 4
+const MIN_DISPERSION_EPS = 1e-6
+const KMEANS_EM_ITERATIONS = 4
+const MIN_CLUSTER_SIZE = 2
+const MAX_POSITIVE_CLUSTERS_PER_TOPIC = 3
+const MAX_NEGATIVE_CLUSTERS_PER_TOPIC = 2
 
 /**
  * Unified exponential recency decay for explicit feedback:
@@ -40,10 +49,10 @@ export function computeRecencyWeight(
   halfLifeDays = DEFAULT_HALF_LIFE_DAYS,
   floor = DEFAULT_RECENCY_FLOOR
 ): number {
-  if (!timestampIso) return 0.5
+  if (!timestampIso) return UNKNOWN_TIMESTAMP_WEIGHT
   const parsed = new Date(timestampIso).getTime()
-  if (Number.isNaN(parsed)) return 0.5
-  const ageDays = Math.max(0, (nowMs - parsed) / 86400000)
+  if (Number.isNaN(parsed)) return UNKNOWN_TIMESTAMP_WEIGHT
+  const ageDays = Math.max(0, (nowMs - parsed) / MS_PER_DAY)
   const decay = Math.pow(2, -ageDays / Math.max(1, halfLifeDays))
   return floor + (1 - floor) * decay
 }
@@ -107,13 +116,13 @@ function sphericalDispersion(
 }
 
 /**
- * Deterministic weighted spherical k-means (farthest-point seeding + 4 EM iterations)
+ * Deterministic weighted spherical k-means (farthest-point seeding + EM iterations)
  * with model-agnostic relative spherical dispersion reduction.
  * Returns each cluster's unit centroid together with its peak recency freshness.
  */
 export function clusterWeightedCentroids(
   samples: WeightedVectorSample[],
-  maxClusters = 3
+  maxClusters = DEFAULT_MAX_CLUSTERS
 ): WeightedCentroid[] {
   if (samples.length === 0) return []
   const single = computeWeightedCentroid(samples)
@@ -122,15 +131,20 @@ export function clusterWeightedCentroids(
     vector: single,
     freshness: maxSampleWeight(samples),
   }
-  if (samples.length < 4 || maxClusters <= 1) return [singleEntry]
+  if (samples.length < MIN_SAMPLES_FOR_SPLIT || maxClusters <= 1) {
+    return [singleEntry]
+  }
 
   let bestCentroids: WeightedCentroid[] = [singleEntry]
   let prevDispersion = sphericalDispersion(samples, [single]).dispersion
-  if (prevDispersion <= 1e-6) return bestCentroids
+  if (prevDispersion <= MIN_DISPERSION_EPS) return bestCentroids
 
-  const maxK = Math.min(maxClusters, Math.floor(samples.length / 2))
+  const maxK = Math.min(
+    maxClusters,
+    Math.floor(samples.length / MIN_CLUSTER_SIZE)
+  )
 
-  for (let k = 2; k <= maxK; k += 1) {
+  for (let k = MIN_CLUSTER_SIZE; k <= maxK; k += 1) {
     // 1. Deterministic farthest-point seeding (start from highest-weight sample)
     let firstIdx = 0
     for (let i = 1; i < samples.length; i += 1) {
@@ -158,13 +172,13 @@ export function clusterWeightedCentroids(
 
     if (seeds.length < k) break
 
-    // 2. 4 iterations of weighted spherical k-means
+    // 2. Fixed iterations of weighted spherical k-means
     let centroids = seeds
     let assignments: number[] = []
     let dispersion = prevDispersion
     let finalBuckets: WeightedVectorSample[][] = []
 
-    for (let iter = 0; iter < 4; iter += 1) {
+    for (let iter = 0; iter < KMEANS_EM_ITERATIONS; iter += 1) {
       const step = sphericalDispersion(samples, centroids)
       assignments = step.assignments
       dispersion = step.dispersion
@@ -200,10 +214,10 @@ export function clusterWeightedCentroids(
     dispersion = finalStep.dispersion
     assignments = finalStep.assignments
 
-    // Verify every cluster has >= 2 items
+    // Verify every cluster meets the minimum cluster size
     const counts = Array.from({ length: k }, () => 0)
     for (const a of assignments) counts[a] += 1
-    const allHaveMinSize = counts.every((c) => c >= 2)
+    const allHaveMinSize = counts.every((c) => c >= MIN_CLUSTER_SIZE)
 
     if (
       allHaveMinSize &&
@@ -224,14 +238,14 @@ export function clusterWeightedCentroids(
 
 export function clusterWeightedVectors(
   samples: WeightedVectorSample[],
-  maxClusters = 3
+  maxClusters = DEFAULT_MAX_CLUSTERS
 ): Float32Array[] {
   return clusterWeightedCentroids(samples, maxClusters).map((c) => c.vector)
 }
 
 /**
  * Builds recency-weighted, multi-interest taste centroids grouped by topic
- * with automatic intra-topic sub-clustering (up to 3 positive, 2 negative per topic).
+ * with automatic intra-topic sub-clustering.
  */
 export function buildMultiInterestTasteProfile(
   samples: TasteFeedbackSample[],
@@ -256,12 +270,16 @@ export function buildMultiInterestTasteProfile(
 
   const positiveWeighted: WeightedCentroid[] = []
   for (const group of posByTopic.values()) {
-    positiveWeighted.push(...clusterWeightedCentroids(group, 3))
+    positiveWeighted.push(
+      ...clusterWeightedCentroids(group, MAX_POSITIVE_CLUSTERS_PER_TOPIC)
+    )
   }
 
   const negativeWeighted: WeightedCentroid[] = []
   for (const group of negByTopic.values()) {
-    negativeWeighted.push(...clusterWeightedCentroids(group, 2))
+    negativeWeighted.push(
+      ...clusterWeightedCentroids(group, MAX_NEGATIVE_CLUSTERS_PER_TOPIC)
+    )
   }
 
   return {

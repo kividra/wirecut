@@ -20,7 +20,11 @@ import {
   X,
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { IMPRESSION_BATCH_MAX } from '@shared/constants.ts'
+import {
+  IMPRESSION_BATCH_MAX,
+  STREAM_LOAD_MORE_MIN_THRESHOLD,
+  TOAST_DURATION_MS,
+} from '@shared/constants.ts'
 import { ALL_CONTENT_KINDS, CONTENT_KIND_META } from '@shared/metrics.ts'
 import type {
   CleanArticleResponse,
@@ -62,6 +66,17 @@ const CONNECTOR_CHANNELS: ReadonlyArray<readonly [ConnectorType, string]> = [
   ['arxiv', 'ArXiv'],
   ['reddit', 'Reddit'],
 ]
+
+const MAX_VISIBLE_TOASTS = 3
+const SEARCH_DEBOUNCE_MS = 220
+const INSTANT_FILTER_CAP = 60
+const INITIAL_STREAM_LIMIT = 120
+const FILTERED_STREAM_LIMIT = 50
+const IMPRESSION_VISIBLE_RATIO = 0.6
+const IMPRESSION_DWELL_MS = 1200
+const IMPRESSION_FLUSH_MS = 4000
+const HEARTBEAT_INTERVAL_MS = 60 * 1000
+const SYNC_POLL_INTERVAL_MS = 2500
 
 export default function App() {
   const [loadingInit, setLoadingInit] = useState(true)
@@ -136,7 +151,7 @@ export default function App() {
     ) => {
       const id = ++toastSeqRef.current
       setToasts((prev) => [
-        ...prev.slice(-2),
+        ...prev.slice(-(MAX_VISIBLE_TOASTS - 1)),
         {
           id,
           message,
@@ -147,7 +162,7 @@ export default function App() {
       ])
       window.setTimeout(() => {
         setToasts((prev) => prev.filter((t) => t.id !== id))
-      }, opts?.durationMs ?? 3800)
+      }, opts?.durationMs ?? TOAST_DURATION_MS)
     },
     []
   )
@@ -208,7 +223,7 @@ export default function App() {
       if (searchQuery.trim() && activeView !== 'stream') {
         setActiveView('stream')
       }
-    }, 220)
+    }, SEARCH_DEBOUNCE_MS)
     return () => clearTimeout(id)
   }, [searchQuery, activeView])
 
@@ -288,7 +303,7 @@ export default function App() {
           return true
         })
         .sort((a, b) => b.finalScore - a.finalScore)
-        .slice(0, 60)
+        .slice(0, INSTANT_FILTER_CAP)
       setStreamClusters(instant)
     }
 
@@ -313,7 +328,7 @@ export default function App() {
       unreadOnly,
       showGated,
       q: debouncedQuery || undefined,
-      limit: isInitialUnfiltered ? 120 : 50,
+      limit: isInitialUnfiltered ? INITIAL_STREAM_LIMIT : FILTERED_STREAM_LIMIT,
     })
 
     if (reqId !== streamReqSeqRef.current) return
@@ -383,7 +398,7 @@ export default function App() {
   // Proactive infinite scroll: only trigger when the user has a scrollable list and scrolls near the bottom
   useEffect(() => {
     if (activeView !== 'stream') return
-    if (streamClusters.length < 10) return
+    if (streamClusters.length < STREAM_LOAD_MORE_MIN_THRESHOLD) return
     const supportsDeep =
       !selectedSourceId &&
       (!selectedConnector ||
@@ -448,13 +463,16 @@ export default function App() {
           )
           if (!cardId || impressedSessionRef.current.has(cardId)) continue
 
-          if (entry.isIntersecting && entry.intersectionRatio >= 0.6) {
+          if (
+            entry.isIntersecting &&
+            entry.intersectionRatio >= IMPRESSION_VISIBLE_RATIO
+          ) {
             if (!timers.has(cardId)) {
               const t = window.setTimeout(() => {
                 timers.delete(cardId)
                 impressedSessionRef.current.add(cardId)
                 pendingImpressionsRef.current.add(cardId)
-              }, 1200)
+              }, IMPRESSION_DWELL_MS)
               timers.set(cardId, t)
             }
           } else {
@@ -466,7 +484,7 @@ export default function App() {
           }
         }
       },
-      { root: centerColumnRef.current, threshold: [0, 0.6] }
+      { root: centerColumnRef.current, threshold: [0, IMPRESSION_VISIBLE_RATIO] }
     )
 
     for (const id of unreadIds) {
@@ -474,7 +492,7 @@ export default function App() {
       if (cardEl) observer.observe(cardEl)
     }
 
-    const flushInterval = window.setInterval(flushPending, 4000)
+    const flushInterval = window.setInterval(flushPending, IMPRESSION_FLUSH_MS)
     const onVisChange = () => {
       if (document.visibilityState === 'hidden') flushPending()
     }
@@ -519,7 +537,7 @@ export default function App() {
       } catch {
         // ignore transient glitches
       }
-    }, 60 * 1000)
+    }, HEARTBEAT_INTERVAL_MS)
     return () => clearInterval(timer)
   }, [authLocked, profile])
 
@@ -550,7 +568,7 @@ export default function App() {
       } catch {
         // ignore transient poll errors
       }
-    }, 2500)
+    }, SYNC_POLL_INTERVAL_MS)
     return () => clearInterval(timer)
   }, [
     profile?.syncInProgress,

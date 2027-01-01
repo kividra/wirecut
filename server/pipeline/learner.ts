@@ -29,6 +29,18 @@ export const PRIOR_WEIGHTS: Record<RankingFeatureKey, number> = {
   novelty: 0.38,
 }
 
+export const Z_SCORE_CLAMP = 3
+const STD_EPSILON = 1e-4
+const DEFAULT_L2_LAMBDA = 2.8
+const MAX_CLASS_WEIGHT = 2.5
+const LEARNING_RATE = 0.08
+const MAX_ITERATIONS = 45
+const WEIGHT_MIN = -3.0
+const WEIGHT_MAX = 3.5
+const WEIGHT_DECIMALS = 3
+const MIN_SCORE_TEMPERATURE = 1.5
+const SCORE_SCALE = 100
+
 export interface FeatureStats {
   mean: number
   std: number
@@ -49,12 +61,12 @@ export function computeSeriesStats(values: number[]): FeatureStats {
     varSum += d * d
   }
   const std = Math.sqrt(varSum / Math.max(1, values.length))
-  return { mean, std: std > 1e-4 ? std : 1 }
+  return { mean, std: std > STD_EPSILON ? std : 1 }
 }
 
 export function zNormalize(value: number, stats: FeatureStats): number {
   const z = (value - stats.mean) / stats.std
-  return Math.max(-3, Math.min(3, z))
+  return Math.max(-Z_SCORE_CLAMP, Math.min(Z_SCORE_CLAMP, z))
 }
 
 export function sigmoid(x: number): number {
@@ -89,7 +101,7 @@ export interface FittedRankingModel {
 export function fitRegularizedLogisticModel(
   samples: LabeledRankingSample[],
   priors: Record<RankingFeatureKey, number> = PRIOR_WEIGHTS,
-  l2Lambda = 2.8
+  l2Lambda = DEFAULT_L2_LAMBDA
 ): FittedRankingModel {
   const weights: Record<RankingFeatureKey, number> = { ...priors }
   let bias = 0
@@ -113,13 +125,12 @@ export function fitRegularizedLogisticModel(
 
   // Mild class balancing so skewed upvote/downvote ratios stay stable
   const total = samples.length
-  const posWeight = posCount > 0 ? Math.min(2.5, total / (2 * posCount)) : 1
-  const negWeight = negCount > 0 ? Math.min(2.5, total / (2 * negCount)) : 1
+  const posWeight =
+    posCount > 0 ? Math.min(MAX_CLASS_WEIGHT, total / (2 * posCount)) : 1
+  const negWeight =
+    negCount > 0 ? Math.min(MAX_CLASS_WEIGHT, total / (2 * negCount)) : 1
 
-  const lr = 0.08
-  const iterations = 45
-
-  for (let iter = 0; iter < iterations; iter += 1) {
+  for (let iter = 0; iter < MAX_ITERATIONS; iter += 1) {
     const grad: Record<RankingFeatureKey, number> = {
       semanticRelevance: 0,
       crossEncoderProb: 0,
@@ -149,21 +160,21 @@ export function fitRegularizedLogisticModel(
     }
 
     const invN = 1 / Math.max(1, total)
-    bias -= lr * (biasGrad * invN + (l2Lambda * invN) * bias)
+    bias -= LEARNING_RATE * (biasGrad * invN + l2Lambda * invN * bias)
 
     for (const k of RANKING_FEATURE_KEYS) {
       // L2 penalty pulls weights smoothly toward their clean prior
-      const regGrad = (l2Lambda * invN) * (weights[k] - priors[k])
-      weights[k] -= lr * (grad[k] * invN + regGrad)
+      const regGrad = l2Lambda * invN * (weights[k] - priors[k])
+      weights[k] -= LEARNING_RATE * (grad[k] * invN + regGrad)
       // Keep weights within sane interpretable bounds
-      weights[k] = Math.max(-3.0, Math.min(3.5, weights[k]))
+      weights[k] = Math.max(WEIGHT_MIN, Math.min(WEIGHT_MAX, weights[k]))
     }
   }
 
   for (const k of RANKING_FEATURE_KEYS) {
-    weights[k] = Number(weights[k].toFixed(3))
+    weights[k] = Number(weights[k].toFixed(WEIGHT_DECIMALS))
   }
-  bias = Number(bias.toFixed(3))
+  bias = Number(bias.toFixed(WEIGHT_DECIMALS))
 
   return {
     weights,
@@ -188,6 +199,6 @@ export function scoreWithModel(
   }
   // Weight-norm-aware temperature keeps logit spread invariant as learned weights evolve
   // (for PRIOR_WEIGHTS, ||w||_2 ≈ 2.78, preventing top-end sigmoid saturation)
-  const temperature = Math.max(1.5, Math.sqrt(weightNormSq))
-  return sigmoid(linear / temperature) * 100
+  const temperature = Math.max(MIN_SCORE_TEMPERATURE, Math.sqrt(weightNormSq))
+  return sigmoid(linear / temperature) * SCORE_SCALE
 }

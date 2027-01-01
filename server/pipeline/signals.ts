@@ -46,6 +46,10 @@ export interface ExtractedClusterSignals {
   hasExternalSignal: boolean
 }
 
+const COMPACT_COUNT_THRESHOLD = 1000
+const BLUESKY_BADGE_MIN_ENGAGEMENT = 5
+const GITHUB_BADGE_MIN_STARS = 10
+
 const PEER_TIER_RANK: Record<PeerReviewTier, number> = {
   under_review: 1,
   accepted: 2,
@@ -54,7 +58,9 @@ const PEER_TIER_RANK: Record<PeerReviewTier, number> = {
 }
 
 function formatCompactCount(n: number): string {
-  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`
+  if (n >= COMPACT_COUNT_THRESHOLD) {
+    return `${(n / COMPACT_COUNT_THRESHOLD).toFixed(1)}k`
+  }
   return String(Math.round(n))
 }
 
@@ -304,7 +310,7 @@ export function buildClusterSignalBadges(
       meaning: def.measures,
       biasWarning: def.biasWarning,
     })
-  } else if (signals.socialEngagement >= 5) {
+  } else if (signals.socialEngagement >= BLUESKY_BADGE_MIN_ENGAGEMENT) {
     const def = SIGNAL_DEFINITIONS.specialist_endorsement
     badges.push({
       kind: 'specialist_endorsement',
@@ -323,11 +329,11 @@ export function buildClusterSignalBadges(
     })
   }
 
-  if (signals.hfUpvotes > 0 || signals.githubStars >= 10) {
+  if (signals.hfUpvotes > 0 || signals.githubStars >= GITHUB_BADGE_MIN_STARS) {
     const def = SIGNAL_DEFINITIONS.practitioner_adoption
     const parts: string[] = []
     if (signals.hfUpvotes > 0) parts.push(`HF ${signals.hfUpvotes}↑`)
-    if (signals.githubStars >= 10) {
+    if (signals.githubStars >= GITHUB_BADGE_MIN_STARS) {
       parts.push(`${formatCompactCount(signals.githubStars)}★`)
     }
     if (signals.orgName) {

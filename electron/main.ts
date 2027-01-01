@@ -15,6 +15,13 @@ import {
 } from '../server/index.ts'
 import { DEFAULT_PORT } from '../shared/constants.ts'
 
+const LOG_MAX_BYTES = 512 * 1024
+const MAIN_WINDOW_WIDTH = 1360
+const MAIN_WINDOW_HEIGHT = 880
+const MAIN_WINDOW_MIN_WIDTH = 960
+const MAIN_WINDOW_MIN_HEIGHT = 640
+const WINDOW_REVEAL_TIMEOUT_MS = 2500
+
 let mainWindow: BrowserWindow | null = null
 let runningServer: RunningWirecutServer | null = null
 let isQuitting = false
@@ -38,7 +45,7 @@ function setupFileLogging(userDataDir: string): void {
   const logPath = path.join(userDataDir, 'wirecut.log')
 
   try {
-    if (fs.existsSync(logPath) && fs.statSync(logPath).size > 512 * 1024) {
+    if (fs.existsSync(logPath) && fs.statSync(logPath).size > LOG_MAX_BYTES) {
       fs.writeFileSync(logPath, '', 'utf8')
     }
   } catch {
@@ -199,10 +206,10 @@ function createMainWindow(serverUrl: string): BrowserWindow {
   const iconCandidate = path.join(app.getAppPath(), 'build', 'icon.png')
 
   const win = new BrowserWindow({
-    width: 1360,
-    height: 880,
-    minWidth: 960,
-    minHeight: 640,
+    width: MAIN_WINDOW_WIDTH,
+    height: MAIN_WINDOW_HEIGHT,
+    minWidth: MAIN_WINDOW_MIN_WIDTH,
+    minHeight: MAIN_WINDOW_MIN_HEIGHT,
     title: 'Wirecut',
     backgroundColor: '#0b0d11',
     show: false,
@@ -250,7 +257,7 @@ function createMainWindow(serverUrl: string): BrowserWindow {
   }
 
   win.once('ready-to-show', reveal)
-  setTimeout(reveal, 2500).unref()
+  setTimeout(reveal, WINDOW_REVEAL_TIMEOUT_MS).unref()
 
   win.on('closed', () => {
     if (mainWindow === win) {

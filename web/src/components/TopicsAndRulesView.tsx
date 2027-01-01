@@ -1,6 +1,11 @@
 import { Check, Globe, Palette, Plus, ShieldAlert, SlidersHorizontal, Sparkles, Trash2 } from 'lucide-react'
 import { useState } from 'react'
-import { TOPIC_WEIGHT } from '@shared/constants.ts'
+import {
+  CONTENT_MIX_PRIMARY_SHARE,
+  TOAST_DURATION_MS,
+  TOPIC_NAME_MIN_LENGTH,
+  TOPIC_WEIGHT,
+} from '@shared/constants.ts'
 import {
   ALL_CONTENT_KINDS,
   CONTENT_KIND_META,
@@ -22,6 +27,7 @@ import {
 import { HelpTip } from './HelpTip.tsx'
 
 const LENS_OPTIONS: ReaderLens[] = ['auto', 'researcher', 'engineer', 'balanced']
+const MAX_DISPLAY_KEYWORDS = 8
 
 function inferTopicFallbackLens(t: Topic): ResolvedReaderLens {
   if (t.lens === 'researcher' || t.lens === 'engineer' || t.lens === 'balanced') {
@@ -193,7 +199,7 @@ export function TopicsAndRulesView({
       setSavedBanner(
         `Switched “${t.name}” to ${READER_LENS_META[nextLens].label} lens — sources & ranking updated.`
       )
-      setTimeout(() => setSavedBanner(null), 4000)
+      setTimeout(() => setSavedBanner(null), TOAST_DURATION_MS)
     } catch (err) {
       setErrorBanner(
         err instanceof Error ? err.message : 'Could not update topic lens'
@@ -225,7 +231,7 @@ export function TopicsAndRulesView({
       setSavedBanner(
         `Updated Content Mix for “${t.name}” — feed slots & filters applied immediately.`
       )
-      setTimeout(() => setSavedBanner(null), 3500)
+      setTimeout(() => setSavedBanner(null), TOAST_DURATION_MS)
     } catch (err) {
       setErrorBanner(
         err instanceof Error ? err.message : 'Could not update content mix'
@@ -262,7 +268,12 @@ export function TopicsAndRulesView({
   const handleAddTopic = async (e: React.FormEvent) => {
     e.preventDefault()
     const trimmedName = name.trim()
-    if (!trimmedName) return
+    if (trimmedName.length < TOPIC_NAME_MIN_LENGTH) {
+      setErrorBanner(
+        `Topic name must be at least ${TOPIC_NAME_MIN_LENGTH} characters.`
+      )
+      return
+    }
     const existingMatch = topics.find(
       (t) => t.name.trim().toLowerCase() === trimmedName.toLowerCase()
     )
@@ -290,7 +301,7 @@ export function TopicsAndRulesView({
           ? `Updated existing topic “${existingMatch.name}” — feeds & ranking refreshed.`
           : 'Topic added — matching clean feeds & search streams updated.'
       )
-      setTimeout(() => setSavedBanner(null), 4000)
+      setTimeout(() => setSavedBanner(null), TOAST_DURATION_MS)
     } catch (err) {
       setErrorBanner(
         err instanceof Error ? err.message : 'Could not add topic'
@@ -311,7 +322,7 @@ export function TopicsAndRulesView({
         .filter(Boolean)
       await onSaveAntiInterests(antiText, terms)
       setSavedBanner('Anti-interest & mute rules updated and scores recomputed.')
-      setTimeout(() => setSavedBanner(null), 3500)
+      setTimeout(() => setSavedBanner(null), TOAST_DURATION_MS)
     } catch (err) {
       setErrorBanner(
         err instanceof Error ? err.message : 'Could not save mute rules'
@@ -420,7 +431,7 @@ export function TopicsAndRulesView({
                 type="range"
                 min={TOPIC_WEIGHT.min}
                 max={TOPIC_WEIGHT.max}
-                step="0.1"
+                step={TOPIC_WEIGHT.step}
                 value={weight}
                 onChange={(e) => setWeight(Number(e.target.value))}
                 style={{ width: '100%', marginTop: 10 }}
@@ -566,7 +577,7 @@ export function TopicsAndRulesView({
                     {t.description}
                   </p>
                   <div className="source-badges">
-                    {t.keywords.slice(0, 8).map((kw) => (
+                    {t.keywords.slice(0, MAX_DISPLAY_KEYWORDS).map((kw) => (
                       <span key={kw} className="source-badge">
                         {kw}
                       </span>
@@ -724,9 +735,9 @@ export function TopicsAndRulesView({
                         </span>
                         <input
                           type="range"
-                          min="30"
-                          max="90"
-                          step="5"
+                          min={CONTENT_MIX_PRIMARY_SHARE.min * 100}
+                          max={CONTENT_MIX_PRIMARY_SHARE.max * 100}
+                          step={CONTENT_MIX_PRIMARY_SHARE.stepPercent}
                           value={primaryPct}
                           disabled={Boolean(busyTopicIds[t.id])}
                           onChange={(e) =>

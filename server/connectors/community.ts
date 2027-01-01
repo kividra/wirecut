@@ -1,4 +1,10 @@
 import { XMLParser } from 'fast-xml-parser'
+import {
+  HN_SEARCH_MIN_POINTS,
+  HN_TOPIC_MIN_POINTS,
+  SNIPPET_MAX_CHARS,
+  TITLE_MAX_CHARS,
+} from '../../shared/constants.ts'
 import type { Source } from '../../shared/types.ts'
 import { fetchRssSource, parseFeedPayload } from './rss.ts'
 import {
@@ -8,6 +14,40 @@ import {
   safeIsoDate,
   stripHtmlToSnippet,
 } from './types.ts'
+
+const MS_PER_SECOND = 1000
+const MS_PER_DAY = 24 * 3600 * MS_PER_SECOND
+const ISO_DATE_LENGTH = 10
+const HN_TOPIC_MAX_SUBQUERIES = 3
+const HN_TOPIC_LOOKBACK_DAYS = 180
+const HN_TOPIC_HITS_PER_QUERY = 15
+const HN_TOPIC_MAX_ITEMS = 20
+const HN_FRONTPAGE_HITS = 35
+const HN_BEST_MIN_POINTS = 120
+const HN_SEARCH_LOOKBACK_DAYS = 30
+const HN_SEARCH_HITS = 25
+const LOBSTERS_MAX_ITEMS = 35
+const REDDIT_HOT_LIMIT = 25
+const GITHUB_SEARCH_PER_PAGE = 15
+const GITHUB_DESC_MAX_CHARS = 260
+const BSKY_MAX_ACTORS = 5
+const BSKY_POSTS_PER_ACTOR = 10
+const BSKY_TITLE_MAX_CHARS = 120
+const BSKY_EXTERNAL_TITLE_MIN_CHARS = 8
+const ARXIV_MAX_CATEGORIES = 3
+const ARXIV_CATEGORY_TIMEOUT_MS = 10000
+const ARXIV_CATEGORY_ITEMS_PER_CAT = 25
+const ARXIV_VETTED_MAX_RESULTS = 35
+const ARXIV_SEARCH_MAX_RESULTS = 25
+const ARXIV_API_TIMEOUT_MS = 12000
+const ARXIV_MIN_TITLE_TERM_CHARS = 3
+const ARXIV_SUMMARY_MAX_CHARS = 1200
+const ARXIV_VETTED_MIN_SUMMARY_CHARS = 120
+const ARXIV_MAX_AUTHORS = 3
+const ARXIV_COMMENT_MAX_CHARS = 160
+const ARXIV_FALLBACK_PREPRINT_TARGET = 4
+const IZATION_SUFFIX = 'ization'
+const ATION_SUFFIX = 'ation'
 
 const arxivXml = new XMLParser({
   ignoreAttributes: false,
@@ -43,15 +83,17 @@ export async function fetchHackerNewsSource(
 ): Promise<FetchSourceResponse> {
   const q = source.urlOrQuery.trim()
 
-  // 1a. High-signal exact-title HN topic discussions (>=25 points, 180-day window, tabloid-filtered)
+  // 1a. High-signal exact-title HN topic discussions (tabloid-filtered)
   if (/^hn-(?:topic|research):/i.test(q)) {
     const rawExpr = q.replace(/^hn-(?:topic|research):/i, '').trim()
     const subQueries = rawExpr
       .split('||')
       .map((s) => s.trim())
       .filter(Boolean)
-      .slice(0, 3)
-    const minUnix = Math.floor((Date.now() - 180 * 24 * 3600 * 1000) / 1000)
+      .slice(0, HN_TOPIC_MAX_SUBQUERIES)
+    const minUnix = Math.floor(
+      (Date.now() - HN_TOPIC_LOOKBACK_DAYS * MS_PER_DAY) / MS_PER_SECOND
+    )
 
     const hitsById = new Map<string, Record<string, unknown>>()
     await Promise.all(
@@ -59,7 +101,7 @@ export async function fetchHackerNewsSource(
         try {
           const endpoint = `https://hn.algolia.com/api/v1/search?query=${encodeURIComponent(
             subQ
-          )}&restrictSearchableAttributes=title,url&typoTolerance=false&tags=story&numericFilters=created_at_i>${minUnix},points>=25&hitsPerPage=15`
+          )}&restrictSearchableAttributes=title,url&typoTolerance=false&tags=story&numericFilters=created_at_i>${minUnix},points>=${HN_TOPIC_MIN_POINTS}&hitsPerPage=${HN_TOPIC_HITS_PER_QUERY}`
           const res = await cleanHttpFetch(endpoint, {
             accept: 'application/json',
           })
@@ -101,12 +143,12 @@ export async function fetchHackerNewsSource(
           Number(b.num_comments ?? 0) -
           (Number(a.points ?? 0) + Number(a.num_comments ?? 0))
       )
-      .slice(0, 20)
+      .slice(0, HN_TOPIC_MAX_ITEMS)
 
     const items: RawFetchedItem[] = []
     for (const hit of rankedHits) {
       const objectId = String(hit.objectID ?? '')
-      const title = stripHtmlToSnippet(hit.title ?? '', 220)
+      const title = stripHtmlToSnippet(hit.title ?? '', TITLE_MAX_CHARS)
       if (!objectId || !title) continue
       const commentsUrl = `https://news.ycombinator.com/item?id=${objectId}`
       const url = hit.url ? String(hit.url) : commentsUrl
@@ -139,14 +181,14 @@ export async function fetchHackerNewsSource(
   let endpoint: string
 
   if (q === 'top' || q === 'front_page') {
-    endpoint =
-      'https://hn.algolia.com/api/v1/search?tags=front_page&hitsPerPage=35'
+    endpoint = `https://hn.algolia.com/api/v1/search?tags=front_page&hitsPerPage=${HN_FRONTPAGE_HITS}`
   } else if (q === 'best') {
-    endpoint =
-      'https://hn.algolia.com/api/v1/search?tags=story&numericFilters=points>120&hitsPerPage=35'
+    endpoint = `https://hn.algolia.com/api/v1/search?tags=story&numericFilters=points>${HN_BEST_MIN_POINTS}&hitsPerPage=${HN_FRONTPAGE_HITS}`
   } else {
     const rawSearch = q.replace(/^search:/i, '').trim()
-    const minUnix = Math.floor((Date.now() - 30 * 24 * 3600 * 1000) / 1000)
+    const minUnix = Math.floor(
+      (Date.now() - HN_SEARCH_LOOKBACK_DAYS * MS_PER_DAY) / MS_PER_SECOND
+    )
     // Algolia ignores literal "OR" and treats space-separated words as strict AND.
     // Convert "primary anchor1 OR anchor2" or "term1 OR term2" cleanly using optionalWords.
     if (/\s+OR\s+/i.test(rawSearch)) {
@@ -167,11 +209,11 @@ export async function fetchHackerNewsSource(
         cleanQuery
       )}&optionalWords=${encodeURIComponent(
         optionalParam
-      )}&typoTolerance=false&tags=story&numericFilters=created_at_i>${minUnix},points>5&hitsPerPage=25`
+      )}&typoTolerance=false&tags=story&numericFilters=created_at_i>${minUnix},points>${HN_SEARCH_MIN_POINTS}&hitsPerPage=${HN_SEARCH_HITS}`
     } else {
       endpoint = `https://hn.algolia.com/api/v1/search?query=${encodeURIComponent(
         rawSearch
-      )}&typoTolerance=false&tags=story&numericFilters=created_at_i>${minUnix},points>5&hitsPerPage=25`
+      )}&typoTolerance=false&tags=story&numericFilters=created_at_i>${minUnix},points>${HN_SEARCH_MIN_POINTS}&hitsPerPage=${HN_SEARCH_HITS}`
     }
   }
 
@@ -187,7 +229,7 @@ export async function fetchHackerNewsSource(
 
   for (const hit of data.hits ?? []) {
     const objectId = String(hit.objectID ?? '')
-    const title = stripHtmlToSnippet(hit.title ?? '', 220)
+    const title = stripHtmlToSnippet(hit.title ?? '', TITLE_MAX_CHARS)
     if (!objectId || !title) continue
 
     const commentsUrl = `https://news.ycombinator.com/item?id=${objectId}`
@@ -224,7 +266,7 @@ export async function fetchLobstersSource(
   const q = source.urlOrQuery.trim()
   let endpoint = 'https://lobste.rs/hottest.json'
   if (q.startsWith('tag:')) {
-    const tag = q.slice(4).trim()
+    const tag = q.slice('tag:'.length).trim()
     endpoint = `https://lobste.rs/t/${encodeURIComponent(tag)}.json`
   } else if (q === 'newest') {
     endpoint = 'https://lobste.rs/newest.json'
@@ -241,9 +283,9 @@ export async function fetchLobstersSource(
   const stories = (await res.json()) as Array<Record<string, unknown>>
   const items: RawFetchedItem[] = []
 
-  for (const s of stories.slice(0, 35)) {
+  for (const s of stories.slice(0, LOBSTERS_MAX_ITEMS)) {
     const shortId = String(s.short_id ?? '')
-    const title = stripHtmlToSnippet(s.title ?? '', 220)
+    const title = stripHtmlToSnippet(s.title ?? '', TITLE_MAX_CHARS)
     if (!shortId || !title) continue
 
     const commentsUrl =
@@ -281,7 +323,7 @@ export async function fetchRedditSource(
 ): Promise<FetchSourceResponse> {
   const q = source.urlOrQuery.trim().replace(/^\/+|\/+$/g, '')
   const subPath = q.startsWith('r/') ? q : `r/${q}`
-  const jsonUrl = `https://www.reddit.com/${subPath}/hot.json?limit=25&raw_json=1`
+  const jsonUrl = `https://www.reddit.com/${subPath}/hot.json?limit=${REDDIT_HOT_LIMIT}&raw_json=1`
 
   const res = await cleanHttpFetch(jsonUrl, { accept: 'application/json' })
   if (res.ok) {
@@ -295,7 +337,7 @@ export async function fetchRedditSource(
       const post = child.data
       if (!post || post.stickied) continue
       const id = String(post.id ?? '')
-      const title = stripHtmlToSnippet(post.title ?? '', 220)
+      const title = stripHtmlToSnippet(post.title ?? '', TITLE_MAX_CHARS)
       if (!id || !title) continue
 
       const permalink = `https://www.reddit.com${String(post.permalink ?? '')}`
@@ -308,10 +350,13 @@ export async function fetchRedditSource(
         url: externalUrl,
         title,
         author: post.author ? `u/${String(post.author)}` : null,
-        snippet: stripHtmlToSnippet(post.selftext ?? '', 340),
-        publishedAt: Number.isFinite(Number(post.created_utc)) && Number(post.created_utc) > 0
-          ? safeIsoDate(new Date(Number(post.created_utc) * 1000).toISOString())
-          : new Date().toISOString(),
+        snippet: stripHtmlToSnippet(post.selftext ?? '', SNIPPET_MAX_CHARS),
+        publishedAt:
+          Number.isFinite(Number(post.created_utc)) && Number(post.created_utc) > 0
+            ? safeIsoDate(
+                new Date(Number(post.created_utc) * MS_PER_SECOND).toISOString()
+              )
+            : new Date().toISOString(),
         commentsUrl: permalink,
         scorePoints: Number(post.score ?? 0),
         commentCount: Number(post.num_comments ?? 0),
@@ -347,16 +392,16 @@ export async function fetchGitHubSource(
     /\b(pushed|created):>(\d+)d\b/gi,
     (_m, field: string, daysStr: string) => {
       const days = Math.max(1, Number(daysStr))
-      const isoDate = new Date(Date.now() - days * 24 * 3600 * 1000)
+      const isoDate = new Date(Date.now() - days * MS_PER_DAY)
         .toISOString()
-        .slice(0, 10)
+        .slice(0, ISO_DATE_LENGTH)
       return `${field.toLowerCase()}:>${isoDate}`
     }
   )
 
   const endpoint = `https://api.github.com/search/repositories?q=${encodeURIComponent(
     effectiveQuery
-  )}&sort=stars&order=desc&per_page=15`
+  )}&sort=stars&order=desc&per_page=${GITHUB_SEARCH_PER_PAGE}`
 
   const res = await cleanHttpFetch(endpoint, {
     accept: 'application/vnd.github+json',
@@ -373,7 +418,7 @@ export async function fetchGitHubSource(
     const htmlUrl = String(repo.html_url ?? '')
     if (!fullName || !htmlUrl) continue
 
-    const desc = stripHtmlToSnippet(repo.description ?? '', 260)
+    const desc = stripHtmlToSnippet(repo.description ?? '', GITHUB_DESC_MAX_CHARS)
     const lang = repo.language ? ` [${String(repo.language)}]` : ''
     const stars = Number(repo.stargazers_count ?? 0)
 
@@ -407,7 +452,7 @@ export async function fetchBlueskySource(
   const raw = source.urlOrQuery.trim()
   const actors = raw.startsWith('actors:')
     ? raw
-        .slice(7)
+        .slice('actors:'.length)
         .split(',')
         .map((s) => s.trim().replace(/^@/, ''))
         .filter(Boolean)
@@ -417,10 +462,10 @@ export async function fetchBlueskySource(
 
   const allPosts: Array<Record<string, unknown>> = []
   const actorResults = await Promise.allSettled(
-    actors.slice(0, 5).map(async (actor) => {
+    actors.slice(0, BSKY_MAX_ACTORS).map(async (actor) => {
       const endpoint = `https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed?actor=${encodeURIComponent(
         actor
-      )}&filter=posts_no_replies&limit=10`
+      )}&filter=posts_no_replies&limit=${BSKY_POSTS_PER_ACTOR}`
       const res = await cleanHttpFetch(endpoint, { accept: 'application/json' })
       if (!res.ok) return
       const payload = (await res.json()) as {
@@ -445,15 +490,14 @@ export async function fetchBlueskySource(
     const handle = String(authorObj.handle ?? '')
     const displayName = String(authorObj.displayName ?? handle)
     const record = (post.record ?? {}) as Record<string, unknown>
-    const text = stripHtmlToSnippet(record.text ?? '', 300)
+    const text = stripHtmlToSnippet(record.text ?? '', SNIPPET_MAX_CHARS)
     const rkey = uri.split('/').pop() ?? ''
     if (!handle || !rkey || !text) continue
 
     const postPermalink = `https://bsky.app/profile/${handle}/post/${rkey}`
 
     let externalUrl = postPermalink
-    let title =
-      text.length > 120 ? `${text.slice(0, 117).trimEnd()}…` : text
+    let title = stripHtmlToSnippet(text, BSKY_TITLE_MAX_CHARS)
     const embed = post.embed as Record<string, unknown> | undefined
     if (
       embed &&
@@ -465,8 +509,11 @@ export async function fetchBlueskySource(
       if (ext.uri && String(ext.uri).startsWith('http')) {
         externalUrl = String(ext.uri)
       }
-      if (ext.title && String(ext.title).trim().length > 8) {
-        title = stripHtmlToSnippet(ext.title, 200)
+      if (
+        ext.title &&
+        String(ext.title).trim().length > BSKY_EXTERNAL_TITLE_MIN_CHARS
+      ) {
+        title = stripHtmlToSnippet(ext.title, TITLE_MAX_CHARS)
       }
     }
 
@@ -559,13 +606,15 @@ export async function fetchArxivSource(
     )
     const combined: RawFetchedItem[] = []
     const catResults = await Promise.allSettled(
-      catMatches.slice(0, 3).map(async (cat) => {
+      catMatches.slice(0, ARXIV_MAX_CATEGORIES).map(async (cat) => {
         const rssUrl = `https://rss.arxiv.org/rss/${cat}`
-        const res = await cleanHttpFetch(rssUrl, { timeoutMs: 10000 })
+        const res = await cleanHttpFetch(rssUrl, {
+          timeoutMs: ARXIV_CATEGORY_TIMEOUT_MS,
+        })
         if (!res.ok) return
         const xml = await res.text()
         const parsed = parseFeedPayload(xml, rssUrl)
-        for (const item of parsed.items.slice(0, 25)) {
+        for (const item of parsed.items.slice(0, ARXIV_CATEGORY_ITEMS_PER_CAT)) {
           combined.push({
             ...item,
             title: item.title.startsWith('[Paper]')
@@ -588,7 +637,9 @@ export async function fetchArxivSource(
   // 6e. Structured ArXiv Atom Search API (supports `arxiv-vetted:` prefix to prioritize venue-accepted papers)
   const isVettedMode = q.startsWith('arxiv-vetted:')
   const arxivExpr = isVettedMode ? q.slice('arxiv-vetted:'.length).trim() : q
-  const maxResults = isVettedMode ? 35 : 25
+  const maxResults = isVettedMode
+    ? ARXIV_VETTED_MAX_RESULTS
+    : ARXIV_SEARCH_MAX_RESULTS
 
   const endpoint = `https://export.arxiv.org/api/query?search_query=${encodeURIComponent(
     arxivExpr
@@ -596,7 +647,7 @@ export async function fetchArxivSource(
 
   const res = await cleanHttpFetch(endpoint, {
     accept: 'application/atom+xml',
-    timeoutMs: 12000,
+    timeoutMs: ARXIV_API_TIMEOUT_MS,
   })
   if (!res.ok) throw new Error(`ArXiv HTTP ${res.status}`)
 
@@ -615,7 +666,9 @@ export async function fetchArxivSource(
   const requiredTitleTerms: string[] = []
   for (const m of arxivExpr.matchAll(/ti:(?:"([^"]+)"|([^\s()]+))/gi)) {
     const rawTerm = (m[1] || m[2] || '').trim().toLowerCase()
-    if (rawTerm.length >= 3) requiredTitleTerms.push(rawTerm)
+    if (rawTerm.length >= ARXIV_MIN_TITLE_TERM_CHARS) {
+      requiredTitleTerms.push(rawTerm)
+    }
   }
   const matchesArxivTitleTerms = (titleStr: string, summaryStr: string): boolean => {
     if (requiredTitleTerms.length === 0) return true
@@ -627,8 +680,12 @@ export async function fetchArxivSource(
       const norm = term.replace(/[-_]/g, ' ').replace(/\s+/g, ' ').trim()
       if (hay.includes(norm)) return true
       // Allow morphological suffix for single research stems (generalization -> generalize/generalizing, NOT generation)
-      if (!norm.includes(' ') && norm.length >= 8 && norm.endsWith('ization')) {
-        return hay.includes(norm.slice(0, -5)) // e.g. "generaliz"
+      if (
+        !norm.includes(' ') &&
+        norm.length > IZATION_SUFFIX.length &&
+        norm.endsWith(IZATION_SUFFIX)
+      ) {
+        return hay.includes(norm.slice(0, -ATION_SUFFIX.length))
       }
       return false
     })
@@ -639,11 +696,14 @@ export async function fetchArxivSource(
 
   for (const entry of rawEntries) {
     const idUrl = String(entry.id ?? '').trim()
-    const title = stripHtmlToSnippet(entry.title ?? '', 240)
-    const rawSummary = stripHtmlToSnippet(entry.summary ?? '', 1200)
+    const title = stripHtmlToSnippet(entry.title ?? '', TITLE_MAX_CHARS)
+    const rawSummary = stripHtmlToSnippet(
+      entry.summary ?? '',
+      ARXIV_SUMMARY_MAX_CHARS
+    )
     if (!idUrl || !title) continue
     if (isVettedMode) {
-      if (rawSummary.length < 120) continue
+      if (rawSummary.length < ARXIV_VETTED_MIN_SUMMARY_CHARS) continue
       if (!matchesArxivTitleTerms(title, rawSummary)) continue
     }
 
@@ -655,7 +715,7 @@ export async function fetchArxivSource(
     const authorNames = authorsRaw
       .map((a) => String((a as Record<string, unknown>).name ?? ''))
       .filter(Boolean)
-      .slice(0, 3)
+      .slice(0, ARXIV_MAX_AUTHORS)
       .join(', ')
 
     const commentNode = entry['arxiv:comment']
@@ -677,19 +737,21 @@ export async function fetchArxivSource(
       url: canonicalArxiv,
       title: `[Paper] ${title}`,
       author: authorNames || null,
-      snippet: rawSummary.slice(0, 380),
+      snippet: stripHtmlToSnippet(rawSummary, SNIPPET_MAX_CHARS),
       publishedAt: safeIsoDate(entry.published ?? entry.updated),
       rawMeta: venueInfo
         ? {
             signalKind: 'peer_review',
             venue: venueInfo.venue,
             peerReviewTier: venueInfo.tier,
-            arxivComment: commentText.slice(0, 160),
+            arxivComment: commentText.slice(0, ARXIV_COMMENT_MAX_CHARS),
             arxivAbstract: rawSummary,
           }
         : {
             signalKind: 'unvetted_preprint',
-            arxivComment: commentText ? commentText.slice(0, 120) : null,
+            arxivComment: commentText
+              ? commentText.slice(0, ARXIV_COMMENT_MAX_CHARS)
+              : null,
             arxivAbstract: rawSummary,
           },
     }
@@ -702,8 +764,11 @@ export async function fetchArxivSource(
   }
 
   // In vetted mode, return all peer-reviewed venue-accepted papers first; only include
-  // a small fallback of unvetted preprints if fewer than 4 peer-reviewed matches exist.
-  const fallbackPreprintCap = Math.max(0, 4 - acceptedItems.length)
+  // a small fallback of unvetted preprints when fewer than the target count match.
+  const fallbackPreprintCap = Math.max(
+    0,
+    ARXIV_FALLBACK_PREPRINT_TARGET - acceptedItems.length
+  )
   const items = isVettedMode
     ? [...acceptedItems, ...preprintItems.slice(0, fallbackPreprintCap)]
     : [...acceptedItems, ...preprintItems]

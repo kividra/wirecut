@@ -66,6 +66,12 @@ export function canonicalizeUrl(rawUrl: string): string {
   }
 }
 
+const MIN_TITLE_TOKEN_CHARS = 3
+const MIN_JACCARD_TOKENS = 4
+const FUZZY_WINDOW_MS = 72 * 3600 * 1000
+const RECENT_CLUSTER_SCAN_LIMIT = 400
+const TITLE_JACCARD_MERGE_THRESHOLD = 0.75
+
 export function normalizeTitleTokens(title: string): Set<string> {
   const cleaned = title
     .toLowerCase()
@@ -73,7 +79,7 @@ export function normalizeTitleTokens(title: string): Set<string> {
     .replace(/\b(show hn|ask hn|tell hn|launch hn):?\s*/gi, '')
     .replace(/[^a-z0-9\s]/g, ' ')
     .split(/\s+/)
-    .filter((w) => w.length >= 3)
+    .filter((w) => w.length >= MIN_TITLE_TOKEN_CHARS)
 
   return new Set(cleaned)
 }
@@ -81,7 +87,9 @@ export function normalizeTitleTokens(title: string): Set<string> {
 export function titleJaccardSimilarity(a: string, b: string): number {
   const setA = normalizeTitleTokens(a)
   const setB = normalizeTitleTokens(b)
-  if (setA.size < 4 || setB.size < 4) return 0
+  if (setA.size < MIN_JACCARD_TOKENS || setB.size < MIN_JACCARD_TOKENS) {
+    return 0
+  }
 
   let intersection = 0
   for (const token of setA) {
@@ -106,8 +114,7 @@ export function ingestSourceItems(
   const now = new Date().toISOString()
   const stagedFlag = opts.staged ? 1 : 0
 
-  // Load recent 72h clusters with their participating source IDs for cross-source mirror dedup
-  const FUZZY_WINDOW_MS = 72 * 3600 * 1000
+  // Load recent clusters with their participating source IDs for cross-source mirror dedup
   const cutoffIso = new Date(Date.now() - FUZZY_WINDOW_MS).toISOString()
   const recentClusterRows = appDb.db
     .prepare(
@@ -122,9 +129,9 @@ export function ingestSourceItems(
        WHERE c.published_at >= ?
        GROUP BY c.id
        ORDER BY c.published_at DESC
-       LIMIT 400`
+       LIMIT ?`
     )
-    .all(cutoffIso) as Array<{
+    .all(cutoffIso, RECENT_CLUSTER_SCAN_LIMIT) as Array<{
     id: string
     canonical_url: string
     representative_title: string
@@ -185,7 +192,7 @@ export function ingestSourceItems(
         | undefined
       let matchedRecent: (typeof recentClusters)[number] | null = null
 
-      // 2. Or fuzzy match against recent 72h story titles from DIFFERENT sources only
+      // 2. Or fuzzy match against recent story titles from DIFFERENT sources only
       //    (never collapse recurring weekly series from the same source into one cluster)
       if (!targetCluster) {
         for (const cand of recentClusters) {
@@ -197,7 +204,10 @@ export function ingestSourceItems(
           ) {
             continue
           }
-          if (titleJaccardSimilarity(raw.title, cand.representative_title) >= 0.75) {
+          if (
+            titleJaccardSimilarity(raw.title, cand.representative_title) >=
+            TITLE_JACCARD_MERGE_THRESHOLD
+          ) {
             targetCluster = appDb.db
               .prepare(
                 'SELECT id, snippet, representative_title FROM clusters WHERE id = ?'

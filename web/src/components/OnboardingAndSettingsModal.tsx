@@ -1,7 +1,16 @@
 import { RotateCcw, Rss, Sparkles, X } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import {
+  CHEAPER_INFERENCE_BASE_URL,
+  DEFAULT_CROSS_ENCODER_MODEL,
+  DEFAULT_EMBEDDING_MODELS,
+  DEFAULT_LLM_MODELS,
+  DEFAULT_LOCAL_EMBEDDING_MODEL,
+  OLLAMA_DEFAULT_BASE_URL,
+  OPENROUTER_BASE_URL,
+  PERPLEXITY_BASE_URL,
   SYNC_INTERVAL_MINUTES,
+  TOPIC_NAME_MIN_LENGTH,
   TOPIC_WEIGHT,
 } from '@shared/constants.ts'
 import {
@@ -129,9 +138,11 @@ export function OnboardingModal({
 
   const addCustom = () => {
     const clean = customName.trim()
-    if (clean.length < 2) {
+    if (clean.length < TOPIC_NAME_MIN_LENGTH) {
       if (clean.length > 0) {
-        setSubmitError('Topic name must be at least 2 characters.')
+        setSubmitError(
+          `Topic name must be at least ${TOPIC_NAME_MIN_LENGTH} characters.`
+        )
       }
       return
     }
@@ -149,8 +160,10 @@ export function OnboardingModal({
     e.preventDefault()
     if (submitting) return
     const pendingName = customName.trim()
-    if (pendingName.length === 1) {
-      setSubmitError('Topic name must be at least 2 characters.')
+    if (pendingName.length > 0 && pendingName.length < TOPIC_NAME_MIN_LENGTH) {
+      setSubmitError(
+        `Topic name must be at least ${TOPIC_NAME_MIN_LENGTH} characters.`
+      )
       return
     }
     const finalTopics = pendingName
@@ -372,10 +385,8 @@ export function SettingsModal({
   const [embProvider, setEmbProvider] = useState<EmbeddingProviderType>(
     profile.embeddingConfig?.provider || 'local'
   )
-  const DEFAULT_LOCAL_MODEL = 'onnx-community/embeddinggemma-2-ONNX'
-  const DEFAULT_CROSS_ENCODER = 'Xenova/ms-marco-MiniLM-L-6-v2'
   const [embModel, setEmbModel] = useState(
-    profile.embeddingConfig?.model || DEFAULT_LOCAL_MODEL
+    profile.embeddingConfig?.model || DEFAULT_LOCAL_EMBEDDING_MODEL
   )
   const [savedModels, setSavedModels] = useState<string[]>(
     profile.embeddingConfig?.savedModels ?? []
@@ -388,7 +399,7 @@ export function SettingsModal({
   } | null>(null)
 
   const [crossEncoderModel, setCrossEncoderModel] = useState(
-    profile.embeddingConfig?.crossEncoderModel || DEFAULT_CROSS_ENCODER
+    profile.embeddingConfig?.crossEncoderModel || DEFAULT_CROSS_ENCODER_MODEL
   )
   const [savedCEModels, setSavedCEModels] = useState<string[]>(
     profile.embeddingConfig?.savedCrossEncoderModels ?? []
@@ -473,46 +484,46 @@ export function SettingsModal({
 
   const handleEmbProviderSelect = (next: EmbeddingProviderType) => {
     setEmbProvider(next)
-    if (next === 'local') setEmbModel('onnx-community/embeddinggemma-2-ONNX')
+    if (next === 'local') setEmbModel(DEFAULT_EMBEDDING_MODELS.local)
     if (next === 'openrouter') {
-      setEmbModel('openai/text-embedding-3-small')
-      if (!embBaseUrl) setEmbBaseUrl('https://openrouter.ai/api/v1')
+      setEmbModel(DEFAULT_EMBEDDING_MODELS.openrouter)
+      if (!embBaseUrl) setEmbBaseUrl(OPENROUTER_BASE_URL)
     }
     if (next === 'ollama') {
-      setEmbModel('nomic-embed-text')
-      if (!embBaseUrl) setEmbBaseUrl('http://127.0.0.1:11434')
+      setEmbModel(DEFAULT_EMBEDDING_MODELS.ollama)
+      if (!embBaseUrl) setEmbBaseUrl(OLLAMA_DEFAULT_BASE_URL)
     }
   }
 
   const handleLlmProviderSelect = (next: LlmProviderType) => {
     setLlmProvider(next)
     if (next === 'openrouter') {
-      setLlmModel('google/gemini-2.5-flash:online')
-      setLlmBaseUrl('https://openrouter.ai/api/v1')
+      setLlmModel(DEFAULT_LLM_MODELS.openrouter)
+      setLlmBaseUrl(OPENROUTER_BASE_URL)
       setLlmWebSearch(true)
     } else if (next === 'perplexity') {
-      setLlmModel('sonar-pro')
-      setLlmBaseUrl('https://api.perplexity.ai')
+      setLlmModel(DEFAULT_LLM_MODELS.perplexity)
+      setLlmBaseUrl(PERPLEXITY_BASE_URL)
       setLlmWebSearch(true)
     } else if (next === 'gemini') {
-      setLlmModel('gemini-flash-latest')
+      setLlmModel(DEFAULT_LLM_MODELS.gemini)
       setLlmBaseUrl('')
       setLlmWebSearch(true)
     } else if (next === 'openai') {
-      setLlmModel('gpt-4o-mini')
+      setLlmModel(DEFAULT_LLM_MODELS.openai)
       setLlmBaseUrl('')
       setLlmWebSearch(true)
     } else if (next === 'anthropic') {
-      setLlmModel('claude-3-5-haiku-latest')
+      setLlmModel(DEFAULT_LLM_MODELS.anthropic)
       setLlmBaseUrl('')
       setLlmWebSearch(true)
     } else if (next === 'ollama') {
-      setLlmModel('llama3.2')
-      setLlmBaseUrl('http://127.0.0.1:11434')
+      setLlmModel(DEFAULT_LLM_MODELS.ollama)
+      setLlmBaseUrl(OLLAMA_DEFAULT_BASE_URL)
       setLlmWebSearch(false)
     } else if (next === 'cheaperinference') {
-      setLlmModel('gemini-flash-latest')
-      setLlmBaseUrl('https://api.cheaperinference.com/v1')
+      setLlmModel(DEFAULT_LLM_MODELS.cheaperinference)
+      setLlmBaseUrl(CHEAPER_INFERENCE_BASE_URL)
       setLlmWebSearch(false)
     } else {
       setLlmModel('')
@@ -595,7 +606,7 @@ export function SettingsModal({
           baseUrl: embBaseUrl.trim(),
           textStrategy: embTextStrategy,
           savedModels,
-          crossEncoderModel: crossEncoderModel.trim() || DEFAULT_CROSS_ENCODER,
+          crossEncoderModel: crossEncoderModel.trim() || DEFAULT_CROSS_ENCODER_MODEL,
           savedCrossEncoderModels: savedCEModels,
         },
         briefingSchedule: {
@@ -1005,8 +1016,8 @@ export function SettingsModal({
                     className="text-input"
                     placeholder={
                       llmProvider === 'ollama'
-                        ? 'http://127.0.0.1:11434'
-                        : 'https://openrouter.ai/api/v1'
+                        ? OLLAMA_DEFAULT_BASE_URL
+                        : OPENROUTER_BASE_URL
                     }
                     value={llmBaseUrl}
                     onChange={(e) => setLlmBaseUrl(e.target.value)}
@@ -1113,18 +1124,18 @@ export function SettingsModal({
                       value={embModel}
                       onChange={(e) => setEmbModel(e.target.value)}
                     >
-                      <option value={DEFAULT_LOCAL_MODEL}>
-                        {DEFAULT_LOCAL_MODEL} (Default)
+                      <option value={DEFAULT_LOCAL_EMBEDDING_MODEL}>
+                        {DEFAULT_LOCAL_EMBEDDING_MODEL} (Default)
                       </option>
                       {Array.from(
                         new Set([
                           ...savedModels,
-                          ...(embModel && embModel !== DEFAULT_LOCAL_MODEL
+                          ...(embModel && embModel !== DEFAULT_LOCAL_EMBEDDING_MODEL
                             ? [embModel]
                             : []),
                         ])
                       )
-                        .filter((m) => m !== DEFAULT_LOCAL_MODEL)
+                        .filter((m) => m !== DEFAULT_LOCAL_EMBEDDING_MODEL)
                         .map((m) => (
                           <option key={m} value={m}>
                             {m} (Verified)
@@ -1264,19 +1275,19 @@ export function SettingsModal({
                     value={crossEncoderModel}
                     onChange={(e) => setCrossEncoderModel(e.target.value)}
                   >
-                    <option value={DEFAULT_CROSS_ENCODER}>
-                      {DEFAULT_CROSS_ENCODER} (Default)
+                    <option value={DEFAULT_CROSS_ENCODER_MODEL}>
+                      {DEFAULT_CROSS_ENCODER_MODEL} (Default)
                     </option>
                     {Array.from(
                       new Set([
                         ...savedCEModels,
                         ...(crossEncoderModel &&
-                        crossEncoderModel !== DEFAULT_CROSS_ENCODER
+                        crossEncoderModel !== DEFAULT_CROSS_ENCODER_MODEL
                           ? [crossEncoderModel]
                           : []),
                       ])
                     )
-                      .filter((m) => m !== DEFAULT_CROSS_ENCODER)
+                      .filter((m) => m !== DEFAULT_CROSS_ENCODER_MODEL)
                       .map((m) => (
                         <option key={m} value={m}>
                           {m} (Verified)
@@ -1343,8 +1354,8 @@ export function SettingsModal({
                     className="text-input"
                     placeholder={
                       embProvider === 'ollama'
-                        ? 'http://127.0.0.1:11434'
-                        : 'https://openrouter.ai/api/v1'
+                        ? OLLAMA_DEFAULT_BASE_URL
+                        : OPENROUTER_BASE_URL
                     }
                     value={embBaseUrl}
                     onChange={(e) => setEmbBaseUrl(e.target.value)}

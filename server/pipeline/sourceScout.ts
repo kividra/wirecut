@@ -2,7 +2,12 @@ import crypto from 'node:crypto'
 import { Readability } from '@mozilla/readability'
 import { parseHTML } from 'linkedom'
 import { z } from 'zod'
-import { SOURCE_TRUST } from '../../shared/constants.ts'
+import {
+  MAX_CURATED_AGE_DAYS,
+  MIN_LEXICAL_TERM_CHARS,
+  MUTED_TERM_MIN_CHARS,
+  SOURCE_TRUST,
+} from '../../shared/constants.ts'
 import type {
   ConnectorType,
   ScoutBroadFirehoseHint,
@@ -17,8 +22,9 @@ import type {
 import { fetchFromConnector } from '../connectors/community.ts'
 import { discoverFeedsFromUrl } from '../connectors/rss.ts'
 import { cleanHttpFetch } from '../connectors/types.ts'
-import { type AppDatabase, STOP_WORDS } from '../db/database.ts'
+import { type AppDatabase, matchesWholePhrase, STOP_WORDS } from '../db/database.ts'
 import {
+  CROSS_ENCODER_ACCEPT_PROB,
   DEFAULT_CROSS_ENCODER_MODEL,
   scorePairsWithCrossEncoder,
 } from '../embeddings/crossEncoder.ts'
@@ -35,7 +41,7 @@ import {
   type WebSearchCallResult,
 } from '../llm/adapter.ts'
 import { assertSafeOutboundUrl } from '../security.ts'
-import { buildTopicEmbeddingText, MAX_CURATED_AGE_DAYS } from './ranker.ts'
+import { buildTopicEmbeddingText } from './ranker.ts'
 import { compileTopicIntent } from './topicCompiler.ts'
 
 /**
@@ -70,6 +76,42 @@ export const BLOCKED_SCOUT_HOSTS = new Set([
 ])
 
 const MAX_RSS_POSTS_PER_MONTH = 45
+const SCOUT_FIELD_LIMITS = {
+  nameMax: 120,
+  urlMin: 4,
+  urlMax: 500,
+  rationaleMax: 500,
+  metaNoteMax: 260,
+  topicNameMax: 140,
+  evidenceTitleMax: 200,
+  evidenceTitlesMaxCount: 8,
+  blindspotSummaryMax: 800,
+  anchorMindsMaxCount: 15,
+} as const
+const CONTEXT_MAX_ACTIVE_SOURCES = 60
+const CONTEXT_MAX_MUTED_SOURCES = 30
+const MS_PER_DAY = 24 * 3600 * 1000
+const MIN_CADENCE_SPAN_MS = 60_000
+const DAYS_PER_MONTH = 30
+const WORD_PROBE_MAX_URLS = 2
+const WORD_PROBE_TIMEOUT_MS = 4500
+const WORD_PROBE_HTML_MAX_CHARS = 200_000
+const WORD_PROBE_MIN_WORDS = 40
+const DISCOVER_MAX_ATTEMPTS = 2
+const SCOUT_FETCH_SAMPLE_CAP = 12
+const AUDIT_SAMPLE_POSTS = 5
+const SAMPLE_TITLES_RETURNED = 3
+const AUDIT_SNIPPET_MAX_CHARS = 220
+const SEMANTIC_ALIGN_DECIMALS = 3
+const MIN_SUBPAGE_PATH_DEPTH = 2
+const SCOUT_LLM_TIMEOUT_MS = 75000
+const SCOUT_LLM_MAX_TOKENS = 16384
+const SCOUT_PASS1_TARGET_MIN = 10
+const SCOUT_PASS1_TARGET_MAX = 12
+const SCOUT_PASS2_TARGET_MIN = 6
+const SCOUT_PASS2_TARGET_MAX = 8
+const SCOUT_MAX_UNIQUE_CANDIDATES = 18
+const VERIFY_CONCURRENCY_BATCH = 4
 
 const EpistemicRoleSchema = z.enum([
   'primary_practitioner',
@@ -101,19 +143,25 @@ const ConnectorHintSchema = z
   })
 
 const RawScoutCandidateSchema = z.object({
-  name: z.string().min(1).transform((s) => s.trim().slice(0, 120)),
+  name: z
+    .string()
+    .min(1)
+    .transform((s) => s.trim().slice(0, SCOUT_FIELD_LIMITS.nameMax)),
   authorOrOrg: z
     .string()
     .optional()
     .nullable()
-    .transform((s) => (s ?? '').trim().slice(0, 120)),
-  siteUrl: z.string().min(4).transform((s) => s.trim().slice(0, 500)),
+    .transform((s) => (s ?? '').trim().slice(0, SCOUT_FIELD_LIMITS.nameMax)),
+  siteUrl: z
+    .string()
+    .min(SCOUT_FIELD_LIMITS.urlMin)
+    .transform((s) => s.trim().slice(0, SCOUT_FIELD_LIMITS.urlMax)),
   feedUrl: z
     .string()
     .optional()
     .nullable()
     .transform((s) => {
-      const clean = (s ?? '').trim().slice(0, 500)
+      const clean = (s ?? '').trim().slice(0, SCOUT_FIELD_LIMITS.urlMax)
       return clean.length > 0 ? clean : null
     }),
   connectorHint: ConnectorHintSchema,
@@ -122,17 +170,21 @@ const RawScoutCandidateSchema = z.object({
     .string()
     .optional()
     .nullable()
-    .transform((s) => (s ?? '').trim().slice(0, 500) || 'Primary domain source.'),
+    .transform(
+      (s) =>
+        (s ?? '').trim().slice(0, SCOUT_FIELD_LIMITS.rationaleMax) ||
+        'Primary domain source.'
+    ),
   blindspotCovered: z
     .string()
     .optional()
     .nullable()
-    .transform((s) => (s ?? '').trim().slice(0, 260)),
+    .transform((s) => (s ?? '').trim().slice(0, SCOUT_FIELD_LIMITS.metaNoteMax)),
   knownBias: z
     .string()
     .optional()
     .nullable()
-    .transform((s) => (s ?? '').trim().slice(0, 260)),
+    .transform((s) => (s ?? '').trim().slice(0, SCOUT_FIELD_LIMITS.metaNoteMax)),
   scope: z
     .string()
     .optional()
@@ -144,10 +196,16 @@ const RawScoutCandidateSchema = z.object({
     .string()
     .optional()
     .nullable()
-    .transform((s) => (s ? s.trim().slice(0, 140) : null)),
+    .transform((s) =>
+      s ? s.trim().slice(0, SCOUT_FIELD_LIMITS.topicNameMax) : null
+    ),
   recentEvidenceTitles: z
-    .array(z.string().transform((s) => s.trim().slice(0, 200)))
-    .max(8)
+    .array(
+      z
+        .string()
+        .transform((s) => s.trim().slice(0, SCOUT_FIELD_LIMITS.evidenceTitleMax))
+    )
+    .max(SCOUT_FIELD_LIMITS.evidenceTitlesMaxCount)
     .optional(),
 })
 
@@ -166,13 +224,13 @@ function parseScoutPassPayload(rawObj: unknown): ParsedScoutPass {
       : {}
   const blindspotSummary =
     typeof obj.blindspotSummary === 'string'
-      ? obj.blindspotSummary.trim().slice(0, 800)
+      ? obj.blindspotSummary.trim().slice(0, SCOUT_FIELD_LIMITS.blindspotSummaryMax)
       : ''
   const anchorMinds = Array.isArray(obj.anchorMinds)
     ? obj.anchorMinds
         .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
-        .map((x) => x.trim().slice(0, 140))
-        .slice(0, 15)
+        .map((x) => x.trim().slice(0, SCOUT_FIELD_LIMITS.topicNameMax))
+        .slice(0, SCOUT_FIELD_LIMITS.anchorMindsMaxCount)
     : []
   const rawList = Array.isArray(obj.candidates) ? obj.candidates : []
   const candidates: RawScoutCandidate[] = []
@@ -280,7 +338,7 @@ export function buildScoutContext(
       connectorType: s.connectorType,
       hostOrQuery: safeHost(s.siteUrl) || safeHost(s.urlOrQuery) || s.urlOrQuery,
     }))
-    .slice(0, 60)
+    .slice(0, CONTEXT_MAX_ACTIVE_SOURCES)
 
   const mutedOrDecayed = allSources
     .filter((s) => s.status === 'muted' || s.status === 'decayed')
@@ -288,7 +346,7 @@ export function buildScoutContext(
       name: s.name,
       hostOrQuery: safeHost(s.siteUrl) || safeHost(s.urlOrQuery) || s.urlOrQuery,
     }))
-    .slice(0, 30)
+    .slice(0, CONTEXT_MAX_MUTED_SOURCES)
 
   const includeTaste = req.includeTasteHistory !== false
   const feedback = includeTaste
@@ -396,7 +454,7 @@ Return ONLY valid JSON matching this exact schema (no markdown fences, no commen
 
   const user = JSON.stringify(
     {
-      task: 'Search the live web for 10-12 profound, primary, non-obvious sources across all 4 epistemic roles.',
+      task: `Search the live web for ${SCOUT_PASS1_TARGET_MIN}-${SCOUT_PASS1_TARGET_MAX} profound, primary, non-obvious sources across all 4 epistemic roles.`,
       targetTopics: ctx.compiledSummary,
       existingActiveSources: ctx.existingActive,
       mutedOrDecayedAvoid: ctx.mutedOrDecayed,
@@ -447,7 +505,7 @@ Return ONLY valid JSON matching:
 
   const user = JSON.stringify(
     {
-      task: 'Find 6-8 deeper second-degree primary sources, peer-cited blogs, contrarians, Bluesky practitioners, or foundational repos not already in Pass 1.',
+      task: `Find ${SCOUT_PASS2_TARGET_MIN}-${SCOUT_PASS2_TARGET_MAX} deeper second-degree primary sources, peer-cited blogs, contrarians, Bluesky practitioners, or foundational repos not already in Pass 1.`,
       targetTopics: ctx.compiledSummary,
       pass1BlindspotSummary: pass1.blindspotSummary,
       pass1AnchorMinds: pass1.anchorMinds,
@@ -476,7 +534,7 @@ function computeCadenceMetrics(publishedDates: string[]): {
   const nowMs = Date.now()
   const timestamps = publishedDates
     .map((iso) => new Date(iso).getTime())
-    .filter((ms) => Number.isFinite(ms) && ms > 0 && ms <= nowMs + 86400 * 1000)
+    .filter((ms) => Number.isFinite(ms) && ms > 0 && ms <= nowMs + MS_PER_DAY)
     .sort((a, b) => b - a)
 
   if (timestamps.length === 0) {
@@ -486,7 +544,7 @@ function computeCadenceMetrics(publishedDates: string[]): {
   const latestMs = timestamps[0]
   const daysSinceLatest = Math.max(
     0,
-    Math.round((nowMs - latestMs) / (24 * 3600 * 1000))
+    Math.round((nowMs - latestMs) / MS_PER_DAY)
   )
 
   if (timestamps.length < 2) {
@@ -495,12 +553,12 @@ function computeCadenceMetrics(publishedDates: string[]): {
 
   const oldestMs = timestamps[timestamps.length - 1]
   // Feeds with missing or identical fallback timestamps cannot yield a reliable cadence
-  if (latestMs - oldestMs < 60_000) {
+  if (latestMs - oldestMs < MIN_CADENCE_SPAN_MS) {
     return { postsPerMonth: null, daysSinceLatest }
   }
-  const spanDays = Math.max(1, (latestMs - oldestMs) / (24 * 3600 * 1000))
+  const spanDays = Math.max(1, (latestMs - oldestMs) / MS_PER_DAY)
   const postsPerMonth = Number(
-    (((timestamps.length - 1) / spanDays) * 30).toFixed(1)
+    (((timestamps.length - 1) / spanDays) * DAYS_PER_MONTH).toFixed(1)
   )
   return { postsPerMonth, daysSinceLatest }
 }
@@ -513,7 +571,7 @@ async function probeAverageArticleWords(urls: string[]): Promise<number | null> 
         !/\.(pdf|png|jpg|jpeg|mp4|zip)($|\?)/i.test(u) &&
         !u.includes('youtube.com/watch')
     )
-    .slice(0, 2)
+    .slice(0, WORD_PROBE_MAX_URLS)
 
   if (sampleUrls.length === 0) return null
 
@@ -524,17 +582,17 @@ async function probeAverageArticleWords(urls: string[]): Promise<number | null> 
         await assertSafeOutboundUrl(u)
         const res = await cleanHttpFetch(u, {
           accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.5',
-          timeoutMs: 4500,
+          timeoutMs: WORD_PROBE_TIMEOUT_MS,
         })
         if (!res.ok) return
         const ct = (res.headers.get('content-type') ?? '').toLowerCase()
         if (!ct.includes('html')) return
-        const html = (await res.text()).slice(0, 200000)
+        const html = (await res.text()).slice(0, WORD_PROBE_HTML_MAX_CHARS)
         const { document } = parseHTML(html)
         const parsed = new Readability(document).parse()
         const text = (parsed?.textContent ?? '').trim()
         const words = text.split(/\s+/).filter(Boolean).length
-        if (words >= 40) counts.push(words)
+        if (words >= WORD_PROBE_MIN_WORDS) counts.push(words)
       } catch {
         // non-fatal probe error
       }
@@ -612,7 +670,7 @@ export async function verifyAndAuditScoutCandidate(
   const probeTargets = Array.from(
     new Set(
       [raw.feedUrl?.trim(), raw.siteUrl.trim()].filter(
-        (u): u is string => Boolean(u && u.length > 3)
+        (u): u is string => Boolean(u && u.length >= SCOUT_FIELD_LIMITS.urlMin)
       )
     )
   )
@@ -625,7 +683,7 @@ export async function verifyAndAuditScoutCandidate(
   } | null = null
 
   for (const target of probeTargets) {
-    for (let attempt = 0; attempt < 2; attempt += 1) {
+    for (let attempt = 0; attempt < DISCOVER_MAX_ATTEMPTS; attempt += 1) {
       try {
         const discovered = await discoverFeedsFromUrl(target)
         if (discovered.length > 0) {
@@ -688,7 +746,7 @@ export async function verifyAndAuditScoutCandidate(
     siteUrl: resolved.siteUrl,
     topicId: matchedTopic?.id ?? null,
     status: 'trial',
-    trustScore: SOURCE_TRUST.active,
+    trustScore: SOURCE_TRUST.trial,
     discoveryReason: null,
     staged: false,
     etag: null,
@@ -709,7 +767,7 @@ export async function verifyAndAuditScoutCandidate(
   let sampleItems: Awaited<ReturnType<typeof fetchFromConnector>>['items'] = []
   try {
     const fetched = await fetchFromConnector(tempSource)
-    sampleItems = fetched.items.slice(0, 12)
+    sampleItems = fetched.items.slice(0, SCOUT_FETCH_SAMPLE_CAP)
   } catch (err) {
     return baseResult({
       connectorType: resolved.connectorType,
@@ -730,7 +788,7 @@ export async function verifyAndAuditScoutCandidate(
       status: 'rejected_low_quality',
       rejectionReason:
         resolved.connectorType === 'rss'
-          ? 'No posts published in the last 6 months (feed appears dormant).'
+          ? `No posts published in the last ${MAX_CURATED_AGE_DAYS} days (feed appears dormant).`
           : 'Feed parsed cleanly but returned 0 recent items.',
     })
   }
@@ -747,7 +805,9 @@ export async function verifyAndAuditScoutCandidate(
       status: 'rejected_low_quality',
       verifiedPostsPerMonth: postsPerMonth,
       daysSinceLatestPost: daysSinceLatest,
-      sampleTitles: sampleItems.slice(0, 3).map((it) => it.title),
+      sampleTitles: sampleItems
+        .slice(0, SAMPLE_TITLES_RETURNED)
+        .map((it) => it.title),
       rejectionReason: `Appears abandoned (last published ${daysSinceLatest} days ago).`,
     })
   }
@@ -764,18 +824,21 @@ export async function verifyAndAuditScoutCandidate(
       status: 'rejected_low_quality',
       verifiedPostsPerMonth: postsPerMonth,
       daysSinceLatestPost: daysSinceLatest,
-      sampleTitles: sampleItems.slice(0, 3).map((it) => it.title),
+      sampleTitles: sampleItems
+        .slice(0, SAMPLE_TITLES_RETURNED)
+        .map((it) => it.title),
       rejectionReason: `High-volume firehose (~${postsPerMonth} posts/month exceeds calm source cap).`,
     })
   }
 
-  // Body word-depth check on 1-2 recent RSS posts
+  // Body word-depth check on recent RSS posts
   const verifiedAvgWords =
     resolved.connectorType === 'rss'
       ? await probeAverageArticleWords(sampleItems.map((it) => it.url))
       : null
 
   // Local ONNX semantic fit + anti-interest collision check against actual recent posts
+  const auditSlice = sampleItems.slice(0, AUDIT_SAMPLE_POSTS)
   let semanticAlignment: number | null = null
   let antiInterestWarning: string | null = null
   let bestMatchedTopic = matchedTopic
@@ -783,9 +846,9 @@ export async function verifyAndAuditScoutCandidate(
   if (topicVectors.size > 0) {
     try {
       const profile = appDb.getProfile()
-      const texts = sampleItems
-        .slice(0, 5)
-        .map((it) => `${it.title}. ${(it.snippet || '').slice(0, 220)}`)
+      const texts = auditSlice.map(
+        (it) => `${it.title}. ${(it.snippet || '').slice(0, AUDIT_SNIPPET_MAX_CHARS)}`
+      )
       const { vectors } = await embedTexts(
         texts,
         profile.embeddingConfig,
@@ -827,12 +890,16 @@ export async function verifyAndAuditScoutCandidate(
 
       const mutedHitInSamples =
         ctx.mutedTerms.length > 0 &&
-        sampleItems.slice(0, 5).some((it) => {
+        auditSlice.some((it) => {
           const hay = `${it.title} ${it.snippet || ''}`.toLowerCase()
-          return ctx.mutedTerms.some((m) => m.trim().length >= 3 && hay.includes(m.trim().toLowerCase()))
+          return ctx.mutedTerms.some(
+            (m) =>
+              m.trim().length >= MUTED_TERM_MIN_CHARS &&
+              hay.includes(m.trim().toLowerCase())
+          )
         })
 
-      semanticAlignment = Number(topTopicScore.toFixed(3))
+      semanticAlignment = Number(topTopicScore.toFixed(SEMANTIC_ALIGN_DECIMALS))
       if (mutedHitInSamples) {
         antiInterestWarning =
           'Recent posts match your muted terms — review sample titles before adding.'
@@ -862,7 +929,7 @@ export async function verifyAndAuditScoutCandidate(
             topicCe.reduce((s, v) => s + v, 0) / Math.max(1, topicCe.length)
           const meanAntiCe =
             antiCe.reduce((s, v) => s + v, 0) / Math.max(1, antiCe.length)
-          if (meanAntiCe > meanTopicCe && meanAntiCe >= 0.5) {
+          if (meanAntiCe > meanTopicCe && meanAntiCe >= CROSS_ENCODER_ACCEPT_PROB) {
             antiInterestWarning =
               'Recent posts overlap with your anti-interests — review sample titles before adding.'
           }
@@ -897,7 +964,8 @@ export async function verifyAndAuditScoutCandidate(
         feedPath === '/atom.xml' ||
         feedPath === '/news/rss.xml' ||
         feedPath === '/news-events/news/rss.xml'
-      isRootFallbackRss = sitePathDepth >= 2 && isGenericRootFeed
+      isRootFallbackRss =
+        sitePathDepth >= MIN_SUBPAGE_PATH_DEPTH && isGenericRootFeed
     } catch {
       isRootFallbackRss = false
     }
@@ -909,20 +977,16 @@ export async function verifyAndAuditScoutCandidate(
         `${bestMatchedTopic.name} ${bestMatchedTopic.keywords.join(' ')}`
           .toLowerCase()
           .split(/[^a-z0-9]+/)
-          .filter((w) => w.length >= 2 && !STOP_WORDS.has(w))
+          .filter((w) => w.length >= MIN_LEXICAL_TERM_CHARS && !STOP_WORDS.has(w))
       )
     )
-    const sampleCorpus = sampleItems
-      .slice(0, 8)
+    const sampleCorpus = auditSlice
       .map((it) => `${it.title} ${it.snippet || ''}`)
       .join(' ')
       .toLowerCase()
-    const hasLexicalHit = topicTerms.some((term) => {
-      if (term.length >= 5) return sampleCorpus.includes(term)
-      return new RegExp(`\\b${term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(
-        sampleCorpus
-      )
-    })
+    const hasLexicalHit = topicTerms.some((term) =>
+      matchesWholePhrase(sampleCorpus, term)
+    )
 
     if (!hasLexicalHit && topicTerms.length > 0) {
       let maxCeProb: number | null = null
@@ -933,9 +997,12 @@ export async function verifyAndAuditScoutCandidate(
           DEFAULT_CROSS_ENCODER_MODEL
         const query = `${bestMatchedTopic.name}. ${bestMatchedTopic.description}`.trim()
         const probs = await scorePairsWithCrossEncoder(
-          sampleItems.slice(0, 5).map((it) => ({
+          auditSlice.map((it) => ({
             query,
-            document: `${it.title}. ${(it.snippet || '').slice(0, 220)}`,
+            document: `${it.title}. ${(it.snippet || '').slice(
+              0,
+              AUDIT_SNIPPET_MAX_CHARS
+            )}`,
           })),
           ceModel
         )
@@ -945,7 +1012,7 @@ export async function verifyAndAuditScoutCandidate(
       }
 
       // Reject when zero sampled posts match lexically AND none cross the natural logit >= 0 (0.5) boundary
-      if (maxCeProb !== null && maxCeProb < 0.5) {
+      if (maxCeProb !== null && maxCeProb < CROSS_ENCODER_ACCEPT_PROB) {
         return baseResult({
           connectorType: resolved.connectorType,
           name: resolved.name,
@@ -955,7 +1022,9 @@ export async function verifyAndAuditScoutCandidate(
           verifiedPostsPerMonth: postsPerMonth,
           daysSinceLatestPost: daysSinceLatest,
           verifiedAvgWords,
-          sampleTitles: sampleItems.slice(0, 3).map((it) => it.title),
+          sampleTitles: sampleItems
+            .slice(0, SAMPLE_TITLES_RETURNED)
+            .map((it) => it.title),
           semanticAlignment,
           rejectionReason: isRootFallbackRss
             ? 'Resolved to a site-wide root feed whose recent posts do not cover your topic.'
@@ -978,7 +1047,9 @@ export async function verifyAndAuditScoutCandidate(
     verifiedPostsPerMonth: postsPerMonth,
     daysSinceLatestPost: daysSinceLatest,
     verifiedAvgWords,
-    sampleTitles: sampleItems.slice(0, 3).map((it) => it.title),
+    sampleTitles: sampleItems
+      .slice(0, SAMPLE_TITLES_RETURNED)
+      .map((it) => it.title),
     semanticAlignment,
     antiInterestWarning,
   })
@@ -1034,7 +1105,7 @@ export async function runWebSearchScout(
     effectiveLlmConfig,
     pass1Prompts.system,
     pass1Prompts.user,
-    { timeoutMs: 75000, maxTokens: 16384 }
+    { timeoutMs: SCOUT_LLM_TIMEOUT_MS, maxTokens: SCOUT_LLM_MAX_TOKENS }
   )
   const parsed1 = parseScoutPassPayload(extractJsonObjectFromText(res1.text))
 
@@ -1050,7 +1121,7 @@ export async function runWebSearchScout(
         effectiveLlmConfig,
         pass2Prompts.system,
         pass2Prompts.user,
-        { timeoutMs: 75000, maxTokens: 16384 }
+        { timeoutMs: SCOUT_LLM_TIMEOUT_MS, maxTokens: SCOUT_LLM_MAX_TOKENS }
       )
       usedWebSearch = usedWebSearch || res2.usedWebSearch
       const parsed2 = parseScoutPassPayload(
@@ -1076,7 +1147,7 @@ export async function runWebSearchScout(
     if (!norm || seenRaw.has(norm)) continue
     seenRaw.add(norm)
     uniqueRaw.push(c)
-    if (uniqueRaw.length >= 18) break
+    if (uniqueRaw.length >= SCOUT_MAX_UNIQUE_CANDIDATES) break
   }
 
   // Prepare local ONNX topic & anti-interest vectors for semantic alignment auditing
@@ -1144,11 +1215,10 @@ export async function runWebSearchScout(
     if (h2) existingHosts.add(h2)
   }
 
-  // Verify candidates in bounded concurrent batches of 4
+  // Verify candidates in bounded concurrent batches
   const audited: ScoutCandidateResult[] = []
-  const BATCH_SIZE = 4
-  for (let i = 0; i < uniqueRaw.length; i += BATCH_SIZE) {
-    const slice = uniqueRaw.slice(i, i + BATCH_SIZE)
+  for (let i = 0; i < uniqueRaw.length; i += VERIFY_CONCURRENCY_BATCH) {
+    const slice = uniqueRaw.slice(i, i + VERIFY_CONCURRENCY_BATCH)
     const batchResults = await Promise.all(
       slice.map((cand) =>
         verifyFn(

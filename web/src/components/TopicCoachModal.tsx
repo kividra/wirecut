@@ -10,6 +10,10 @@ import {
   X,
 } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
+import {
+  API_KEY_MIN_LENGTH,
+  TOPIC_NAME_MIN_LENGTH,
+} from '@shared/constants.ts'
 import type {
   ReaderLens,
   Topic,
@@ -20,11 +24,13 @@ import type {
 import { api } from '../api.ts'
 import { LlmModelSelector } from './LlmModelSelector.tsx'
 
+const INPUT_FOCUS_DELAY_MS = 20
+
 function isLlmReady(profile: UserProfile): boolean {
   const cfg = profile.llmConfig
   if (!cfg || cfg.provider === 'none') return false
   if (cfg.provider === 'ollama') return true
-  return Boolean(cfg.apiKey && cfg.apiKey.trim().length > 5)
+  return Boolean(cfg.apiKey && cfg.apiKey.trim().length >= API_KEY_MIN_LENGTH)
 }
 
 interface EditableDraftTopic {
@@ -143,7 +149,7 @@ export function TopicCoachModal({
       )
     } finally {
       setSending(false)
-      setTimeout(() => inputRef.current?.focus(), 20)
+      setTimeout(() => inputRef.current?.focus(), INPUT_FOCUS_DELAY_MS)
     }
   }
 
@@ -172,7 +178,7 @@ export function TopicCoachModal({
         lens: t.lens,
         weight: t.weight,
       }))
-      .filter((t) => t.name.length >= 2)
+      .filter((t) => t.name.length >= TOPIC_NAME_MIN_LENGTH)
 
     if (validTopics.length === 0 || saving) return
     setSaving(true)

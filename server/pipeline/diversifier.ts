@@ -6,6 +6,7 @@ import type {
   TopicContentMix,
 } from '../../shared/types.ts'
 import { cosineSimilarity } from '../embeddings/provider.ts'
+import { UNSEEN_ACTIVE_UNCERTAINTY } from './ranker.ts'
 
 export interface DiversifyOptions {
   limit: number
@@ -44,6 +45,17 @@ const EXPLORATION_CADENCE: Record<
   high: { firstIndex: 3, interval: 4 }, // #4, #8, #12...
 }
 
+const EXPOSURE_DECAY_BASE = 0.5
+const SEM_WINDOW = 6
+const MIN_SCORE_SPAN = 1e-3
+const EXPLORATION_SCORE_PERCENTILE = 0.5
+const SECONDARY_QUALITY_PERCENTILE = 0.25
+const BASELINE_SAMPLE_LIMIT = 24
+const DEFAULT_BASELINE_COS = 0.25
+const MIN_COS_HEADROOM = 0.15
+const DEFAULT_SEMANTIC_NOVELTY = 0.5
+const CONTENT_MIX_MIN_ITEMS = 2
+
 function computePercentile(values: number[], p: number): number {
   if (values.length === 0) return 0
   const sorted = [...values].sort((a, b) => a - b)
@@ -56,10 +68,10 @@ function computeExponentialExposure(
   matches: (item: StoryCluster) => boolean
 ): number {
   let exposure = 0
-  let decay = 0.5
+  let decay = EXPOSURE_DECAY_BASE
   for (let i = history.length - 1; i >= 0; i -= 1) {
     if (matches(history[i])) exposure += decay
-    decay *= 0.5
+    decay *= EXPOSURE_DECAY_BASE
   }
   return exposure
 }
@@ -89,7 +101,7 @@ function computeSourceUncertainty(
     return 1 / Math.sqrt(n + 1)
   }
   if (primary.sourceStatus === 'active' && n === 0) {
-    return 0.2
+    return UNSEEN_ACTIVE_UNCERTAINTY
   }
   return 0
 }
@@ -134,33 +146,36 @@ export function diversifyClusters(
     if (c.finalScore > maxScore) maxScore = c.finalScore
     if (!c.isGated) ungatedScores.push(c.finalScore)
   }
-  const scoreSpan = Math.max(1e-3, maxScore - minScore)
+  const scoreSpan = Math.max(MIN_SCORE_SPAN, maxScore - minScore)
   const normRel = candidates.map((c) => (c.finalScore - minScore) / scoreSpan)
-  const explorationFloor = computePercentile(ungatedScores, 0.5)
+  const explorationFloor = computePercentile(
+    ungatedScores,
+    EXPLORATION_SCORE_PERCENTILE
+  )
 
-  // 2. Estimate pool baseline pairwise cosine so MMR works identically across
+  // 2. Estimate pool baseline pairwise cosine over the top sample so MMR works identically across
   //    all-MiniLM (baseline ~0.2) and EmbeddingGemma 2 (baseline ~0.6)
   let baseCosSum = 0
   let baseCosCount = 0
-  const sampleLimit = Math.min(n, 24)
-  for (let i = 0; i < sampleLimit; i += 2) {
+  const sampleLimit = Math.min(n, BASELINE_SAMPLE_LIMIT)
+  for (let i = 0; i < sampleLimit; i += 1) {
     const vi = vectors.get(candidates[i].id)
     if (!vi) continue
-    for (let j = i + 1; j < sampleLimit; j += 3) {
+    for (let j = i + 1; j < sampleLimit; j += 1) {
       const vj = vectors.get(candidates[j].id)
       if (!vj) continue
       baseCosSum += Math.max(0, cosineSimilarity(vi, vj))
       baseCosCount += 1
     }
   }
-  const baselineCos = baseCosCount > 0 ? baseCosSum / baseCosCount : 0.25
-  const cosHeadroom = Math.max(0.15, 1 - baselineCos)
+  const baselineCos =
+    baseCosCount > 0 ? baseCosSum / baseCosCount : DEFAULT_BASELINE_COS
+  const cosHeadroom = Math.max(MIN_COS_HEADROOM, 1 - baselineCos)
 
   // 3. Greedy selection with semantic MMR, exponential exposure decay, exploration & content-mix quotas
   const selected: StoryCluster[] = []
-  const history: StoryCluster[] = (opts.seedWindow ?? []).slice(-6)
+  const history: StoryCluster[] = (opts.seedWindow ?? []).slice(-SEM_WINDOW)
   const used = new Uint8Array(n)
-  const SEM_WINDOW = 6
   const topicContentMixes = opts.topicContentMixes
 
   // Track per-topic content-kind distribution (seeded from previous page if paginating)
@@ -180,7 +195,10 @@ export function diversifyClusters(
   for (const h of opts.seedWindow ?? []) {
     recordSelectedMix(h)
   }
-  const secondaryQualityFloor = computePercentile(ungatedScores, 0.25)
+  const secondaryQualityFloor = computePercentile(
+    ungatedScores,
+    SECONDARY_QUALITY_PERCENTILE
+  )
 
   const computeCenteredRedundancy = (
     c: StoryCluster,
@@ -240,7 +258,7 @@ export function diversifyClusters(
         )
 
         const cv = vectors.get(c.id)
-        let semanticNovelty = 0.5
+        let semanticNovelty = DEFAULT_SEMANTIC_NOVELTY
         if (cv) {
           const recentRedundancy = computeCenteredRedundancy(c, recentSem)
           semanticNovelty = 1 - recentRedundancy
@@ -269,7 +287,10 @@ export function diversifyClusters(
       }
 
       // Pool-novelty-aware trigger: qualify if untested/trial source OR above-median semantic novelty
-      const medianNovelty = computePercentile(noveltySamples, 0.5)
+      const medianNovelty = computePercentile(
+        noveltySamples,
+        EXPLORATION_SCORE_PERCENTILE
+      )
       let bestExploreIdx = -1
       let bestExploreUtil = -Infinity
 
@@ -330,7 +351,10 @@ export function diversifyClusters(
         const primaryRatio =
           totalForTopic > 0 ? primaryCount / totalForTopic : 0
 
-        if (totalForTopic >= 2 && primaryRatio >= mix.primaryShare) {
+        if (
+          totalForTopic >= CONTENT_MIX_MIN_ITEMS &&
+          primaryRatio >= mix.primaryShare
+        ) {
           const secondaryBuckets = new Map<ContentKind, number[]>()
           for (let i = 0; i < n; i += 1) {
             if (used[i]) continue
@@ -365,7 +389,10 @@ export function diversifyClusters(
               preferredQuotaIndices = chosenPool
             }
           }
-        } else if (totalForTopic >= 2 && primaryRatio < mix.primaryShare) {
+        } else if (
+          totalForTopic >= CONTENT_MIX_MIN_ITEMS &&
+          primaryRatio < mix.primaryShare
+        ) {
           const primaryPool = new Set<number>()
           for (let i = 0; i < n; i += 1) {
             if (used[i]) continue

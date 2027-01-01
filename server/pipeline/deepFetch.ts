@@ -1,4 +1,9 @@
 import { XMLParser } from 'fast-xml-parser'
+import {
+  HN_SEARCH_MIN_POINTS,
+  SNIPPET_MAX_CHARS,
+  TITLE_MAX_CHARS,
+} from '../../shared/constants.ts'
 import type { Topic } from '../../shared/types.ts'
 import {
   cleanHttpFetch,
@@ -10,6 +15,18 @@ import type { AppDatabase } from '../db/database.ts'
 import { ingestSourceItems } from './clusterer.ts'
 import { scheduleRecomputeClusterScores } from './ranker.ts'
 import { compileTopicIntent } from './topicCompiler.ts'
+
+const MAX_DEEP_TOPICS = 3
+const MAX_DEEP_ARXIV_TOPICS = 2
+const MAX_FACET_TERMS = 2
+const MAX_FALLBACK_KEYWORDS = 3
+const MAX_ARXIV_TERMS = 3
+const MS_PER_DAY = 24 * 3600 * 1000
+const HN_DEEP_LOOKBACK_DAYS = 45
+const HN_DEEP_HITS_PER_PAGE = 25
+const HN_DEEP_TIMEOUT_MS = 8000
+const ARXIV_PAGE_SIZE = 15
+const ARXIV_DEEP_TIMEOUT_MS = 9000
 
 const xmlParser = new XMLParser({
   ignoreAttributes: false,
@@ -78,7 +95,7 @@ export async function digDeeperForStream(
       status: 'trial',
     })
 
-  const queries = targetTopics.slice(0, 3).map((t) => {
+  const queries = targetTopics.slice(0, MAX_DEEP_TOPICS).map((t) => {
     const compiled = compileTopicIntent(t)
     const activeFacet =
       compiled.facets.length > 0
@@ -92,15 +109,19 @@ export async function digDeeperForStream(
       topic: t,
       phrase: activeFacet?.canonical ?? fallbackPhrase,
       terms:
-        activeFacet?.expandedTerms.slice(0, 2).join(' ') ??
-        (t.keywords.length > 0 ? t.keywords.slice(0, 3).join(' ') : fallbackPhrase),
+        activeFacet?.expandedTerms.slice(0, MAX_FACET_TERMS).join(' ') ??
+        (t.keywords.length > 0
+          ? t.keywords.slice(0, MAX_FALLBACK_KEYWORDS).join(' ')
+          : fallbackPhrase),
       arxivQuery: arxivSpec?.urlOrQuery ?? null,
     }
   })
 
   const hnItems: RawFetchedItem[] = []
   const arxivItems: RawFetchedItem[] = []
-  const minHnUnix = Math.floor((Date.now() - 45 * 24 * 3600 * 1000) / 1000)
+  const minHnUnix = Math.floor(
+    (Date.now() - HN_DEEP_LOOKBACK_DAYS * MS_PER_DAY) / 1000
+  )
 
   // Fetch deeper pages from HN Algolia & ArXiv in parallel!
   await Promise.all([
@@ -110,10 +131,10 @@ export async function digDeeperForStream(
         const queryStr = page % 2 === 1 ? q.phrase : q.terms
         const url = `https://hn.algolia.com/api/v1/search?query=${encodeURIComponent(
           queryStr
-        )}&tags=story&numericFilters=created_at_i>${minHnUnix},points>3&hitsPerPage=25&page=${page}`
+        )}&tags=story&numericFilters=created_at_i>${minHnUnix},points>${HN_SEARCH_MIN_POINTS}&hitsPerPage=${HN_DEEP_HITS_PER_PAGE}&page=${page}`
         const res = await cleanHttpFetch(url, {
           accept: 'application/json',
-          timeoutMs: 8000,
+          timeoutMs: HN_DEEP_TIMEOUT_MS,
         })
         if (!res.ok) return
         const data = (await res.json()) as {
@@ -121,7 +142,7 @@ export async function digDeeperForStream(
         }
         for (const hit of data.hits ?? []) {
           const objectId = String(hit.objectID ?? '')
-          const title = stripHtmlToSnippet(hit.title ?? '', 220)
+          const title = stripHtmlToSnippet(hit.title ?? '', TITLE_MAX_CHARS)
           if (!objectId || !title) continue
           const commentsUrl = `https://news.ycombinator.com/item?id=${objectId}`
           hnItems.push({
@@ -141,23 +162,23 @@ export async function digDeeperForStream(
         // ignore transient errors
       }
     }),
-    ...queries.slice(0, 2).map(async (q) => {
+    ...queries.slice(0, MAX_DEEP_ARXIV_TOPICS).map(async (q) => {
       try {
-        const start = page * 15
+        const start = page * ARXIV_PAGE_SIZE
         let searchQ = q.arxivQuery ? encodeURIComponent(q.arxivQuery) : ''
         if (!searchQ) {
           const terms = q.terms
             .split(/\s+/)
             .filter(Boolean)
-            .slice(0, 3)
+            .slice(0, MAX_ARXIV_TERMS)
             .map((t) => `all:${encodeURIComponent(t)}`)
           if (terms.length === 0) return
           searchQ = terms.join('+AND+')
         }
-        const url = `https://export.arxiv.org/api/query?search_query=${searchQ}&sortBy=submittedDate&sortOrder=descending&start=${start}&max_results=15`
+        const url = `https://export.arxiv.org/api/query?search_query=${searchQ}&sortBy=submittedDate&sortOrder=descending&start=${start}&max_results=${ARXIV_PAGE_SIZE}`
         const res = await cleanHttpFetch(url, {
           accept: 'application/atom+xml',
-          timeoutMs: 9000,
+          timeoutMs: ARXIV_DEEP_TIMEOUT_MS,
         })
         if (!res.ok) return
         const xml = await res.text()
@@ -172,13 +193,13 @@ export async function digDeeperForStream(
 
         for (const entry of rawEntries) {
           const idUrl = String(entry.id ?? '').trim()
-          const title = stripHtmlToSnippet(entry.title ?? '', 240)
+          const title = stripHtmlToSnippet(entry.title ?? '', TITLE_MAX_CHARS)
           if (!idUrl || !title) continue
           arxivItems.push({
             externalId: idUrl,
             url: idUrl.replace(/^http:\/\//i, 'https://'),
             title: `[Paper] ${title}`,
-            snippet: stripHtmlToSnippet(entry.summary ?? '', 340),
+            snippet: stripHtmlToSnippet(entry.summary ?? '', SNIPPET_MAX_CHARS),
             publishedAt: safeIsoDate(entry.published ?? entry.updated),
           })
         }

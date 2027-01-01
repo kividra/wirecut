@@ -1,6 +1,14 @@
 import crypto from 'node:crypto'
 import path from 'node:path'
+import {
+  DEFAULT_EMBEDDING_MODELS,
+  DEFAULT_LOCAL_EMBEDDING_MODEL,
+  OLLAMA_DEFAULT_BASE_URL,
+  OPENROUTER_BASE_URL,
+} from '../../shared/constants.ts'
 import type { EmbeddingConfig, LlmConfig } from '../../shared/types.ts'
+
+export { DEFAULT_LOCAL_EMBEDDING_MODEL, OPENROUTER_BASE_URL }
 
 type FeatureExtractionPipeline = (
   text: string | string[],
@@ -17,6 +25,15 @@ interface LocalModelProfile {
 }
 
 const LOCAL_EMBED_BATCH_SIZE = 4
+const LOCAL_TEXT_MAX_CHARS = 900
+const LOCAL_EMBED_YIELD_MS = 10
+export const HF_META_TIMEOUT_MS = 12000
+const MIN_EMBEDDING_DIMS = 32
+const REMOTE_EMBED_TIMEOUT_MS = 20000
+const REMOTE_EMBED_BATCH_SIZE = 32
+const REMOTE_TEXT_MAX_CHARS = 2000
+const NORM_EPSILON = 1e-12
+const CONTENT_HASH_HEX_LEN = 16
 
 let localPipelinePromise: Promise<FeatureExtractionPipeline> | null = null
 let localModelLoaded: string | null = null
@@ -34,9 +51,6 @@ export function getLocalEmbeddingStatus(): {
   }
   return { state: 'idle', model: null }
 }
-
-export const DEFAULT_LOCAL_EMBEDDING_MODEL =
-  'onnx-community/embeddinggemma-2-ONNX'
 
 export function resolveLocalModelProfile(modelName: string): LocalModelProfile {
   const lower = modelName.toLowerCase()
@@ -81,8 +95,6 @@ export function resolveLocalModelProfile(modelName: string): LocalModelProfile {
   }
 }
 
-export const OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1'
-
 export function resolveEffectiveEmbeddingConfig(
   embeddingConfig?: EmbeddingConfig,
   llmConfig?: LlmConfig
@@ -114,8 +126,8 @@ export function resolveEffectiveEmbeddingConfig(
 
   const defaultModel =
     provider === 'ollama'
-      ? 'nomic-embed-text'
-      : 'openai/text-embedding-3-small'
+      ? DEFAULT_EMBEDDING_MODELS.ollama
+      : DEFAULT_EMBEDDING_MODELS.openrouter
 
   return {
     provider: isCloudApi ? 'openrouter' : provider,
@@ -124,7 +136,7 @@ export function resolveEffectiveEmbeddingConfig(
     baseUrl:
       embeddingConfig?.baseUrl?.trim() ||
       (provider === 'ollama'
-        ? llmConfig?.baseUrl?.trim() || 'http://127.0.0.1:11434'
+        ? llmConfig?.baseUrl?.trim() || OLLAMA_DEFAULT_BASE_URL
         : process.env.EMBEDDING_API_BASE_URL?.trim() || OPENROUTER_BASE_URL),
     textStrategy: embeddingConfig?.textStrategy === 'rich' ? 'rich' : 'concise',
   }
@@ -184,12 +196,11 @@ async function runLocalOnnxEmbedding(
   const profile = resolveLocalModelProfile(model)
   const prefix = role === 'query' ? profile.queryPrefix : profile.documentPrefix
   const results: Float32Array[] = []
-  const batchSize = LOCAL_EMBED_BATCH_SIZE
 
-  for (let i = 0; i < texts.length; i += batchSize) {
+  for (let i = 0; i < texts.length; i += LOCAL_EMBED_BATCH_SIZE) {
     const slice = texts
-      .slice(i, i + batchSize)
-      .map((t) => `${prefix}${t.slice(0, 900)}`)
+      .slice(i, i + LOCAL_EMBED_BATCH_SIZE)
+      .map((t) => `${prefix}${t.slice(0, LOCAL_TEXT_MAX_CHARS)}`)
     const out = await extractor(slice, {
       pooling: profile.pooling,
       normalize: true,
@@ -200,8 +211,10 @@ async function runLocalOnnxEmbedding(
         new Float32Array(out.data.slice(j * dims, (j + 1) * dims))
       )
     }
-    if (i + batchSize < texts.length) {
-      await new Promise<void>((resolve) => setTimeout(resolve, 10))
+    if (i + LOCAL_EMBED_BATCH_SIZE < texts.length) {
+      await new Promise<void>((resolve) =>
+        setTimeout(resolve, LOCAL_EMBED_YIELD_MS)
+      )
     }
   }
   return results
@@ -230,7 +243,7 @@ export async function verifyLocalEmbeddingModel(modelName: string): Promise<{
   // 1. Verify repository exists, is ungated, and contains ONNX weights
   const metaRes = await fetch(
     `https://huggingface.co/api/models/${encodeURIComponent(clean).replace('%2F', '/')}`,
-    { signal: AbortSignal.timeout(12000) }
+    { signal: AbortSignal.timeout(HF_META_TIMEOUT_MS) }
   )
   if (!metaRes.ok) {
     throw new Error(`Model "${clean}" was not found or is private on Hugging Face (HTTP ${metaRes.status}).`)
@@ -262,7 +275,7 @@ export async function verifyLocalEmbeddingModel(modelName: string): Promise<{
     'document'
   )
   const dims = vecs[0]?.length ?? 0
-  if (dims < 32) {
+  if (dims < MIN_EMBEDDING_DIMS) {
     throw new Error(`Model "${clean}" loaded but returned an invalid embedding dimension (${dims}).`)
   }
 
@@ -274,7 +287,7 @@ async function embedWithApi(
   cfg: EmbeddingConfig
 ): Promise<Float32Array[]> {
   if (texts.length === 0) return []
-  const timeout = AbortSignal.timeout(20000)
+  const timeout = AbortSignal.timeout(REMOTE_EMBED_TIMEOUT_MS)
 
   if (
     cfg.provider === 'openrouter' ||
@@ -285,7 +298,7 @@ async function embedWithApi(
   ) {
     const isOllama = cfg.provider === 'ollama'
     const endpoint = isOllama
-      ? `${(cfg.baseUrl || 'http://127.0.0.1:11434').replace(/\/+$/, '')}/v1/embeddings`
+      ? `${(cfg.baseUrl || OLLAMA_DEFAULT_BASE_URL).replace(/\/+$/, '')}/v1/embeddings`
       : `${(cfg.baseUrl?.trim() || OPENROUTER_BASE_URL).replace(/\/+$/, '')}/embeddings`
 
     const headers: Record<string, string> = {
@@ -299,8 +312,10 @@ async function embedWithApi(
     }
 
     const vectors: Float32Array[] = []
-    for (let i = 0; i < texts.length; i += 32) {
-      const slice = texts.slice(i, i + 32).map((t) => t.slice(0, 2000))
+    for (let i = 0; i < texts.length; i += REMOTE_EMBED_BATCH_SIZE) {
+      const slice = texts
+        .slice(i, i + REMOTE_EMBED_BATCH_SIZE)
+        .map((t) => t.slice(0, REMOTE_TEXT_MAX_CHARS))
       const res = await fetch(endpoint, {
         method: 'POST',
         headers,
@@ -365,7 +380,7 @@ export function l2Normalize(vec: Float32Array): Float32Array {
     sumSq += vec[i] * vec[i]
   }
   const norm = Math.sqrt(sumSq)
-  if (norm <= 1e-12) return vec
+  if (norm <= NORM_EPSILON) return vec
   const out = new Float32Array(vec.length)
   for (let i = 0; i < vec.length; i += 1) {
     out[i] = vec[i] / norm
@@ -393,5 +408,9 @@ export function deserializeVector(blob: Uint8Array): Float32Array {
 }
 
 export function hashContent(text: string): string {
-  return crypto.createHash('sha256').update(text).digest('hex').slice(0, 16)
+  return crypto
+    .createHash('sha256')
+    .update(text)
+    .digest('hex')
+    .slice(0, CONTENT_HASH_HEX_LEN)
 }

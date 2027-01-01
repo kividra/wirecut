@@ -1,6 +1,15 @@
 import path from 'node:path'
+import { DEFAULT_CROSS_ENCODER_MODEL } from '../../shared/constants.ts'
+import { HF_META_TIMEOUT_MS } from './provider.ts'
 
-export const DEFAULT_CROSS_ENCODER_MODEL = 'Xenova/ms-marco-MiniLM-L-6-v2'
+export { DEFAULT_CROSS_ENCODER_MODEL }
+export const CROSS_ENCODER_ACCEPT_PROB = 0.5
+
+const CE_BATCH_SIZE = 2
+const CE_QUERY_MAX_CHARS = 320
+const CE_DOC_MAX_CHARS = 640
+const CE_MAX_TOKENS = 256
+const CE_YIELD_MS = 15
 
 interface CrossEncoderBundle {
   tokenizer: (
@@ -75,26 +84,25 @@ async function runCrossEncoderScoring(
   if (pairs.length === 0) return []
   const { tokenizer, model } = bundle
   const probs: number[] = []
-  const batchSize = 2
 
-  for (let i = 0; i < pairs.length; i += batchSize) {
-    const slice = pairs.slice(i, i + batchSize)
-    const queries = slice.map((p) => p.query.slice(0, 320))
-    const docs = slice.map((p) => p.document.slice(0, 640))
+  for (let i = 0; i < pairs.length; i += CE_BATCH_SIZE) {
+    const slice = pairs.slice(i, i + CE_BATCH_SIZE)
+    const queries = slice.map((p) => p.query.slice(0, CE_QUERY_MAX_CHARS))
+    const docs = slice.map((p) => p.document.slice(0, CE_DOC_MAX_CHARS))
     const inputs = await tokenizer(queries, {
       text_pair: docs,
       padding: true,
       truncation: true,
-      max_length: 256,
+      max_length: CE_MAX_TOKENS,
     })
     const out = await model(inputs)
     const logits = out.logits.data
     for (let j = 0; j < slice.length; j += 1) {
-      probs.push(calibrateCrossEncoderLogit(Number(logits[j] ?? -5)))
+      probs.push(calibrateCrossEncoderLogit(Number(logits[j] ?? 0)))
     }
     // Yield to event loop between micro-batches so live API requests stay snappy
-    if (i + batchSize < pairs.length) {
-      await new Promise<void>((resolve) => setTimeout(resolve, 15))
+    if (i + CE_BATCH_SIZE < pairs.length) {
+      await new Promise<void>((resolve) => setTimeout(resolve, CE_YIELD_MS))
     }
   }
 
@@ -121,7 +129,7 @@ export async function verifyCrossEncoderModel(modelName: string): Promise<{
 
   const metaRes = await fetch(
     `https://huggingface.co/api/models/${encodeURIComponent(clean).replace('%2F', '/')}`,
-    { signal: AbortSignal.timeout(12000) }
+    { signal: AbortSignal.timeout(HF_META_TIMEOUT_MS) }
   )
   if (!metaRes.ok) {
     throw new Error(

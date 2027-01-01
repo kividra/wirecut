@@ -1,5 +1,15 @@
 import { z } from 'zod'
-import { BRIEFING_SCORE_BOOST_MAX } from '../../shared/constants.ts'
+import {
+  API_KEY_MIN_LENGTH,
+  BRIEFING_ITEMS,
+  BRIEFING_SCORE_BOOST_MAX,
+  CHEAPER_INFERENCE_BASE_URL,
+  DEFAULT_LLM_MODELS,
+  OLLAMA_DEFAULT_BASE_URL,
+  OPENROUTER_BASE_URL,
+  PERPLEXITY_BASE_URL,
+  SNIPPET_MIN_CHARS,
+} from '../../shared/constants.ts'
 import type {
   BriefingEdition,
   LlmConfig,
@@ -10,6 +20,28 @@ import type {
   Topic,
 } from '../../shared/types.ts'
 import type { AppDatabase } from '../db/database.ts'
+
+export { CHEAPER_INFERENCE_BASE_URL, PERPLEXITY_BASE_URL }
+
+const LLM_TEMPERATURE = 0.2
+const MODEL_LIST_MAX = 100
+const MODEL_LIST_TIMEOUT_MS = 8000
+const WEB_SEARCH_DEFAULT_MAX_TOKENS = 16384
+const ANTHROPIC_SEARCH_MAX_TOKENS = 8192
+const ANTHROPIC_WEB_SEARCH_MAX_USES = 5
+const WEB_SEARCH_DEFAULT_TIMEOUT_MS = 60000
+const ERROR_SNIPPET_MAX_CHARS = 220
+const BRIEFING_JSON_TIMEOUT_MS = 28000
+const ANTHROPIC_JSON_MAX_TOKENS = 2500
+const SHORTLIST_MAX_PER_SOURCE = 2
+const SHORTLIST_MAX_PER_AGGREGATOR = 2
+const BRIEFING_POOL_LIMIT = 60
+const BRIEFING_SHORTLIST_MIN = 20
+const BRIEFING_SHORTLIST_MULTIPLIER = 2
+const BRIEFING_SNIPPET_MAX_CHARS = 240
+const BRIEFING_TOP_THEMES_MAX = 3
+const MORNING_END_HOUR = 12
+const AFTERNOON_END_HOUR = 17
 
 const LlmBriefingResponseSchema = z.object({
   overview: z.string(),
@@ -30,21 +62,11 @@ const LlmBriefingResponseSchema = z.object({
 export function isLlmConfigured(cfg: LlmConfig): boolean {
   if (!cfg || cfg.provider === 'none') return false
   if (cfg.provider === 'ollama') return true
-  return Boolean(cfg.apiKey && cfg.apiKey.trim().length > 5)
+  return Boolean(cfg.apiKey && cfg.apiKey.trim().length >= API_KEY_MIN_LENGTH)
 }
 
-export const CHEAPER_INFERENCE_BASE_URL = 'https://api.cheaperinference.com/v1'
-export const PERPLEXITY_BASE_URL = 'https://api.perplexity.ai'
-
 export const DEFAULT_SEARCH_MODELS: Record<LlmProviderType, string> = {
-  none: '',
-  openrouter: 'google/gemini-2.5-flash:online',
-  perplexity: 'sonar-pro',
-  gemini: 'gemini-flash-latest',
-  openai: 'gpt-4o-mini',
-  anthropic: 'claude-3-5-haiku-latest',
-  cheaperinference: 'gemini-flash-latest',
-  ollama: 'llama3.2',
+  ...DEFAULT_LLM_MODELS,
 }
 
 // Perplexity does not expose a /models discovery API
@@ -89,7 +111,7 @@ function defaultOptionFor(provider: LlmProviderType): LlmModelOption[] {
 
 function dedupeModelOptions(
   items: LlmModelOption[],
-  maxTotal = 100
+  maxTotal = MODEL_LIST_MAX
 ): LlmModelOption[] {
   const seen = new Set<string>()
   const out: LlmModelOption[] = []
@@ -122,7 +144,9 @@ export async function listAvailableLlmModels(
     }
   }
 
-  const hasKey = Boolean(cfg.apiKey && cfg.apiKey.trim().length > 5)
+  const hasKey = Boolean(
+    cfg.apiKey && cfg.apiKey.trim().length >= API_KEY_MIN_LENGTH
+  )
   if (!hasKey && provider !== 'ollama' && provider !== 'openrouter') {
     return {
       provider,
@@ -132,11 +156,11 @@ export async function listAvailableLlmModels(
     }
   }
 
-  const timeout = AbortSignal.timeout(opts?.timeoutMs ?? 8000)
+  const timeout = AbortSignal.timeout(opts?.timeoutMs ?? MODEL_LIST_TIMEOUT_MS)
 
   try {
     if (provider === 'ollama') {
-      const base = (cfg.baseUrl?.trim() || 'http://127.0.0.1:11434').replace(
+      const base = (cfg.baseUrl?.trim() || OLLAMA_DEFAULT_BASE_URL).replace(
         /\/+$/,
         ''
       )
@@ -173,7 +197,7 @@ export async function listAvailableLlmModels(
         .replace(/\/+$/, '')
 
       let live: LlmModelOption[] = []
-      const nativeRes = await fetch(`${rawBase}/models?pageSize=100`, {
+      const nativeRes = await fetch(`${rawBase}/models?pageSize=${MODEL_LIST_MAX}`, {
         headers: { 'x-goog-api-key': cfg.apiKey.trim() },
         signal: timeout,
       })
@@ -274,10 +298,7 @@ export async function listAvailableLlmModels(
     // OpenRouter, OpenAI, or Custom OpenAI-Compatible endpoint
     const base =
       provider === 'openrouter'
-        ? (cfg.baseUrl?.trim() || 'https://openrouter.ai/api/v1').replace(
-            /\/+$/,
-            ''
-          )
+        ? (cfg.baseUrl?.trim() || OPENROUTER_BASE_URL).replace(/\/+$/, '')
         : provider === 'openai'
         ? (cfg.baseUrl?.trim() || 'https://api.openai.com/v1').replace(
             /\/+$/,
@@ -319,7 +340,7 @@ export async function listAvailableLlmModels(
 
     return {
       provider,
-      models: live.length > 0 ? dedupeModelOptions(live, 100) : fallback,
+      models: live.length > 0 ? dedupeModelOptions(live, MODEL_LIST_MAX) : fallback,
       source: live.length > 0 ? 'live' : 'preset',
       warning: null,
     }
@@ -358,7 +379,7 @@ export function buildWebSearchRequest(
   opts?: { maxTokens?: number }
 ): BuiltWebSearchRequest {
   // Generous output budget so reasoning/thinking models (e.g. Gemini 3 Flash) never truncate JSON
-  const maxTokens = opts?.maxTokens ?? 16384
+  const maxTokens = opts?.maxTokens ?? WEB_SEARCH_DEFAULT_MAX_TOKENS
   const wantSearch =
     cfg.webSearchEnabled !== false && providerSupportsWebSearch(cfg.provider)
 
@@ -373,7 +394,7 @@ export function buildWebSearchRequest(
       },
       body: {
         model,
-        temperature: 0.2,
+        temperature: LLM_TEMPERATURE,
         max_tokens: maxTokens,
         messages: [
           { role: 'system', content: systemPrompt },
@@ -387,9 +408,10 @@ export function buildWebSearchRequest(
   }
 
   if (cfg.provider === 'openrouter') {
-    const base = (
-      cfg.baseUrl?.trim() || 'https://openrouter.ai/api/v1'
-    ).replace(/\/+$/, '')
+    const base = (cfg.baseUrl?.trim() || OPENROUTER_BASE_URL).replace(
+      /\/+$/,
+      ''
+    )
     let model = cfg.model?.trim() || DEFAULT_SEARCH_MODELS.openrouter
     if (
       wantSearch &&
@@ -406,7 +428,7 @@ export function buildWebSearchRequest(
       },
       body: {
         model,
-        temperature: 0.2,
+        temperature: LLM_TEMPERATURE,
         max_tokens: maxTokens,
         messages: [
           { role: 'system', content: systemPrompt },
@@ -447,7 +469,7 @@ export function buildWebSearchRequest(
         ],
         tools: [{ google_search: {} }],
         generationConfig: {
-          temperature: 0.2,
+          temperature: LLM_TEMPERATURE,
           maxOutputTokens: maxTokens,
         },
       },
@@ -474,7 +496,7 @@ export function buildWebSearchRequest(
         instructions: systemPrompt,
         input: userPrompt,
         tools: [{ type: 'web_search_preview' }],
-        temperature: 0.2,
+        temperature: LLM_TEMPERATURE,
         max_output_tokens: maxTokens,
       },
       model,
@@ -487,8 +509,8 @@ export function buildWebSearchRequest(
     const model = cfg.model?.trim() || DEFAULT_SEARCH_MODELS.anthropic
     const body: Record<string, unknown> = {
       model,
-      max_tokens: Math.min(maxTokens, 8192),
-      temperature: 0.2,
+      max_tokens: Math.min(maxTokens, ANTHROPIC_SEARCH_MAX_TOKENS),
+      temperature: LLM_TEMPERATURE,
       system: `${systemPrompt}\nRespond ONLY with valid JSON.`,
       messages: [{ role: 'user', content: userPrompt }],
     }
@@ -497,7 +519,7 @@ export function buildWebSearchRequest(
         {
           type: 'web_search_20250305',
           name: 'web_search',
-          max_uses: 5,
+          max_uses: ANTHROPIC_WEB_SEARCH_MAX_USES,
         },
       ]
     }
@@ -526,8 +548,8 @@ export function buildWebSearchRequest(
   }
   const extraBody: Record<string, unknown> = {}
   if (cfg.provider === 'ollama') {
-    base = `${(cfg.baseUrl || 'http://127.0.0.1:11434').replace(/\/+$/, '')}/v1`
-    model = cfg.model?.trim() || 'llama3.2'
+    base = `${(cfg.baseUrl || OLLAMA_DEFAULT_BASE_URL).replace(/\/+$/, '')}/v1`
+    model = cfg.model?.trim() || DEFAULT_SEARCH_MODELS.ollama
   } else if (cfg.provider === 'gemini') {
     base = (
       cfg.baseUrl?.trim() ||
@@ -541,7 +563,7 @@ export function buildWebSearchRequest(
       /\/+$/,
       ''
     )
-    model = cfg.model?.trim() || 'gpt-4o-mini'
+    model = cfg.model?.trim() || DEFAULT_SEARCH_MODELS.openai
     headers.Authorization = `Bearer ${cfg.apiKey}`
   } else {
     headers.Authorization = `Bearer ${cfg.apiKey}`
@@ -552,7 +574,7 @@ export function buildWebSearchRequest(
     headers,
     body: {
       model,
-      temperature: 0.2,
+      temperature: LLM_TEMPERATURE,
       max_tokens: maxTokens,
       response_format: { type: 'json_object' },
       ...extraBody,
@@ -574,7 +596,9 @@ export async function callLlmWithWebSearch(
   opts?: { timeoutMs?: number; maxTokens?: number }
 ): Promise<WebSearchCallResult> {
   const req = buildWebSearchRequest(cfg, systemPrompt, userPrompt, opts)
-  const timeout = AbortSignal.timeout(opts?.timeoutMs ?? 60000)
+  const timeout = AbortSignal.timeout(
+    opts?.timeoutMs ?? WEB_SEARCH_DEFAULT_TIMEOUT_MS
+  )
   const res = await fetch(req.endpoint, {
     method: 'POST',
     headers: req.headers,
@@ -582,7 +606,10 @@ export async function callLlmWithWebSearch(
     signal: timeout,
   })
   if (!res.ok) {
-    const errSnippet = (await res.text().catch(() => '')).slice(0, 220)
+    const errSnippet = (await res.text().catch(() => '')).slice(
+      0,
+      ERROR_SNIPPET_MAX_CHARS
+    )
     throw new Error(
       `${cfg.provider} HTTP ${res.status}${errSnippet ? `: ${errSnippet}` : ''}`
     )
@@ -714,10 +741,10 @@ export async function callLlmJson(
   systemPrompt: string,
   userPrompt: string
 ): Promise<string> {
-  const timeout = AbortSignal.timeout(28000)
+  const timeout = AbortSignal.timeout(BRIEFING_JSON_TIMEOUT_MS)
 
   if (cfg.provider === 'anthropic') {
-    const model = cfg.model || 'claude-3-5-haiku-latest'
+    const model = cfg.model || DEFAULT_SEARCH_MODELS.anthropic
     const res = await fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST',
       headers: {
@@ -727,8 +754,8 @@ export async function callLlmJson(
       },
       body: JSON.stringify({
         model,
-        max_tokens: 2500,
-        temperature: 0.2,
+        max_tokens: ANTHROPIC_JSON_MAX_TOKENS,
+        temperature: LLM_TEMPERATURE,
         system: `${systemPrompt}\nRespond ONLY with valid JSON.`,
         messages: [{ role: 'user', content: userPrompt }],
       }),
@@ -743,15 +770,18 @@ export async function callLlmJson(
 
   // OpenAI, Gemini, OpenRouter, Perplexity, Ollama, or CheaperInference (OpenAI-compatible)
   let endpoint = `${CHEAPER_INFERENCE_BASE_URL}/chat/completions`
-  let model = cfg.model || 'gemini-flash-latest'
+  let model = cfg.model || DEFAULT_SEARCH_MODELS.gemini
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   }
 
   if (cfg.provider === 'openrouter') {
-    const base = (cfg.baseUrl?.trim() || 'https://openrouter.ai/api/v1').replace(/\/+$/, '')
+    const base = (cfg.baseUrl?.trim() || OPENROUTER_BASE_URL).replace(
+      /\/+$/,
+      ''
+    )
     endpoint = `${base}/chat/completions`
-    model = cfg.model || 'google/gemini-2.5-flash'
+    model = cfg.model || DEFAULT_SEARCH_MODELS.openrouter
     headers.Authorization = `Bearer ${cfg.apiKey}`
   } else if (cfg.provider === 'perplexity') {
     const base = (cfg.baseUrl?.trim() || PERPLEXITY_BASE_URL).replace(/\/+$/, '')
@@ -761,19 +791,19 @@ export async function callLlmJson(
   } else if (cfg.provider === 'openai') {
     const base = (cfg.baseUrl?.trim() || 'https://api.openai.com/v1').replace(/\/+$/, '')
     endpoint = `${base}/chat/completions`
-    model = cfg.model || 'gpt-4o-mini'
+    model = cfg.model || DEFAULT_SEARCH_MODELS.openai
     headers.Authorization = `Bearer ${cfg.apiKey}`
   } else if (cfg.provider === 'gemini') {
     const base = (
       cfg.baseUrl?.trim() || 'https://generativelanguage.googleapis.com/v1beta/openai'
     ).replace(/\/+$/, '')
     endpoint = `${base}/chat/completions`
-    model = cfg.model || 'gemini-flash-latest'
+    model = cfg.model || DEFAULT_SEARCH_MODELS.gemini
     headers.Authorization = `Bearer ${cfg.apiKey}`
   } else if (cfg.provider === 'ollama') {
-    const base = (cfg.baseUrl || 'http://127.0.0.1:11434').replace(/\/+$/, '')
+    const base = (cfg.baseUrl || OLLAMA_DEFAULT_BASE_URL).replace(/\/+$/, '')
     endpoint = `${base}/v1/chat/completions`
-    model = cfg.model || 'llama3.2'
+    model = cfg.model || DEFAULT_SEARCH_MODELS.ollama
   } else {
     const base = (cfg.baseUrl?.trim() || CHEAPER_INFERENCE_BASE_URL).replace(
       /\/+$/,
@@ -788,7 +818,7 @@ export async function callLlmJson(
     headers,
     body: JSON.stringify({
       model,
-      temperature: 0.2,
+      temperature: LLM_TEMPERATURE,
       response_format: { type: 'json_object' },
       messages: [
         { role: 'system', content: systemPrompt },
@@ -834,11 +864,14 @@ function selectBalancedShortlist(
     if (seen.has(c.id)) return false
     const primarySource = c.sources[0]
     if (!primarySource) return true
-    if ((perSourceCount.get(primarySource.sourceId) ?? 0) >= 2) return false
+    if ((perSourceCount.get(primarySource.sourceId) ?? 0) >= SHORTLIST_MAX_PER_SOURCE) {
+      return false
+    }
     if (
       (primarySource.connectorType === 'github' ||
         primarySource.connectorType === 'arxiv') &&
-      (perConnectorCount.get(primarySource.connectorType) ?? 0) >= 2
+      (perConnectorCount.get(primarySource.connectorType) ?? 0) >=
+        SHORTLIST_MAX_PER_AGGREGATOR
     ) {
       return false
     }
@@ -899,7 +932,7 @@ function buildDeterministicWhyItMatters(c: StoryCluster): string {
   } else if (c.sources[0]) {
     parts.push(`From ${c.sources[0].sourceName}`)
   }
-  if (c.discussionPoints >= 25) {
+  if (c.discussionPoints > 0) {
     parts.push(`${c.discussionPoints} community pts`)
   }
   if (c.primaryTopicName) {
@@ -910,7 +943,7 @@ function buildDeterministicWhyItMatters(c: StoryCluster): string {
 
 function buildDeterministicTakeaway(c: StoryCluster): string {
   if (c.summaryTakeaway) return c.summaryTakeaway
-  if (c.snippet && c.snippet.length > 35) {
+  if (c.snippet && c.snippet.length >= SNIPPET_MIN_CHARS) {
     return c.snippet
   }
   const host = safeDomain(c.canonicalUrl)
@@ -933,13 +966,16 @@ export async function generateBriefingEdition(
   const profile = appDb.getProfile()
   const topics = appDb.listTopics().filter((t) => t.enabled)
   const maxItems = Math.max(
-    5,
-    Math.min(20, profile.briefingSchedule?.maxBriefingItems || 12)
+    BRIEFING_ITEMS.min,
+    Math.min(
+      BRIEFING_ITEMS.max,
+      profile.briefingSchedule?.maxBriefingItems || BRIEFING_ITEMS.default
+    )
   )
 
   const rawPool = appDb.queryClusters({
     hideDownvoted: true,
-    limit: 60,
+    limit: BRIEFING_POOL_LIMIT,
   })
 
   if (rawPool.length === 0) {
@@ -952,7 +988,11 @@ export async function generateBriefingEdition(
     })
   }
 
-  const shortlist = selectBalancedShortlist(rawPool, topics, Math.max(maxItems * 2, 20))
+  const shortlist = selectBalancedShortlist(
+    rawPool,
+    topics,
+    Math.max(maxItems * BRIEFING_SHORTLIST_MULTIPLIER, BRIEFING_SHORTLIST_MIN)
+  )
 
   // Try Tier-2 LLM synthesis when configured
   if (isLlmConfigured(profile.llmConfig)) {
@@ -965,7 +1005,7 @@ Return JSON matching:
   "selected": [
     {
       "id": "<cluster id>",
-      "scoreBoost": <number -20 to 20>,
+      "scoreBoost": <number -${BRIEFING_SCORE_BOOST_MAX} to ${BRIEFING_SCORE_BOOST_MAX}>,
       "takeaway": "<1 crisp factual sentence summarizing the core technical/substantive insight>",
       "whyItMatters": "<short phrase explaining relevance to the reader's topics>"
     }
@@ -982,7 +1022,7 @@ Return JSON matching:
         candidates: shortlist.map((c) => ({
           id: c.id,
           title: c.representativeTitle,
-          snippet: c.snippet.slice(0, 240),
+          snippet: c.snippet.slice(0, BRIEFING_SNIPPET_MAX_CHARS),
           topic: c.primaryTopicName,
           sources: c.sources.map((s) => s.sourceName),
           points: c.discussionPoints,
@@ -1015,7 +1055,7 @@ Return JSON matching:
           updateStmt.run(
             item.takeaway,
             item.whyItMatters,
-            item.scoreBoost ?? 6,
+            item.scoreBoost ?? 0,
             item.id
           )
         }
@@ -1062,7 +1102,7 @@ Return JSON matching:
 
   const topThemes = Array.from(topicCounts.entries())
     .sort((a, b) => b[1] - a[1])
-    .slice(0, 3)
+    .slice(0, BRIEFING_TOP_THEMES_MAX)
     .map(([name, count]) => `${name} (${count})`)
     .join(', ')
 
@@ -1073,7 +1113,7 @@ Return JSON matching:
     multiSourceCount > 0
       ? `, including ${multiSourceCount} cross-corroborated across multiple independent sources`
       : ''
-  }. Ranked locally via FTS5 BM25, source trust weights, and your mute rules.`
+  }. Ranked locally via semantic relevance, source trust, and your mute rules.`
 
   return appDb.saveBriefing({
     title: formatEditionTitle(),
@@ -1087,9 +1127,9 @@ function formatEditionTitle(): string {
   const now = new Date()
   const hour = now.getHours()
   const period =
-    hour < 12
+    hour < MORNING_END_HOUR
       ? 'Morning Briefing'
-      : hour < 17
+      : hour < AFTERNOON_END_HOUR
       ? 'Afternoon Briefing'
       : 'Evening Briefing'
   const dateLabel = now.toLocaleDateString('en-US', {
